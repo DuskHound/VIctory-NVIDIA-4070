@@ -1066,13 +1066,13 @@ fn res_clip_pieces(pieces: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
             let span = match cached {
                 Some((_, span)) => span,
                 None => {
-                    let gen = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
+                    let res_gen = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
                     let probed = res_probe_page(cur);
                     if probed.2 {
                         let mut cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
                         // Re-checked under the lock: an invalidation between the
                         // probe and here must not let the old span in.
-                        if RES_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
+                        if RES_GEN.load(std::sync::atomic::Ordering::Acquire) == res_gen {
                             let (start, span) = (probed.0, probed.1);
                             let covering = cache
                                 .range(..=start)
@@ -1562,7 +1562,7 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
         return true;
     };
     // (Outside the journal's lock: `published` has locks of its own.)
-    let allheld = ranges.iter().all(|&(start, end)| {
+    let all_held = ranges.iter().all(|&(start, end)| {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         start >= end
             || published(start, end)
