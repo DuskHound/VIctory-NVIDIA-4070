@@ -930,6 +930,232 @@ fn ahead_runs(pieces: &[(usize, usize)], gap: usize) -> Vec<(usize, usize, usize
     runs
 }
 
+
+/// Whether the write-watch askings are cut at the boundaries of the
+/// write-watched reservations (`VICTORY_ASK_BY_RES=0`: the old merge, which
+/// may cross a reservation and be refused; `VICTORY_AB` flips it live).
+fn ask_by_res() -> bool {
+    crate::toggled!("VICTORY_ASK_BY_RES")
+}
+
+/// One cached reservation span, in 64 KiB pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResSpan {
+    end: usize,
+    watchable: bool,
+    res_id: usize,
+}
+
+/// Bumped whenever title memory changes hands: a probe that was in flight
+/// must not cache what it found of the old memory.
+static RES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `RES_CACHE.len()`, so an invalidation with nothing cached takes no lock.
+static RES_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Page -> the span of its reservation, when that span is known.
+static RES_CACHE: Mutex<BTreeMap<usize, ResSpan>> = Mutex::new(BTreeMap::new());
+
+/// Title memory `[at, at + len)` changed hands: what the cache knows of it
+/// is no longer true. `len == 0`: the allocation at `at`.
+fn res_invalidate(at: usize, len: usize) {
+    RES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    if RES_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let first = at / PAGE;
+    let mut cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if len == 0 {
+        let covering = cache.range(..=first).next_back().map(|(&k, &s)| (k, s)).filter(|&(_, s)| s.end > first);
+        if let Some((key, span)) = covering {
+            cache.remove(&key);
+            if span.res_id != 0 {
+                cache.retain(|_, s| s.res_id != span.res_id);
+            }
+        }
+    } else {
+        let last = at.saturating_add(len).div_ceil(PAGE);
+        let covering = cache.range(..=first).next_back().map(|(&k, &s)| (k, s)).filter(|&(_, s)| s.end > first);
+        if let Some((key, _)) = covering {
+            cache.remove(&key);
+        }
+        let keys: Vec<usize> = cache.range(first..last).map(|(&k, _)| k).collect();
+        for key in keys {
+            cache.remove(&key);
+        }
+    }
+    RES_COUNT.store(cache.len(), std::sync::atomic::Ordering::Release);
+}
+
+/// What `VirtualQuery` and a non-destructive `GetWriteWatch(0, ...)` say of
+/// `page`: the span, and whether it may be cached.
+fn res_probe_page(page: usize) -> (usize, ResSpan, bool) {
+    use windows_sys::Win32::System::Memory::{
+        GetWriteWatch, MEMORY_BASIC_INFORMATION, MEM_FREE, MEM_PRIVATE, VirtualQuery,
+    };
+    // SAFETY: plain data the query fills in.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery((page * PAGE) as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State == MEM_FREE || info.RegionSize == 0 {
+        return (page, ResSpan { end: page + 1, watchable: false, res_id: 0 }, false);
+    }
+    let reg_base = info.BaseAddress as usize;
+    let reg_end = reg_base.saturating_add(info.RegionSize);
+    let fallback = (page, ResSpan { end: page + 1, watchable: false, res_id: 0 }, false);
+    if info.Type != MEM_PRIVATE {
+        if reg_base.is_multiple_of(PAGE) && reg_end.is_multiple_of(PAGE) && reg_end > reg_base {
+            return (
+                reg_base / PAGE,
+                ResSpan { end: reg_end / PAGE, watchable: false, res_id: reg_base / PAGE },
+                true,
+            );
+        }
+        return fallback;
+    }
+    let mut one = 0usize;
+    let mut count = 1usize;
+    let mut granularity = 0u32;
+    // SAFETY: the answer buffer holds `count` entries; `count = 1` asks
+    // whether anything is written without resetting anything.
+    let watchable = unsafe {
+        GetWriteWatch(
+            0,
+            (page * PAGE) as *const _,
+            PAGE,
+            (&raw mut one).cast::<*mut std::ffi::c_void>(),
+            &mut count,
+            &mut granularity,
+        ) == 0
+    };
+    let alloc_base = info.AllocationBase as usize;
+    if watchable {
+        let alloc_end = allocation_end(alloc_base, page * PAGE);
+        if alloc_base.is_multiple_of(PAGE) && alloc_end > alloc_base {
+            let start = alloc_base / PAGE;
+            let end = alloc_end / PAGE;
+            if start <= page && page < end {
+                return (start, ResSpan { end, watchable: true, res_id: start }, true);
+            }
+        }
+        return (
+            reg_base / PAGE,
+            ResSpan { end: (reg_end / PAGE).max(page + 1), watchable: true, res_id: alloc_base / PAGE },
+            false,
+        );
+    }
+    if reg_base.is_multiple_of(PAGE) && reg_end.is_multiple_of(PAGE) && reg_end > reg_base {
+        return (
+            reg_base / PAGE,
+            ResSpan { end: reg_end / PAGE, watchable: false, res_id: reg_base / PAGE },
+            true,
+        );
+    }
+    fallback
+}
+
+/// Cuts the page ranges `pieces` at cached/probed reservation boundaries:
+/// `(first, last, res_id)` of the watchable segments only.
+fn res_clip_pieces(pieces: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for &(first, last) in pieces {
+        let mut cur = first;
+        while cur < last {
+            let cached = {
+                let cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache.range(..=cur).next_back().map(|(&k, &s)| (k, s)).filter(|&(_, s)| s.end > cur)
+            };
+            let span = match cached {
+                Some((_, span)) => span,
+                None => {
+                    let gen = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
+                    let probed = res_probe_page(cur);
+                    if probed.2 {
+                        let mut cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                        // Re-checked under the lock: an invalidation between the
+                        // probe and here must not let the old span in.
+                        if RES_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
+                            let (start, span) = (probed.0, probed.1);
+                            let covering = cache
+                                .range(..=start)
+                                .next_back()
+                                .map(|(&k, &s)| (k, s))
+                                .filter(|&(_, s)| s.end > start);
+                            if let Some((key, _)) = covering {
+                                cache.remove(&key);
+                            }
+                            let keys: Vec<usize> = cache.range(start..span.end).map(|(&k, _)| k).collect();
+                            for key in keys {
+                                cache.remove(&key);
+                            }
+                            cache.insert(start, span);
+                            RES_COUNT.store(cache.len(), std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    probed.1
+                }
+            };
+            let seg_end = span.end.min(last);
+            if seg_end <= cur {
+                break;
+            }
+            if span.watchable {
+                out.push((cur, seg_end, span.res_id));
+            }
+            cur = seg_end;
+        }
+    }
+    out
+}
+
+/// Groups sorted `(first, last, res_id)` into runs of one reservation, no
+/// further apart than `gap` pages and no longer than [`AHEAD_MAX`].
+fn res_runs(pieces: &[(usize, usize, usize)], gap: usize) -> Vec<(usize, usize, usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let res_id = pieces[i].2;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].2 == res_id
+            && pieces[k].0 <= last.saturating_add(gap)
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push((i, k, first, last));
+        i = k;
+    }
+    runs
+}
+
+/// The pages of one reservation's run; a refused asking is cached and split
+/// by the caller's own recursion (`ask_run` or `ask_run_all`).
+type AskRuns = fn(&[(usize, usize)], &mut Vec<(usize, usize)>, &mut Vec<(usize, u16)>);
+
+fn ask_by_res_runs(
+    tagged: &[(usize, usize, usize)],
+    runs: &[(usize, usize, usize, usize)],
+    fallback: AskRuns,
+) -> (Vec<(usize, usize)>, Vec<(usize, u16)>) {
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    for &(i, k, first, last) in runs {
+        match kernel_written(first, last) {
+            Some(pages) => {
+                written.extend(pages);
+                asked.push((first, last));
+            }
+            None => {
+                res_invalidate(first * PAGE, (last - first) * PAGE);
+                let pieces: Vec<(usize, usize)> = tagged[i..k].iter().map(|&(first, last, _)| (first, last)).collect();
+                fallback(&pieces, &mut asked, &mut written);
+            }
+        }
+    }
+    (asked, written)
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -963,15 +1189,30 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if journal().kept {
         return;
     }
-    // The runs asked about: pieces close together, with the pages between
-    // them, which the kernel's asking walks and resets too.
-    let runs = ahead_runs(&pieces, ahead_gap());
-    // Those pages held ([`hold_pages`]) until the answers are in the journal.
-    let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for &(i, k, ..) in &runs {
-        ask_run(&pieces[i..k], &mut asked, &mut written);
-    }
+    let held;
+    let (asked, written) = if ask_by_res() {
+        let mut tagged = res_clip_pieces(&pieces);
+        if tagged.len() < 2 {
+            return;
+        }
+        tagged.sort_unstable();
+        tagged.dedup();
+        let runs: Vec<(usize, usize, usize, usize)> =
+            res_runs(&tagged, ahead_gap()).into_iter().filter(|&(i, k, ..)| k - i >= 2).collect();
+        if runs.is_empty() {
+            return;
+        }
+        held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+        ask_by_res_runs(&tagged, &runs, ask_run)
+    } else {
+        let runs = ahead_runs(&pieces, ahead_gap());
+        held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+        let (mut asked, mut written) = (Vec::new(), Vec::new());
+        for &(i, k, ..) in &runs {
+            ask_run(&pieces[i..k], &mut asked, &mut written);
+        }
+        (asked, written)
+    };
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
@@ -980,6 +1221,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    drop(held);
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -1174,28 +1416,42 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     pieces.sort_unstable();
     pieces.dedup();
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
+    let held;
+    let (ahead, written) = if ask_by_res() {
+        let mut tagged = res_clip_pieces(&pieces);
+        if tagged.is_empty() {
+            return;
         }
-        runs.push((i, k, first, last));
-        i = k;
-    }
-    let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for &(i, k, ..) in &runs {
-        ask_run_all(&pieces[i..k], &mut asked, &mut written);
-    }
-    let ahead = merged(asked);
+        tagged.sort_unstable();
+        tagged.dedup();
+        let runs = res_runs(&tagged, AHEAD_GAP);
+        held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+        let (asked, written) = ask_by_res_runs(&tagged, &runs, ask_run_all);
+        (merged(asked), written)
+    } else {
+        let mut runs = Vec::new();
+        let mut i = 0;
+        while i < pieces.len() {
+            let first = pieces[i].0;
+            let mut last = pieces[i].1;
+            let mut k = i + 1;
+            while k < pieces.len()
+                && pieces[k].0 <= last + AHEAD_GAP
+                && last.max(pieces[k].1) - first <= AHEAD_MAX
+            {
+                last = last.max(pieces[k].1);
+                k += 1;
+            }
+            runs.push((i, k, first, last));
+            i = k;
+        }
+        held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+        let (mut asked, mut written) = (Vec::new(), Vec::new());
+        for &(i, k, ..) in &runs {
+            ask_run_all(&pieces[i..k], &mut asked, &mut written);
+        }
+        (merged(asked), written)
+    };
     note_hot(&written);
     let mut j = journal_mut();
     let now = next_asking();
@@ -1206,6 +1462,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
+    drop(held);
 }
 
 /// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
@@ -1305,7 +1562,7 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
         return true;
     };
     // (Outside the journal's lock: `published` has locks of its own.)
-    let all_held = ranges.iter().all(|&(start, end)| {
+    let allheld = ranges.iter().all(|&(start, end)| {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         start >= end
             || published(start, end)
@@ -1341,34 +1598,54 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         .collect();
     pieces.sort_unstable();
     pieces.dedup();
-    let alone = merged(pieces.clone());
-    let _held = Askings::hold_or_all(alone.clone());
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (run 76: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
-    // (Those held, and no others: a range's bits found since are no reason
-    // to ask about a range not held.)
-    let mut written = Vec::new();
-    let mut added = Vec::new();
-    for (first, last) in alone {
-        if let Some(pages) = kernel_written(first, last) {
-            written.extend(pages);
-            added.push((first, last));
-            continue;
+    let held;
+    let (mut written, mut added) = (Vec::new(), Vec::new());
+    if ask_by_res() {
+        let mut tagged = res_clip_pieces(&pieces);
+        if tagged.is_empty() {
+            return;
         }
-        // Pieces are sorted by start and the merged groups are disjoint.
-        // Within this group, an earlier successful probe covers a piece
-        // exactly when its end reaches the end of that piece.
-        let begin = pieces.partition_point(|&(a, _)| a < first);
-        let end = begin + pieces[begin..].partition_point(|&(a, _)| a < last);
-        let mut covered_to = first;
-        for &(a, b) in &pieces[begin..end] {
-            if covered_to < b && let Some(pages) = kernel_written(a, b) {
+        tagged.sort_unstable();
+        tagged.dedup();
+        let runs = res_runs(&tagged, 0);
+        held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+        for &(i, k, first, last) in &runs {
+            if let Some(pages) = kernel_written(first, last) {
                 written.extend(pages);
-                added.push((a, b));
-                covered_to = b;
+                added.push((first, last));
+                continue;
+            }
+            res_invalidate(first * PAGE, (last - first) * PAGE);
+            let mut covered_to = first;
+            for &(a, b, _) in &tagged[i..k] {
+                if covered_to < b && let Some(pages) = kernel_written(a, b) {
+                    written.extend(pages);
+                    added.push((a, b));
+                    covered_to = b;
+                }
+            }
+        }
+    } else {
+        let alone = merged(pieces.clone());
+        held = Askings::hold_or_all(alone.clone());
+        for (first, last) in alone {
+            if let Some(pages) = kernel_written(first, last) {
+                written.extend(pages);
+                added.push((first, last));
+                continue;
+            }
+            // Pieces are sorted by start and the merged groups are disjoint.
+            // Within this group, an earlier successful probe covers a piece
+            // exactly when its end reaches the end of that piece.
+            let begin = pieces.partition_point(|&(a, _)| a < first);
+            let end = begin + pieces[begin..].partition_point(|&(a, _)| a < last);
+            let mut covered_to = first;
+            for &(a, b) in &pieces[begin..end] {
+                if covered_to < b && let Some(pages) = kernel_written(a, b) {
+                    written.extend(pages);
+                    added.push((a, b));
+                    covered_to = b;
+                }
             }
         }
     }
@@ -1390,6 +1667,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
+    drop(held);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -2555,6 +2833,7 @@ static PLACEHOLDERS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new())
 /// into which pages come only by mapping a view (or an allocation) in its
 /// place. Splitting it later keeps every part a placeholder.
 pub fn title_placeholder_reserved(at: usize, len: usize) {
+    res_invalidate(at, len);
     if len == 0 {
         return;
     }
@@ -2617,6 +2896,7 @@ fn placeholders_freed(at: usize, len: usize) {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    res_invalidate(at, len);
     refusals_given(at, len);
     #[cfg(feature = "diagnostics")]
     crate::backing::allocated(at, len);
@@ -4290,6 +4570,7 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    res_invalidate(at, len);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -4310,6 +4591,7 @@ pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    res_invalidate(at, len);
     crate::texback::remapped(at, len);
     #[cfg(windows)]
     crate::hwrt::title_memory_freed(at, len);
@@ -4337,6 +4619,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    res_invalidate(at, len);
     let ro_len = if len != 0 {
         len
     } else if crate::shadow::has_gpu_readonly_from(at) {
@@ -4548,6 +4831,7 @@ pub fn soft_view_guards() -> [u64; 2] {
 /// the view is there (as [`title_memory_remapped`] is), with the runtime's
 /// lock on its views held.
 pub fn title_memory_made_real(at: usize, len: usize) {
+    res_invalidate(at, len);
     if len == 0 {
         return;
     }
@@ -6669,6 +6953,144 @@ mod tests {
         assert_eq!(missed, None);
         drop_views(section, &[one, two], 2 * BLOCK);
     }
+
+    static RES_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn res_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        RES_TEST.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn res_runs_splits_reservations_and_respects_gap_and_max() {
+        let pieces = [(0usize, 1usize, 7usize), (1, 2, 7), (100, 101, 8), (103, 104, 8), (200, 201, 9)];
+        assert_eq!(res_runs(&pieces, 8), vec![(0, 2, 0, 2), (2, 4, 100, 104), (4, 5, 200, 201)]);
+        // Adjacent pieces of different reservations never join.
+        assert_eq!(res_runs(&[(0, 1, 7), (1, 2, 8)], 8), vec![(0, 1, 0, 1), (1, 2, 1, 2)]);
+        // A gap larger than asked splits.
+        assert_eq!(res_runs(&[(0, 1, 7), (3, 4, 7)], 1), vec![(0, 1, 0, 1), (1, 2, 3, 4)]);
+        // At most AHEAD_MAX pages one run.
+        assert_eq!(
+            res_runs(&[(0, 1, 7), (1, AHEAD_MAX + 2, 7)], 8),
+            vec![(0, 1, 0, 1), (1, 2, 1, AHEAD_MAX + 2)]
+        );
+    }
+
+    #[test]
+    fn ask_once_by_res_splits_reservations_without_refusals() {
+        let _one = crate::watch::one_view_test();
+        let _lock = res_test_lock();
+        // SAFETY: fresh write-watched and plain allocations, freed at the end.
+        let ww = |n: usize| unsafe {
+            VirtualAlloc(std::ptr::null(), n, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize
+        };
+        let plain = |n: usize| unsafe {
+            VirtualAlloc(std::ptr::null(), n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize
+        };
+        let (a, b, p) = (ww(PAGE), ww(PAGE), plain(PAGE));
+        assert!(a != 0 && b != 0 && p != 0);
+        // A fresh address may have been another test's: clear what was noted of it.
+        title_memory_freed(a, 0);
+        title_memory_freed(b, 0);
+        title_memory_freed(p, 0);
+        // SAFETY: committed pages of ours.
+        unsafe {
+            ((a + 8) as *mut u8).write(1);
+            ((b + 8) as *mut u8).write(1);
+            ((p + 8) as *mut u8).write(1);
+        }
+        ask_once(&[(a, a + PAGE), (b, b + PAGE), (p, p + PAGE)]);
+        let (now, ahead) = {
+            let j = journal();
+            (j.ahead_asked, j.ahead.clone())
+        };
+        assert!(ahead_contains(&ahead, a / PAGE, a / PAGE + 1));
+        assert!(ahead_contains(&ahead, b / PAGE, b / PAGE + 1));
+        assert!(!ahead_contains(&ahead, p / PAGE, p / PAGE + 1));
+        {
+            let j = journal();
+            assert_eq!(j.written.get(&(a / PAGE)), Some(&now));
+            assert_eq!(j.written.get(&(b / PAGE)), Some(&now));
+            assert_eq!(j.written.get(&(p / PAGE)), None);
+        }
+        let tagged = res_clip_pieces(&[(a / PAGE, a / PAGE + 1), (b / PAGE, b / PAGE + 1), (p / PAGE, p / PAGE + 1)]);
+        assert_eq!(tagged.len(), 2);
+        assert_ne!(tagged[0].2, tagged[1].2);
+        ask_once_end();
+        title_memory_freed(a, 0);
+        title_memory_freed(b, 0);
+        title_memory_freed(p, 0);
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(a as *mut _, 0, MEM_RELEASE);
+            VirtualFree(b as *mut _, 0, MEM_RELEASE);
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn res_probe_preserves_dirty_pages_on_cold_reservation() {
+        let _one = crate::watch::one_view_test();
+        let _lock = res_test_lock();
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize
+        };
+        assert_ne!(p, 0);
+        title_memory_freed(p, 0);
+        for off in [0usize, 3 * 4096, 7 * 4096, 15 * 4096] {
+            // SAFETY: committed page of ours.
+            unsafe { ((p + off) as *mut u8).write(0x5a) };
+        }
+        ask_once(&[(p, p + PAGE)]);
+        let (now, parts) = {
+            let j = journal();
+            (j.ahead_asked, j.parts.get(&(p / PAGE)).copied())
+        };
+        let parts = parts.expect("the four parts of one page");
+        for &i in &[0usize, 3, 7, 15] {
+            assert_eq!(parts[i], now, "part {i}");
+        }
+        assert!(parts[1] < now);
+        ask_once_end();
+        title_memory_freed(p, 0);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn res_cache_invalidates_on_freed_and_allocated() {
+        let _one = crate::watch::one_view_test();
+        let _lock = res_test_lock();
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize
+        };
+        assert_ne!(p, 0);
+        title_memory_freed(p, 0);
+        let cached = |page: usize| {
+            let cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.range(..=page).next_back().is_some_and(|(_, s)| s.end > page)
+        };
+        let gen0 = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let tagged = res_clip_pieces(&[(p / PAGE, p / PAGE + 1)]);
+        assert_eq!(tagged.len(), 1);
+        assert_ne!(tagged[0].2, 0);
+        assert!(cached(p / PAGE));
+        title_memory_freed(p, 0);
+        assert!(!cached(p / PAGE));
+        let gen1 = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
+        assert!(gen1 > gen0);
+        let tagged = res_clip_pieces(&[(p / PAGE, p / PAGE + 1)]);
+        assert_eq!(tagged.len(), 1);
+        assert!(cached(p / PAGE));
+        title_memory_allocated(p, PAGE);
+        assert!(!cached(p / PAGE));
+        assert!(RES_GEN.load(std::sync::atomic::Ordering::Acquire) > gen1);
+        title_memory_freed(p, 0);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
 }
 
 #[cfg(test)]
