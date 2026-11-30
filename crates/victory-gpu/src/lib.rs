@@ -31,6 +31,8 @@ mod capture;
 #[cfg(windows)]
 mod cardmeter;
 #[cfg(windows)]
+mod chain;
+#[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]
 mod compose;
