@@ -1953,6 +1953,51 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "CPU membership measurement; run optimized with --ignored --nocapture"]
+    fn measure_large_buffer_membership_index() {
+        use std::{hint::black_box, time::Instant};
+        for count in [32usize, 64, 1024, 8192] {
+            let declared: Vec<usize> = (0..count).map(|i| 0x10000 + i * 64).collect();
+            let looked: Vec<_> = (0..count).map(|i| (0x10000 + (i * 47 % (count * 2)) * 64, i)).collect();
+            let expected: Vec<_> = looked.iter().filter(|(key, _)| !declared.contains(key)).copied().collect();
+            let loops = if count >= 8192 { 8 } else { 100 };
+            let began = Instant::now();
+            for _ in 0..loops {
+                let (declared, looked) = (black_box(&declared), black_box(&looked));
+                let actual: Vec<_> = looked.iter().filter(|(key, _)| !declared.contains(key)).copied().collect();
+                assert_eq!(black_box(actual), expected);
+            }
+            let linear_ns = began.elapsed().as_nanos() as f64 / loops as f64;
+            let began = Instant::now();
+            for _ in 0..1000 {
+                let (declared, looked) = (black_box(&declared), black_box(&looked));
+                let index = super::large_identity_index(declared.len(), looked.len(), declared.iter().copied());
+                let actual: Vec<_> = looked.iter().filter(|(key, _)| !index.as_ref().map_or_else(|| declared.contains(key), |set| set.contains(key))).copied().collect();
+                assert_eq!(black_box(actual), expected);
+            }
+            let indexed_ns = began.elapsed().as_nanos() as f64 / 1000.0;
+            println!("identities={count}, linear_ns={linear_ns:.0}, indexed_including_build_ns={indexed_ns:.0}");
+        }
+    }
+
+    #[test]
+    fn indexed_buffer_membership_matches_linear_filter_with_duplicate_ranges() {
+        for count in [0, 1, 32, 33, 256, 2048] {
+            let declared: Vec<usize> = (0..count).map(|i| 0x10000 + (i % 701) * 64).collect();
+            for looked_count in [0, 1, 8, 9, 64, 1024, 4096] {
+                // Distinct bounds on repeated identities must survive in
+                // their original order whenever that identity is absent.
+                let looked: Vec<_> = (0..looked_count).map(|i| (0x10000 + ((i * 47) % 1103) * 64, i, i + 7)).collect();
+                let index = super::large_identity_index(declared.len(), looked.len(), declared.iter().copied());
+                assert_eq!(index.is_some(), count > 32 && looked_count > 8);
+                let expected: Vec<_> = looked.iter().filter(|(key, _, _)| !declared.contains(key)).copied().collect();
+                let actual: Vec<_> = looked.iter().filter(|(key, _, _)| !index.as_ref().map_or_else(|| declared.contains(key), |set| set.contains(key))).copied().collect();
+                assert_eq!(actual, expected, "declared={count},looked={looked_count}");
+            }
+        }
+    }
+
+    #[test]
     fn mapped_barrier_coalesces_concurrent_waiters() {
         use std::sync::{
             Arc, Barrier,
@@ -5576,6 +5621,10 @@ enum CardDeclared<'a> {
 }
 
 impl CardDeclared<'_> {
+    fn len(&self) -> usize {
+        match self { Self::Borrowed(slice) => slice.len(), Self::Owned(vec) => vec.len() }
+    }
+
     fn is_empty(&self) -> bool {
         match self {
             Self::Borrowed(slice) => !slice.iter().any(|(shadow, _)| shadow.carded()),
@@ -5596,6 +5645,16 @@ impl CardDeclared<'_> {
     }
 }
 
+type IdentityIndex = std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>;
+
+/// Large plans used one linear declared-buffer search for every looked-at
+/// range, repeatedly walking thousands of Arc identities. Only accelerate
+/// membership: the original iterator still supplies order, duplicates and
+/// range bounds, and the declared Arcs stay alive throughout the lookup.
+fn large_identity_index(declared: usize, looked: usize, keys: impl Iterator<Item = usize>) -> Option<IdentityIndex> {
+    (declared > 32 && looked > 8).then(|| keys.collect())
+}
+
 /// Look-only picked ranges passed from [`Host::card_take`] to
 /// [`Host::card_record`].
 enum CardLooked<'a> {
@@ -5606,7 +5665,7 @@ enum CardLooked<'a> {
 impl CardLooked<'_> {
     fn is_empty(&self, declared: &CardDeclared<'_>) -> bool {
         match self {
-            Self::Borrowed(slice) => !slice.iter().any(|l| !declared.contains_shadow(&l.0)),
+            Self::Borrowed(_) => self.iter(declared).next().is_none(),
             Self::Owned(vec) => vec.is_empty(),
         }
     }
@@ -5616,7 +5675,13 @@ impl CardLooked<'_> {
             Self::Borrowed(slice) => (*slice, true),
             Self::Owned(vec) => (vec.as_slice(), false),
         };
-        slice.iter().filter(move |l| !filter_declared || !declared.contains_shadow(&l.0))
+        let index = if filter_declared {
+            large_identity_index(declared.len(), slice.len(), declared.iter().map(|(s, _)| std::sync::Arc::as_ptr(s) as usize))
+        } else { None };
+        slice.iter().filter(move |l| !filter_declared || !index.as_ref().map_or_else(
+            || declared.contains_shadow(&l.0),
+            |index| index.contains(&(std::sync::Arc::as_ptr(&l.0) as usize)),
+        ))
     }
 }
 
@@ -8457,7 +8522,7 @@ impl Host {
             CardLooked::Owned(Vec::new())
         } else {
             CardLooked::Owned(
-                picked.looked.iter().filter(|l| !card_declared.contains_shadow(&l.0)).cloned().collect(),
+                CardLooked::Borrowed(&picked.looked).iter(&card_declared).cloned().collect(),
             )
         };
         self.card_take_prepared(card_declared, looked, order)
