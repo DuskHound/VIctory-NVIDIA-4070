@@ -20,6 +20,10 @@
 #  - The title's 30 s watchdog is disarmed by the engine (+0x71b6340 quit flag),
 #    so a long first-use pipeline build is not reported as a crash.
 #
+# Input: no keyboard override is set. CONTROLS stays at AUTO, so the connected
+#        Xbox-compatible controller (slot 0) drives the game with its normal button
+#        prompts. In F1, CONTROLS can be changed to GAMEPAD (XInput only) or
+#        DUALSENSE (native Sony HID over USB/Bluetooth) if AUTO is not to your taste.
 # In game: F1 = settings (DLSS / FRAME GENERATION / FRAME GEN TYPE / RAY TRACING /
 #          FRAME RATE CAP / light estimates / speed switches), F3 = stats panel.
 # RAY TRACING is off by default; the leader measures ~3 fps and a broken image with
