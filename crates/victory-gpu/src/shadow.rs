@@ -8244,6 +8244,7 @@ impl Shadow {
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;

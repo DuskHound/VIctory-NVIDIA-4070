@@ -14090,6 +14090,8 @@ struct Batch {
     ahead: ByCopy<(usize, usize)>,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
+    /// Generation of `watch`'s `ahead` list held in `ahead_snap` (0: uninitialized).
+    ahead_gen: u64,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -14600,6 +14602,13 @@ impl Batch {
         }
     }
 
+    /// Refreshes `self.ahead_snap` only if `watch`'s `ahead` list has changed
+    /// since the last snapshot (1 atomic load on the common unchanged path).
+    #[inline]
+    fn ensure_ahead_snap(&mut self) {
+        crate::watch::ahead_snapshot_cached(&mut self.ahead_snap, &mut self.ahead_gen);
+    }
+
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
@@ -14620,7 +14629,15 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+        let skipped = if crate::watch::light() {
+            self.ensure_ahead_snap();
+            shadow.nothing_new_with(&self.ahead_snap, from, to - from)
+        } else {
+            false
+        };
+        if skipped {
+            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+        } else {
             Self::update(&shadow, from, to);
         }
         let ns = started.elapsed().as_nanos() as u64;
@@ -14748,7 +14765,7 @@ impl Batch {
         const FEW: usize = 256;
         let parallel_sift = front_sift() && !batch && self.front_spans.len() > FEW;
         if !batch && !self.front_spans.is_empty() {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            self.ensure_ahead_snap();
         }
         let mut all = 0usize;
         if !batch && !parallel_sift {
@@ -14892,7 +14909,7 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         if !due.is_empty() {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            self.ensure_ahead_snap();
             let ahead_snap = &self.ahead_snap;
             due.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
         }
@@ -15096,7 +15113,6 @@ impl Batch {
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
-        let mut snapped = false;
         if light && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
@@ -15104,8 +15120,7 @@ impl Batch {
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 self.refreshes.retain(|_| !same.next().unwrap_or(false));
             } else {
-                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-                snapped = true;
+                self.ensure_ahead_snap();
                 let ahead_snap = &self.ahead_snap;
                 self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             }
@@ -15123,10 +15138,7 @@ impl Batch {
         let sifted = many && !batch && flush_sift() && (!kept || !wide_refresh());
         if sifted {
             let started = std::time::Instant::now();
-            if !snapped {
-                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-                snapped = true;
-            }
+            self.ensure_ahead_snap();
             self.refreshes = sift_spans(std::mem::take(&mut self.refreshes), &self.ahead_snap);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -15153,7 +15165,6 @@ impl Batch {
             }
             if !ranges.is_empty() {
                 crate::watch::ask_ahead(&ranges);
-                snapped = false;
             }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -15173,8 +15184,8 @@ impl Batch {
                 // Zero-alloc scoped pass: grain 1 when no-ops were already
                 // filtered out, grain 64 when checking thousands of no-ops in
                 // parallel using the lock-free `ahead` snapshot.
-                if check_noop && !snapped {
-                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                if check_noop {
+                    self.ensure_ahead_snap();
                 }
                 let ahead_snap = &self.ahead_snap;
                 if !check_noop && self.refreshes.len() > 1 {
@@ -15206,9 +15217,7 @@ impl Batch {
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else if check_noop {
-            if !snapped {
-                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-            }
+            self.ensure_ahead_snap();
             let ahead_snap = &self.ahead_snap;
             let mut noops = 0u64;
             for (shadow, from, to) in &self.refreshes {
