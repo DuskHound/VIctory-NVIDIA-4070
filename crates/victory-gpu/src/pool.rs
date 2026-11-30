@@ -1204,6 +1204,49 @@ pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetPrivateData(&KEY, &mut size, None).is_ok() }
 }
 
+/// The block `texture` was cut from, as (its pool's address, the block's
+/// index); `None` when it was not cut from a block. For
+/// [`sparse_texture_blocks`]: no pool is locked.
+pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<(usize, usize)> {
+    let mut size = std::mem::size_of::<*mut c_void>() as u32;
+    let mut unknown: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the private data under `KEY` is only ever a `Reclaim` of ours
+    // (`give_back_to`); D3D12 hands the interface back with a reference
+    // added, which `release` takes away again. The texture keeps its own
+    // reference throughout, so this never frees the piece.
+    unsafe {
+        texture.GetPrivateData(&KEY, &mut size, Some((&raw mut unknown).cast())).ok()?;
+        if unknown.is_null() {
+            return None;
+        }
+        let reclaim = &*unknown.cast::<Reclaim>();
+        let at = (std::ptr::from_ref(reclaim.to) as usize, reclaim.piece.block);
+        release(unknown);
+        Some(at)
+    }
+}
+
+/// The blocks of textures (both pools) that hold something but are less than
+/// `per_mille` thousandths full, as [`block_of`] names them: those that
+/// letting their idle textures go may empty and give back
+/// (`crate::resource`'s compaction under the PC's commit).
+pub(crate) fn sparse_texture_blocks(per_mille: u64) -> std::collections::HashSet<(usize, usize)> {
+    let mut sparse = std::collections::HashSet::new();
+    for pool in [&TEXTURES, &SMALL] {
+        let at = std::ptr::from_ref(pool) as usize;
+        let pool = lock(pool);
+        for (i, block) in pool.blocks.iter().enumerate() {
+            if let Some(block) = block
+                && block.held > 0
+                && block.held.saturating_mul(1000) < block.size.saturating_mul(per_mille)
+            {
+                sparse.insert((at, i));
+            }
+        }
+    }
+    sparse
+}
+
 /// Makes `texture` (a texture or a buffer) give `piece` back to `to` when
 /// the last reference to it goes.
 fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static Mutex<Pool<ID3D12Heap>>) {
@@ -1553,6 +1596,35 @@ mod tests {
         // A committed buffer is not one.
         let (own, _) = host.upload_buffer_own(4096).expect("a buffer");
         assert!(!in_block(&own));
+    }
+
+    /// [`block_of`] names the pool and block a resource was cut from, leaves
+    /// its reference count as it was (asked many times, the piece still
+    /// comes back once the resource goes), and is `None` for a committed one.
+    #[test]
+    fn block_of_names_the_block_and_keeps_the_count() {
+        let Some(host) = crate::host::host() else { return };
+        if !buffers_on() {
+            return;
+        }
+        let a = cpu_buffer(&host.device, CpuBuffer::Upload, 1000).expect("a buffer");
+        let b = cpu_buffer(&host.device, CpuBuffer::Upload, 1000).expect("a buffer");
+        let (pool_a, block_a) = block_of(&a.0).expect("cut from a block");
+        let (pool_b, _) = block_of(&b.0).expect("cut from a block");
+        assert_eq!(pool_a, std::ptr::from_ref(&UPLOADS) as usize);
+        assert_eq!(pool_a, pool_b);
+        for _ in 0..1000 {
+            assert_eq!(block_of(&a.0), Some((pool_a, block_a)));
+        }
+        // The last reference going gives the piece back (to its rest): had
+        // `block_of` kept one, nothing would come back.
+        let resting_before = lock(&UPLOADS).resting.len();
+        drop(a);
+        let resting_after = lock(&UPLOADS).resting.len();
+        assert_eq!(resting_after, resting_before + 1, "the piece did not come back");
+        drop(b);
+        let (own, _) = host.upload_buffer_own(4096).expect("a buffer");
+        assert_eq!(block_of(&own), None);
     }
 
     /// The card reads what the CPU wrote into an upload buffer cut from a
