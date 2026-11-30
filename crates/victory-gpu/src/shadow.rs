@@ -5819,6 +5819,25 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// A zero stamp marks a page that still needs its first copy, even when
+/// the write journal has no entries for this refresh, unless a range that
+/// holds the refresh was taken whole (`ranged`, nonzero).
+fn refresh_already_copied(written: &[(usize, u64)], mut stamps: impl Iterator<Item = u64>, ranged: u64) -> bool {
+    written.is_empty() && (ranged != 0 || stamps.all(|s| s != 0))
+}
+
+#[cfg(test)]
+#[test]
+fn empty_journal_refresh_requires_every_page_to_have_a_copy() {
+    for mask in 0..256 {
+        let stamps: Vec<u64> = (0..8).map(|p| if mask & (1 << p) == 0 { 0 } else { 7 }).collect();
+        assert_eq!(refresh_already_copied(&[], stamps.iter().copied(), 0), mask == 255);
+        assert!(refresh_already_copied(&[], stamps.iter().copied(), 5));
+        assert!(!refresh_already_copied(&[(3, 8)], stamps.iter().copied(), 0));
+        assert!(!refresh_already_copied(&[(3, 8)], stamps.iter().copied(), 5));
+    }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -7404,6 +7423,17 @@ impl Shadow {
         } else {
             (0, 0)
         };
+        let last = (to - 1) / PAGE;
+        // Nothing written since the last asking, and every page taken (or a
+        // range that holds this one taken whole, by the two slots): the walk
+        // below would find nothing to copy, and the memo nothing to keep.
+        // (The memo's slot alone does not count here: its pages never taken
+        // are what `MEMO_SAVED` counts, so those go through the walk.)
+        let stamps = self.copied[from / PAGE - base..=last - base].iter().map(|c| c.load(Ordering::Relaxed));
+        if refresh_already_copied(written, stamps, ranged_slots) {
+            self.note_ranged(from, to, now);
+            return 0;
+        }
         // Bytes the memo keeps from being copied in this refresh: of pages
         // the two slots alone would have had copied ([`MEMO_SAVED`]).
         let mut memo_kept = 0usize;
@@ -7414,7 +7444,6 @@ impl Shadow {
         // lock-free `nothing_new_with` / `nothing_new_single` readers load `copied`
         // without `copy_lock`, so stamps must be published only after their bytes land.
         let mut stamp: Vec<usize> = Vec::new();
-        let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
@@ -7472,6 +7501,17 @@ impl Shadow {
         for i in stamp {
             self.copied[i].store(now, Ordering::Release);
         }
+        self.note_ranged(from, to, now);
+        if memo_kept != 0 {
+            MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
+        }
+        bytes
+    }
+
+    /// With the light refresh: all of `[from, to)` is in the copy as of the
+    /// asking `now`, in the two slots and in the memo's slot of the range.
+    /// The caller holds `copy_lock`.
+    fn note_ranged(&self, from: usize, to: usize, now: u64) {
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
@@ -7497,10 +7537,6 @@ impl Shadow {
             }
             self.ranged_seq.store(seq + 2, Ordering::Release);
         }
-        if memo_kept != 0 {
-            MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
-        }
-        bytes
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
