@@ -166,6 +166,13 @@ $settings = @{
     VICTORY_SLOT_EVICT = '1'
     VICTORY_ALLOCATOR_TRIM = '1'
     VICTORY_BUDGET_PACK = '1'
+    # Stalls while a scene streams (RTX 5090, 9800X3D, a drive through the city): new plain buffers made resident
+    # with no wait, texture blocks and textures still waited for (110,600 waits, 20.9 s, down to 1,200, 0.2 s); and
+    # the store of 64 KiB buffers made ahead refilled while the card is up to 95% full, 2,048 kept, at normal
+    # priority (at 70% it was never refilled once the textures had filled the card). Seconds with a frame over 100 ms
+    # went from 36% to 17% with the first and to 7% with both, in the same areas.
+    VICTORY_WAIT_RESIDENT = 'textures'
+    VICTORY_AHEAD_CARD_PCT = '95'; VICTORY_BUFFERS_KEPT = '2048'; VICTORY_AHEAD_NORMAL = '1'
 }
 # PCs with 16 GB of RAM or less: the host copies of title memory are cut on a 1 MiB grid, and an ask without a
 # length (a root view) takes its 4 MiB cell from its own 256 KiB step on, not from the cell's start. Measured on an
