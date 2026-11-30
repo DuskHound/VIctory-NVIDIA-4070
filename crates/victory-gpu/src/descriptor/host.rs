@@ -20,6 +20,42 @@ use crate::host::host;
 /// is bound as its own root SRV when a shader reads guest view addresses.
 pub(crate) const VIEW_ADDRESSES_OFFSET: u64 = victory_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
 
+/// Whether a view heap's table of strides and guest addresses lies in CPU
+/// write-back memory when the lists' scratch does (`VICTORY_STRIDES_WB=1`;
+/// off unless set: write-combined upload memory, as before 26d1d102). Every
+/// shader that picks buffers from the view heap by an index it computes reads
+/// this table on the card, and on an RTX 5090 those reads are slow from
+/// write-back memory: in the opening of the game the 26 compute programs timed
+/// that read it took 6.9 ms of the card a frame instead of 1.0 (skinning, the
+/// compute graph, hair, meshlet culling), the title's lists 23 ms instead of
+/// 15, with the card 97 % busy instead of 72 % at the same power.
+fn strides_wb(scratch_wb: impl FnOnce() -> bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| strides_wb_of(std::env::var("VICTORY_STRIDES_WB").ok().as_deref(), scratch_wb))
+}
+
+/// [`strides_wb`] for the switch's value `set` (`None`: unset).
+fn strides_wb_of(set: Option<&str>, scratch_wb: impl FnOnce() -> bool) -> bool {
+    set == Some("1") && scratch_wb()
+}
+
+#[cfg(test)]
+mod strides_wb_tests {
+    use super::strides_wb_of;
+
+    #[test]
+    fn the_strides_table_is_in_upload_memory_unless_asked_for() {
+        // Unset or anything but 1: upload memory, whatever the scratch's kind.
+        for set in [None, Some("0"), Some("")] {
+            assert!(!strides_wb_of(set, || true));
+            assert!(!strides_wb_of(set, || false));
+        }
+        // Asked for: where the scratch is write-back too.
+        assert!(strides_wb_of(Some("1"), || true));
+        assert!(!strides_wb_of(Some("1"), || false));
+    }
+}
+
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
 /// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
@@ -3407,7 +3443,7 @@ impl HostHeap {
             .then(|| {
                 // Header, one address per fitted title slot, and a null sentinel.
                 let bytes = VIEW_ADDRESSES_OFFSET + (u64::from(count) + 2) * 8;
-                let (buffer, data, wb) = host.upload_buffer_maybe_wb(bytes, crate::host::scratch_wb(host))?;
+                let (buffer, data, wb) = host.upload_buffer_maybe_wb(bytes, strides_wb(|| crate::host::scratch_wb(host)))?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
