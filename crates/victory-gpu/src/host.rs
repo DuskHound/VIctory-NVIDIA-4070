@@ -429,6 +429,10 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             Ok(())
         }
     })?;
+    // (The thread that makes lists' memory ahead counts its own.)
+    if reserve::own_wait(true, started) {
+        return Ok(());
+    }
     if !flushed {
         MAPPED[3].fetch_add(1, Ordering::Relaxed);
         return Ok(());
@@ -633,6 +637,10 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
+    // (The thread that makes lists' memory ahead counts its own.)
+    if reserve::own_wait(false, started) {
+        return made;
+    }
     let us = started.elapsed().as_micros() as u64;
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
@@ -3591,6 +3599,27 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
             return Some((chunk, size));
         }
     }
+    // None kept: one made ahead, resident already ([`reserve`]), else one made
+    // now, waited for on this thread.
+    let lane = reserve::chunk_lane(host, size, wb, shared);
+    if let Some(chunk) = lane.and_then(reserve::take_chunk) {
+        ALIVE[1].fetch_add(1, Ordering::Relaxed);
+        ALIVE[2].fetch_add(size, Ordering::Relaxed);
+        return Some((chunk, size));
+    }
+    let started = Instant::now();
+    let chunk = new_chunk(host, size, wb, shared)?;
+    if lane.is_some() {
+        reserve::made_by_list(started);
+    }
+    ALIVE[1].fetch_add(1, Ordering::Relaxed);
+    ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    Some((chunk, size))
+}
+
+/// A new scratch chunk of `size` bytes: in shared memory with `shared`, else
+/// upload memory, write-back if `wb` asks and the host gives it.
+fn new_chunk(host: &Host, size: u64, wb: bool, shared: bool) -> Option<Chunk> {
     let (buffer, data, actual_wb) = if shared {
         let (b, d) = host.shared_buffer(size)?;
         (b, d, false)
@@ -3600,15 +3629,12 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
     name(&buffer, || if shared { "list shared scratch" } else { "list scratch" }.into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    ALIVE[1].fetch_add(1, Ordering::Relaxed);
-    ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    let chunk = Chunk {
+    Some(Chunk {
         buffer,
         data: data as usize,
         gpu,
         wb: actual_wb,
-    };
-    Some((chunk, size))
+    })
 }
 
 /// A kept chunk matching `fits` for a list that asks for `size` bytes, and
@@ -3853,6 +3879,8 @@ fn sweep_spare_chunks() {
 /// Returns the bytes freed; zero if the pools were already empty.
 pub fn trim_spare_chunks() -> u64 {
     uav_pool::trim_uav_spare_pressure();
+    // The chunks made ahead go too: what calls this wants the memory back.
+    let ahead = reserve::let_go_chunks();
     let mut left = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     let mut freed: Vec<(Chunk, u64)> = Vec::new();
     for pool in [&SPARE, &SPARE_SHARED] {
@@ -3873,7 +3901,7 @@ pub fn trim_spare_chunks() -> u64 {
         }
     }
     if freed.is_empty() {
-        return 0;
+        return ahead;
     }
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -3882,7 +3910,7 @@ pub fn trim_spare_chunks() -> u64 {
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
-    bytes
+    bytes + ahead
 }
 
 /// Every spare no list holds, at once: the scratch chunks and the pooled copy sources
@@ -3903,6 +3931,8 @@ fn free_all_spares() -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    // (And the chunks made ahead, in the same budget.)
+    bytes += reserve::let_go_chunks();
     let mut uploads = Vec::new();
     for spare in &UPLOAD_SPARE {
         let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
@@ -7460,6 +7490,7 @@ mod panel;
 pub(crate) mod place;
 mod pacing;
 mod recycle;
+mod reserve;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
 /// again from [`recycle`] (`VICTORY_BUFFER_POOL=1`) or made by `make`. Its

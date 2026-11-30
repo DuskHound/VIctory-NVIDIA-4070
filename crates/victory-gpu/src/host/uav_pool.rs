@@ -103,7 +103,18 @@ pub(super) fn take_uav(host: &Host, size: u64) -> Option<ID3D12Resource> {
         return Some(buffer);
     }
     UAV_SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
-    host.uav_buffer(size)
+    // None kept: one made ahead, resident and mapped already (`reserve`),
+    // else one made now, waited for on this thread.
+    if !super::reserve::card_lane(size) {
+        return host.uav_buffer(size);
+    }
+    if let Some(buffer) = super::reserve::take_card() {
+        return Some(buffer);
+    }
+    let started = std::time::Instant::now();
+    let made = host.uav_buffer(size);
+    super::reserve::made_by_list(started);
+    made
 }
 
 /// Returns `COMMON`-state UAV buffers whose GPU work has completed to
