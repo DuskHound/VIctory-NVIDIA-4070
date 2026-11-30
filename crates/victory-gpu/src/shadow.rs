@@ -2512,25 +2512,90 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// How many scoped passes may stand at once (for example an outer refresh
+/// batch plus nested `Shadow::take_all` passes for >= 1 MiB copies).
+const MAX_SCOPED: usize = 16;
+const _: () = assert!(MAX_SCOPED <= 32);
+
 #[derive(Clone, Copy)]
 struct ScopedWork(*const (dyn Fn(usize, usize) + Sync));
 
-// SAFETY: `wide_each_scoped` keeps the borrowed closure alive until every
-// helper has left `help_scoped` (`running == 0`) and `work` is `None`.
+// SAFETY: `SlotGuard` keeps the borrowed closure alive until every helper has
+// left `run_scoped_helper` (`atomics.running == 0`) and cleared `q.scoped[slot]`.
 unsafe impl Send for ScopedWork {}
+
+#[derive(Clone, Copy)]
+struct ScopedPick {
+    slot: usize,
+    work: ScopedWork,
+    len: usize,
+    grain: usize,
+    chunks: usize,
+    ancestors: u32,
+}
 
 struct ScopedTask {
     work: ScopedWork,
     len: usize,
     grain: usize,
     chunks: usize,
-    panicked: bool,
+    /// Active enclosing scoped slots on the thread that started this pass.
+    /// A waiting owner helps only passes whose mask holds its own slot bit,
+    /// avoiding cross-caller stealing and wait-for cycles.
+    ancestors: u32,
+    waiting: bool,
+}
+
+#[repr(align(64))]
+struct ScopedAtomics {
+    /// Unclaimed chunks remaining (> 0 while helpers may enter this slot).
+    rem: std::sync::atomic::AtomicIsize,
+    /// Helpers currently executing this slot (the owner is not counted).
+    running: AtomicUsize,
+    /// Active descendant slots nested under this slot (`bit i` => slot `i`).
+    children: std::sync::atomic::AtomicU32,
+    /// Set by any helper that catches a panic while executing this slot.
+    panicked: std::sync::atomic::AtomicBool,
+}
+
+impl ScopedAtomics {
+    const fn new() -> Self {
+        Self {
+            rem: std::sync::atomic::AtomicIsize::new(0),
+            running: AtomicUsize::new(0),
+            children: std::sync::atomic::AtomicU32::new(0),
+            panicked: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct AlignedU64(AtomicU64);
+
+thread_local! {
+    /// Bitmask of active scoped slots enclosing this thread (`0` outside).
+    static SCOPED_ANCESTORS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct AncestorsGuard(u32);
+
+impl AncestorsGuard {
+    fn enter(next: u32) -> Self {
+        let prev = SCOPED_ANCESTORS.get();
+        SCOPED_ANCESTORS.set(next);
+        Self(prev)
+    }
+}
+
+impl Drop for AncestorsGuard {
+    fn drop(&mut self) {
+        SCOPED_ANCESTORS.set(self.0);
+    }
 }
 
 struct WorkQueue {
     jobs: std::collections::VecDeque<Job>,
-    scoped: Option<ScopedTask>,
-    scoped_waiting: bool,
+    scoped: [Option<ScopedTask>; MAX_SCOPED],
 }
 
 /// Threads kept for [`wide`]: what they are to do, and the word that there
@@ -2541,15 +2606,17 @@ struct Workers {
     idle: std::sync::Condvar,
     /// How many queued `Job`s there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
-    /// Unclaimed chunks of the active scoped task (> 0 while work remains).
-    scoped_rem: std::sync::atomic::AtomicIsize,
-    /// Helpers currently executing the active scoped task.
-    scoped_running: AtomicUsize,
+    /// Bitmask of scoped slots with unclaimed chunks (`bit i` => slot `i`).
+    scoped_ready: std::sync::atomic::AtomicU32,
     /// How many [`Hot`] stand: while one does, an idle helper waits awake
     /// ([`passes_hot_us`]).
     hot: AtomicUsize,
-    /// [`now_us`] of the last job begun or ended, or of the last [`hot`].
-    busy_at: AtomicU64,
+    /// [`now_us`] of the last job begun or ended, or of the last [`hot`],
+    /// kept on its own cache line so helper writes do not dirty `there` and
+    /// `scoped_ready` while idle helpers spin on them.
+    busy_at: AlignedU64,
+    /// Per-slot atomic progress counters for active scoped tasks.
+    scoped: [ScopedAtomics; MAX_SCOPED],
 }
 
 /// Microseconds since the first call (for [`Workers::busy_at`]).
@@ -2606,7 +2673,7 @@ pub(crate) fn hot() -> Hot {
         return Hot(false);
     }
     let workers = workers();
-    workers.busy_at.store(now_us(), Ordering::Relaxed);
+    workers.busy_at.0.store(now_us(), Ordering::Relaxed);
     if workers.hot.fetch_add(1, Ordering::AcqRel) == 0 {
         // Woken now, they are awake when the first pass comes.
         let _queue = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -2628,7 +2695,7 @@ fn stay_awake(workers: &Workers) -> bool {
     let most = passes_hot_us();
     most != 0
         && workers.hot.load(Ordering::Acquire) > 0
-        && now_us().saturating_sub(workers.busy_at.load(Ordering::Relaxed)) < most
+        && now_us().saturating_sub(workers.busy_at.0.load(Ordering::Relaxed)) < most
 }
 
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
@@ -2696,38 +2763,96 @@ fn wide_threads() -> usize {
     asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
 }
 
-fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {
-    workers.busy_at.store(now_us(), Ordering::Relaxed);
+/// Picks the deepest runnable scoped slot under `workers.queue`, incrementing
+/// its `running` count before releasing the lock. When `ancestor` is `Some(s)`,
+/// only passes nested under slot `s` are considered.
+fn pick_scoped(q: &WorkQueue, workers: &Workers, ancestor: Option<usize>) -> Option<ScopedPick> {
+    let required = ancestor.map_or(0u32, |s| 1u32 << s);
+    let mut best: Option<(usize, u32)> = None;
+    for (idx, slot) in q.scoped.iter().enumerate() {
+        let Some(task) = slot.as_ref() else {
+            continue;
+        };
+        if (task.ancestors & required) != required || workers.scoped[idx].rem.load(Ordering::Relaxed) <= 0 {
+            continue;
+        }
+        let depth = task.ancestors.count_ones();
+        if best.is_none_or(|(_, d)| depth > d) {
+            best = Some((idx, depth));
+        }
+    }
+    let (idx, _) = best?;
+    let task = q.scoped[idx].as_ref()?;
+    workers.scoped[idx].running.fetch_add(1, Ordering::AcqRel);
+    Some(ScopedPick {
+        slot: idx,
+        work: task.work,
+        len: task.len,
+        grain: task.grain,
+        chunks: task.chunks,
+        ancestors: task.ancestors,
+    })
+}
+
+struct HelperGuard<'a> {
+    workers: &'a Workers,
+    slot: usize,
+    completed: bool,
+}
+
+impl Drop for HelperGuard<'_> {
+    fn drop(&mut self) {
+        let atomics = &self.workers.scoped[self.slot];
+        if !self.completed {
+            atomics.rem.store(0, Ordering::Release);
+            self.workers.scoped_ready.fetch_and(!(1u32 << self.slot), Ordering::Release);
+            atomics.panicked.store(true, Ordering::Release);
+        }
+        self.workers.busy_at.0.store(now_us(), Ordering::Relaxed);
+        if atomics.running.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let q = self.workers.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.scoped[self.slot].as_ref().is_some_and(|s| s.waiting) {
+                self.workers.idle.notify_all();
+            }
+        }
+    }
+}
+
+fn run_scoped_helper(workers: &Workers, pick: ScopedPick) {
+    let mut guard = HelperGuard {
+        workers,
+        slot: pick.slot,
+        completed: false,
+    };
+    let _ancestors = AncestorsGuard::enter(pick.ancestors | (1u32 << pick.slot));
+    let atomics = &workers.scoped[pick.slot];
+    workers.busy_at.0.store(now_us(), Ordering::Relaxed);
     let _working = crate::timeline::span("a scoped job for another thread");
     let mut panicked = false;
     loop {
-        let prev = workers.scoped_rem.fetch_sub(1, Ordering::Relaxed);
-        if prev <= 0 {
-            break;
+        let prev = atomics.rem.fetch_sub(1, Ordering::Relaxed);
+        if prev <= 1 {
+            // Clear the ready bit before `running.fetch_sub(1, AcqRel)` in `HelperGuard`
+            // so a future generation reusing `pick.slot` can never observe a stale clear.
+            workers.scoped_ready.fetch_and(!(1u32 << pick.slot), Ordering::Release);
+            if prev <= 0 {
+                break;
+            }
         }
-        let chunk_idx = chunks - prev as usize;
-        let lo = chunk_idx * grain;
-        let hi = (lo + grain).min(len);
-        // SAFETY: counted in `scoped_running`, so `wide_each_scoped` has not returned.
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(lo, hi) }));
-        if ran.is_err() {
+        let chunk_idx = pick.chunks - prev as usize;
+        let lo = chunk_idx * pick.grain;
+        let hi = (lo + pick.grain).min(pick.len);
+        // SAFETY: counted in `atomics.running`, so `SlotGuard` has not cleared `pick.slot`.
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*pick.work.0)(lo, hi) }));
+        if let Err(payload) = ran {
+            // Drop the payload inside `catch_unwind` so a panicking drop
+            // cannot unwind out of a waiting owner's help loop.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)));
             panicked = true;
             break;
         }
     }
-    workers.busy_at.store(now_us(), Ordering::Relaxed);
-    if panicked {
-        let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = q.scoped.as_mut() {
-            s.panicked = true;
-        }
-    }
-    if workers.scoped_running.fetch_sub(1, Ordering::AcqRel) == 1 {
-        let q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.scoped_waiting {
-            workers.idle.notify_all();
-        }
-    }
+    guard.completed = !panicked;
 }
 
 fn workers() -> &'static Workers {
@@ -2736,16 +2861,15 @@ fn workers() -> &'static Workers {
     let workers = WORKERS.get_or_init(|| Workers {
         queue: Mutex::new(WorkQueue {
             jobs: std::collections::VecDeque::new(),
-            scoped: None,
-            scoped_waiting: false,
+            scoped: [const { None }; MAX_SCOPED],
         }),
         more: std::sync::Condvar::new(),
         idle: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
-        scoped_rem: std::sync::atomic::AtomicIsize::new(0),
-        scoped_running: AtomicUsize::new(0),
+        scoped_ready: std::sync::atomic::AtomicU32::new(0),
         hot: AtomicUsize::new(0),
-        busy_at: AtomicU64::new(0),
+        busy_at: AlignedU64(AtomicU64::new(0)),
+        scoped: [const { ScopedAtomics::new() }; MAX_SCOPED],
     });
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
@@ -2755,19 +2879,22 @@ fn workers() -> &'static Workers {
                 let workers = WORKERS.get().expect("made above");
                 enum Pick {
                     Job(Job),
-                    Scoped(ScopedWork, usize, usize, usize),
+                    Scoped(ScopedPick),
                 }
                 loop {
                     priority.keep();
                     let pick = 'found: loop {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0 || workers.scoped_rem.load(Ordering::Acquire) > 0);
+                        spin(|| {
+                            workers.there.load(Ordering::Acquire) > 0
+                                || workers.scoped_ready.load(Ordering::Acquire) != 0
+                        });
                         // While a submission is prepared: awake until work
                         // comes (`passes_hot_us`).
                         let mut turns = 0u32;
                         while workers.there.load(Ordering::Acquire) == 0
-                            && workers.scoped_rem.load(Ordering::Acquire) <= 0
+                            && workers.scoped_ready.load(Ordering::Acquire) == 0
                             && stay_awake(workers)
                         {
                             for _ in 0..32 {
@@ -2780,12 +2907,8 @@ fn workers() -> &'static Workers {
                         }
                         let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(ref s) = q.scoped
-                                && workers.scoped_rem.load(Ordering::Relaxed) > 0
-                            {
-                                let pick = Pick::Scoped(s.work, s.len, s.grain, s.chunks);
-                                workers.scoped_running.fetch_add(1, Ordering::AcqRel);
-                                break 'found pick;
+                            if let Some(pick) = pick_scoped(&q, workers, None) {
+                                break 'found Pick::Scoped(pick);
                             }
                             if let Some(job) = q.jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
@@ -2798,12 +2921,14 @@ fn workers() -> &'static Workers {
                         }
                     };
                     match pick {
-                        Pick::Scoped(work, len, grain, chunks) => run_scoped_helper(workers, work, len, grain, chunks),
+                        Pick::Scoped(pick) => {
+                            run_scoped_helper(workers, pick);
+                        }
                         Pick::Job(job) => {
-                            workers.busy_at.store(now_us(), Ordering::Relaxed);
+                            workers.busy_at.0.store(now_us(), Ordering::Relaxed);
                             let _working = crate::timeline::span("a job for another thread");
                             job();
-                            workers.busy_at.store(now_us(), Ordering::Relaxed);
+                            workers.busy_at.0.store(now_us(), Ordering::Relaxed);
                         }
                     }
                 }
@@ -2890,6 +3015,7 @@ impl Drop for Beside {
             match job {
                 Some(job) => {
                     workers.there.fetch_sub(1, Ordering::AcqRel);
+                    let _reset = AncestorsGuard::enter(0);
                     job()
                 }
                 None => break,
@@ -2959,10 +3085,102 @@ pub(crate) fn nothing_new_all<'a>(spans: impl Iterator<Item = (&'a Shadow, usize
     same
 }
 
-/// Zero-allocation scoped parallel chunked iteration over `0..len` in steps
-/// of `grain`, running on the persistent `victory-wide` helpers and this thread.
-/// Shares `workers.queue` directly (1 lock on entry, 0 locks on exit for
-/// non-last helpers, 0 heap allocations). Falls back inline if nested.
+/// Joins helpers and clears a claimed scoped slot on normal return or unwind,
+/// keeping the erased closure pointer valid for the full lifetime of the slot.
+struct SlotGuard<'a> {
+    workers: &'a Workers,
+    slot: usize,
+    ancestors: u32,
+    cleaned: bool,
+}
+
+impl SlotGuard<'_> {
+    fn finish_inner(&mut self) -> bool {
+        if self.cleaned {
+            return false;
+        }
+        let atomics = &self.workers.scoped[self.slot];
+        atomics.rem.store(0, Ordering::Release);
+        self.workers.scoped_ready.fetch_and(!(1u32 << self.slot), Ordering::Release);
+        self.workers.busy_at.0.store(now_us(), Ordering::Relaxed);
+        let mut q = loop {
+            if atomics.running.load(Ordering::Acquire) != 0
+                && (self.workers.scoped_ready.load(Ordering::Acquire) & atomics.children.load(Ordering::Acquire)) != 0
+            {
+                let help = {
+                    let q = self.workers.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    pick_scoped(&q, self.workers, Some(self.slot))
+                };
+                if let Some(pick) = help {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_scoped_helper(self.workers, pick);
+                    }));
+                    continue;
+                }
+            }
+            let done_or_child = || {
+                atomics.running.load(Ordering::Acquire) == 0
+                    || (self.workers.scoped_ready.load(Ordering::Acquire) & atomics.children.load(Ordering::Acquire))
+                        != 0
+            };
+            spin_for(wait_spin(), done_or_child);
+            spin(done_or_child);
+            let mut q = self.workers.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let help = loop {
+                if atomics.running.load(Ordering::Acquire) == 0 {
+                    break None;
+                }
+                if let Some(pick) = pick_scoped(&q, self.workers, Some(self.slot)) {
+                    break Some(pick);
+                }
+                if let Some(s) = q.scoped[self.slot].as_mut() {
+                    s.waiting = true;
+                }
+                q = self.workers.idle.wait(q).unwrap_or_else(|e| e.into_inner());
+                if let Some(s) = q.scoped[self.slot].as_mut() {
+                    s.waiting = false;
+                }
+            };
+            match help {
+                Some(pick) => {
+                    drop(q);
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_scoped_helper(self.workers, pick);
+                    }));
+                }
+                None => break q,
+            }
+        };
+        let panicked = atomics.panicked.load(Ordering::Acquire);
+        let mut mask = self.ancestors;
+        while mask != 0 {
+            let a = mask.trailing_zeros() as usize;
+            self.workers.scoped[a].children.fetch_and(!(1u32 << self.slot), Ordering::Release);
+            mask &= mask - 1;
+        }
+        debug_assert_eq!(atomics.children.load(Ordering::Acquire), 0);
+        q.scoped[self.slot] = None;
+        self.cleaned = true;
+        panicked
+    }
+
+    fn finish(mut self) -> bool {
+        self.finish_inner()
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.cleaned {
+            let _ = self.finish_inner();
+        }
+    }
+}
+
+/// Runs `f` over `0..len` in steps of `grain` on the kept threads and this
+/// one, without allocating jobs. Up to [`MAX_SCOPED`] passes may stand at once
+/// so nested calls such as [`Shadow::take_all`] still fan out across idle
+/// helpers and their own waiting outer owner; extra passes run inline.
 pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     let grain = grain.max(1);
     if len == 0 {
@@ -2974,30 +3192,47 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    // SAFETY: erased lifetime is strictly bounded by `q.scoped = None` after
-    // `scoped_running == 0` below before this function returns or unwinds.
+    // SAFETY: `SlotGuard` joins every helper (`atomics.running == 0`) and
+    // clears `q.scoped[slot]` before `wide_each_scoped` returns or unwinds.
     let work = ScopedWork(unsafe {
         std::mem::transmute::<*const (dyn Fn(usize, usize) + Sync + '_), *const (dyn Fn(usize, usize) + Sync + 'static)>(f)
     });
     let chunks = len.div_ceil(grain);
+    let my_ancestors = SCOPED_ANCESTORS.get();
     let claimed = {
         let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.scoped.is_some() {
-            false
-        } else {
-            q.scoped = Some(ScopedTask {
+        let free = q.scoped.iter().position(Option::is_none);
+        if let Some(slot) = free {
+            let atomics = &workers.scoped[slot];
+            debug_assert_eq!(atomics.running.load(Ordering::Relaxed), 0);
+            debug_assert_eq!(atomics.children.load(Ordering::Relaxed), 0);
+            atomics.rem.store(chunks as isize, Ordering::Release);
+            atomics.panicked.store(false, Ordering::Relaxed);
+            q.scoped[slot] = Some(ScopedTask {
                 work,
                 len,
                 grain,
                 chunks,
-                panicked: false,
+                ancestors: my_ancestors,
+                waiting: false,
             });
-            q.scoped_waiting = false;
-            workers.scoped_rem.store(chunks as isize, Ordering::Release);
-            true
+            let mut wake_outer = false;
+            let mut mask = my_ancestors;
+            while mask != 0 {
+                let a = mask.trailing_zeros() as usize;
+                workers.scoped[a].children.fetch_or(1u32 << slot, Ordering::Release);
+                if q.scoped[a].as_ref().is_some_and(|t| t.waiting) {
+                    wake_outer = true;
+                }
+                mask &= mask - 1;
+            }
+            workers.scoped_ready.fetch_or(1u32 << slot, Ordering::Release);
+            Some((slot, wake_outer))
+        } else {
+            None
         }
     };
-    if !claimed {
+    let Some((slot, wake_outer)) = claimed else {
         let mut lo = 0;
         while lo < len {
             let hi = (lo + grain).min(len);
@@ -3005,41 +3240,39 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
             lo = hi;
         }
         return;
-    }
+    };
+    let slot_guard = SlotGuard {
+        workers,
+        slot,
+        ancestors: my_ancestors,
+        cleaned: false,
+    };
     let wake = (chunks - 1).min(wide_threads());
     if wake >= wide_threads() {
         workers.more.notify_all();
     } else {
         (0..wake).for_each(|_| workers.more.notify_one());
     }
-    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if wake_outer {
+        workers.idle.notify_all();
+    }
+    let atomics = &workers.scoped[slot];
+    {
+        let _ancestors = AncestorsGuard::enter(my_ancestors | (1u32 << slot));
         loop {
-            let prev = workers.scoped_rem.fetch_sub(1, Ordering::Relaxed);
-            if prev <= 0 {
-                break;
+            let prev = atomics.rem.fetch_sub(1, Ordering::Relaxed);
+            if prev <= 1 {
+                workers.scoped_ready.fetch_and(!(1u32 << slot), Ordering::Release);
+                if prev <= 0 {
+                    break;
+                }
             }
             let chunk_idx = chunks - prev as usize;
             let lo = chunk_idx * grain;
             f(lo, (lo + grain).min(len));
         }
-    }));
-    workers.scoped_rem.store(0, Ordering::Release);
-    workers.busy_at.store(now_us(), Ordering::Relaxed);
-    spin(|| workers.scoped_running.load(Ordering::Acquire) == 0);
-    let panicked = {
-        let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if workers.scoped_running.load(Ordering::Acquire) > 0 {
-            q.scoped_waiting = true;
-            while workers.scoped_running.load(Ordering::Acquire) > 0 {
-                q = workers.idle.wait(q).unwrap_or_else(|e| e.into_inner());
-            }
-            q.scoped_waiting = false;
-        }
-        q.scoped.take().is_some_and(|s| s.panicked)
-    };
-    if let Err(panic) = ran {
-        std::panic::resume_unwind(panic);
     }
+    let panicked = slot_guard.finish();
     assert!(!panicked, "a scoped wide job panicked");
 }
 
@@ -3518,8 +3751,40 @@ mod wide_tests {
         }
     }
 
+    /// Serializes `wide_tests` that inspect or saturate global `WORKERS` scoped
+    /// slot capacity so parallel test threads do not interfere with assertions.
+    static SCOPED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn assert_all_scoped_slots_clean() {
+        let workers = super::workers();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        loop {
+            let q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let clean = q.scoped.iter().all(Option::is_none)
+                && workers.scoped_ready.load(Ordering::Acquire) == 0
+                && workers
+                    .scoped
+                    .iter()
+                    .all(|s| s.running.load(Ordering::Acquire) == 0 && s.children.load(Ordering::Acquire) == 0);
+            if clean {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                assert!(q.scoped.iter().all(Option::is_none), "a scoped slot was leaked");
+                assert_eq!(workers.scoped_ready.load(Ordering::Acquire), 0, "scoped_ready bit leaked");
+                for (i, slot) in workers.scoped.iter().enumerate() {
+                    assert_eq!(slot.running.load(Ordering::Acquire), 0, "slot {i} running count leaked");
+                    assert_eq!(slot.children.load(Ordering::Acquire), 0, "slot {i} children mask leaked");
+                }
+            }
+            drop(q);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn wide_each_scoped_visits_every_index_once_and_handles_nesting() {
+        let _guard = SCOPED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for &(len, grain) in &[(0, 1), (1, 1), (7, 8), (64, 1), (1000, 8), (1003, 13)] {
             let hits: Vec<AtomicUsize> = (0..len).map(|_| AtomicUsize::new(0)).collect();
             super::wide_each_scoped(len, grain, &|lo, hi| {
@@ -3531,7 +3796,7 @@ mod wide_tests {
                 assert_eq!(slot.load(Ordering::Relaxed), 1, "len={len} grain={grain} index={i}");
             }
         }
-        // Nested call inside an active scoped batch must fall back inline without deadlocking.
+        // Nested call inside an active scoped batch must complete every index without deadlocking.
         let total = AtomicUsize::new(0);
         super::wide_each_scoped(32, 4, &|lo, hi| {
             super::wide_each_scoped(hi - lo, 2, &|a, b| {
@@ -3539,6 +3804,310 @@ mod wide_tests {
             });
         });
         assert_eq!(total.load(Ordering::Relaxed), 32);
+        assert_all_scoped_slots_clean();
+    }
+
+    /// Proves that a nested `wide_each_scoped` (the `Batch::refresh_front_spans`
+    /// -> `Shadow::take_all` path) fans out across multiple threads via a
+    /// deterministic rendezvous rather than serializing inline.
+    #[test]
+    fn nested_wide_each_scoped_fans_out_in_parallel() {
+        let _guard = SCOPED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = (std::sync::Mutex::new(0usize), std::sync::Condvar::new());
+        let saw_parallel = std::sync::atomic::AtomicBool::new(false);
+        let outer_hits: Vec<AtomicUsize> = (0..8).map(|_| AtomicUsize::new(0)).collect();
+        let inner_hits: Vec<AtomicUsize> = (0..16).map(|_| AtomicUsize::new(0)).collect();
+        super::wide_each_scoped(8, 1, &|lo, hi| {
+            for i in lo..hi {
+                outer_hits[i].fetch_add(1, Ordering::Relaxed);
+                if i == 0 {
+                    super::wide_each_scoped(16, 1, &|a, b| {
+                        for j in a..b {
+                            inner_hits[j].fetch_add(1, Ordering::Relaxed);
+                            let mut n = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                            *n += 1;
+                            if *n >= 2 {
+                                saw_parallel.store(true, Ordering::Release);
+                                gate.1.notify_all();
+                            } else {
+                                let (n, _) = gate
+                                    .1
+                                    .wait_timeout_while(n, std::time::Duration::from_secs(5), |c| *c < 2)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if *n >= 2 {
+                                    saw_parallel.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        assert!(outer_hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+        assert!(inner_hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+        assert!(
+            saw_parallel.load(Ordering::Acquire),
+            "nested wide_each_scoped serialized instead of fanning out across helpers"
+        );
+        assert_all_scoped_slots_clean();
+    }
+
+    /// Waiting outer owners help their own nested descendants, but never steal
+    /// nested work belonging to an unrelated concurrent top-level caller.
+    #[test]
+    fn waiting_owner_steals_own_descendant_and_not_foreign_caller() {
+        let _guard = SCOPED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let owner_tid = std::thread::current().id();
+        let helper_started = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let owner_helped = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let inner_chunks = super::wide_threads() + 4;
+        let inner_hits = AtomicUsize::new(0);
+
+        super::wide_each_scoped(2, 1, &|lo, hi| {
+            for _ in lo..hi {
+                if std::thread::current().id() == owner_tid {
+                    // Hold chunk 0 only until a helper enters chunk 1, then return
+                    // so `owner_tid` enters `SlotGuard` wait while the helper runs
+                    // the nested pass.
+                    let s = helper_started.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let (s, _) = helper_started
+                        .1
+                        .wait_timeout_while(s, std::time::Duration::from_secs(5), |v| !*v)
+                        .unwrap_or_else(|e| e.into_inner());
+                    assert!(*s, "timed out waiting for helper to claim second outer chunk");
+                } else {
+                    *helper_started.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    helper_started.1.notify_all();
+                    super::wide_each_scoped(inner_chunks, 1, &|a, b| {
+                        inner_hits.fetch_add(b - a, Ordering::Relaxed);
+                        if std::thread::current().id() == owner_tid {
+                            *owner_helped.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                            owner_helped.1.notify_all();
+                        } else {
+                            let h = owner_helped.0.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = owner_helped
+                                .1
+                                .wait_timeout_while(h, std::time::Duration::from_secs(5), |v| !*v)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                    });
+                }
+            }
+        });
+        assert_eq!(inner_hits.load(Ordering::Relaxed), inner_chunks);
+        assert!(
+            *owner_helped.0.lock().unwrap_or_else(|e| e.into_inner()),
+            "waiting outer owner did not steal its own nested descendant"
+        );
+
+        // Foreign isolation: a waiting top-level owner `t1` must never steal
+        // nested work spawned by an unrelated concurrent caller `t2`.
+        let t1_waiting = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let t2_done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let t1_tid_box = Arc::new(std::sync::OnceLock::new());
+        let t1_waiting_c = t1_waiting.clone();
+        let t2_done_c = t2_done.clone();
+        let t1_tid_c = t1_tid_box.clone();
+        let t1 = std::thread::spawn(move || {
+            let my_tid = std::thread::current().id();
+            let _ = t1_tid_c.set(my_tid);
+            super::wide_each_scoped(2, 1, &|lo, hi| {
+                for _ in lo..hi {
+                    if std::thread::current().id() == my_tid {
+                        let w = t1_waiting_c.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = t1_waiting_c
+                            .1
+                            .wait_timeout_while(w, std::time::Duration::from_secs(5), |v| !*v)
+                            .unwrap_or_else(|e| e.into_inner());
+                    } else {
+                        *t1_waiting_c.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        t1_waiting_c.1.notify_all();
+                        let d = t2_done_c.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = t2_done_c
+                            .1
+                            .wait_timeout_while(d, std::time::Duration::from_secs(5), |v| !*v)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            });
+        });
+        {
+            let w = t1_waiting.0.lock().unwrap_or_else(|e| e.into_inner());
+            let (w, _) = t1_waiting
+                .1
+                .wait_timeout_while(w, std::time::Duration::from_secs(5), |v| !*v)
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(*w, "t1 helper never entered");
+        }
+        let t1_tid = *t1_tid_box.get().expect("t1 set its thread id");
+        let stolen_by_t1 = std::sync::atomic::AtomicBool::new(false);
+        for _ in 0..8 {
+            super::wide_each_scoped(4, 1, &|lo, hi| {
+                for i in lo..hi {
+                    if i == 0 {
+                        super::wide_each_scoped(16, 1, &|_, _| {
+                            if std::thread::current().id() == t1_tid {
+                                stolen_by_t1.store(true, Ordering::Release);
+                            }
+                            busy(50);
+                        });
+                    }
+                }
+            });
+        }
+        *t2_done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        t2_done.1.notify_all();
+        t1.join().expect("t1 panicked");
+        assert!(
+            !stolen_by_t1.load(Ordering::Acquire),
+            "waiting outer owner stole nested work from an unrelated top-level caller"
+        );
+        assert_all_scoped_slots_clean();
+    }
+
+    /// Deep nesting past `MAX_SCOPED`, concurrent top-level callers, and both
+    /// helper and owner panics must never deadlock, leak slots, or skip joining.
+    #[test]
+    fn nested_wide_each_scoped_handles_overflow_concurrency_and_panics() {
+        let _guard = SCOPED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1. Nest linearly past `MAX_SCOPED` and verify overflow fallback runs.
+        let saw_full = std::sync::atomic::AtomicBool::new(false);
+        fn deep_chain(depth: usize, leaves: &AtomicUsize, saw_full: &std::sync::atomic::AtomicBool) {
+            if depth == 0 {
+                let q = super::workers().queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.scoped.iter().all(Option::is_some) {
+                    saw_full.store(true, Ordering::Release);
+                }
+                leaves.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            super::wide_each_scoped(2, 1, &|lo, hi| {
+                for i in lo..hi {
+                    if i == 0 {
+                        deep_chain(depth - 1, leaves, saw_full);
+                    } else {
+                        leaves.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        let leaves = AtomicUsize::new(0);
+        deep_chain(super::MAX_SCOPED + 4, &leaves, &saw_full);
+        assert_eq!(leaves.load(Ordering::Relaxed), super::MAX_SCOPED + 5);
+        assert!(saw_full.load(Ordering::Acquire), "deep_chain never saturated MAX_SCOPED slots");
+
+        // 2-way branching to depth 6 (64 leaves) under slot contention.
+        fn recurse(depth: usize, leaves: &AtomicUsize) {
+            if depth == 0 {
+                leaves.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            super::wide_each_scoped(2, 1, &|lo, hi| {
+                for _ in lo..hi {
+                    recurse(depth - 1, leaves);
+                }
+            });
+        }
+        leaves.store(0, Ordering::Relaxed);
+        recurse(6, &leaves);
+        assert_eq!(leaves.load(Ordering::Relaxed), 1 << 6);
+
+        // 2. Concurrent top-level callers with nested batches must not deadlock.
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let count = count.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..8 {
+                    super::wide_each_scoped(16, 2, &|lo, hi| {
+                        super::wide_each_scoped(hi - lo, 1, &|a, b| {
+                            count.fetch_add(b - a, Ordering::Relaxed);
+                        });
+                    });
+                }
+            }));
+        }
+        for t in threads {
+            t.join().expect("concurrent caller panicked");
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 4 * 8 * 16);
+
+        // 3a. Deterministic helper panic: owner returns cleanly and must observe
+        // the helper's panic via `atomics.panicked` without leaking the slot.
+        let owner_tid = std::thread::current().id();
+        let helper_panicked = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::wide_each_scoped(2, 1, &|lo, hi| {
+                for _ in lo..hi {
+                    if std::thread::current().id() == owner_tid {
+                        let p = helper_panicked.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let (p, _) = helper_panicked
+                            .1
+                            .wait_timeout_while(p, std::time::Duration::from_secs(5), |v| !*v)
+                            .unwrap_or_else(|e| e.into_inner());
+                        assert!(*p, "helper never claimed second chunk");
+                    } else {
+                        *helper_panicked.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        helper_panicked.1.notify_all();
+                        panic!("boom on helper thread");
+                    }
+                }
+            });
+        }));
+        assert!(res.is_err(), "helper panic was not propagated to owner");
+        assert_all_scoped_slots_clean();
+
+        // 3b. Deterministic owner panic with an active helper: `SlotGuard::drop`
+        // must join the helper before unwinding and leave all slots clean.
+        let helper_entered = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let helper_done = std::sync::atomic::AtomicBool::new(false);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::wide_each_scoped(2, 1, &|lo, hi| {
+                for _ in lo..hi {
+                    if std::thread::current().id() == owner_tid {
+                        let e = helper_entered.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let (e, _) = helper_entered
+                            .1
+                            .wait_timeout_while(e, std::time::Duration::from_secs(5), |v| !*v)
+                            .unwrap_or_else(|e| e.into_inner());
+                        assert!(*e, "helper never claimed second chunk");
+                        panic!("boom on owner thread");
+                    } else {
+                        *helper_entered.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        helper_entered.1.notify_all();
+                        busy(500);
+                        helper_done.store(true, Ordering::Release);
+                    }
+                }
+            });
+        }));
+        assert!(res.is_err(), "owner panic did not unwind");
+        assert!(
+            helper_done.load(Ordering::Acquire),
+            "owner unwound before joining active helper"
+        );
+        assert_all_scoped_slots_clean();
+
+        // 3c. Panic inside a nested batch unwinds cleanly without leaking slots.
+        let res = std::panic::catch_unwind(|| {
+            super::wide_each_scoped(8, 1, &|lo, hi| {
+                for i in lo..hi {
+                    if i == 0 {
+                        super::wide_each_scoped(8, 1, &|a, b| {
+                            for j in a..b {
+                                if j == 5 {
+                                    panic!("boom in nested scoped task");
+                                }
+                                busy(50);
+                            }
+                        });
+                    }
+                }
+            });
+        });
+        assert!(res.is_err());
+        assert_all_scoped_slots_clean();
     }
 
     /// What a pass costs beyond its work (`VICTORY_PASSES_HOT`): passes of
