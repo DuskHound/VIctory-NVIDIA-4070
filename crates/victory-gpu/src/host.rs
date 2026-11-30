@@ -934,7 +934,10 @@ fn sweep() {
     if pressured {
         if idle_reclaim() {
             crate::list::trim_idle(now);
+            // As the idle lists: a warm few stay for the next submissions.
+            trim_preludes(16);
         }
+        optimize_heaps(now);
         trim_spare_uploads();
         trim_spare_chunks();
         crate::texback::sweep_read_backs();
@@ -951,7 +954,42 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     if !reclaimed_request {
+        textures_let_go();
+    }
+}
+
+/// The look for host copies of textures to let go
+/// ([`crate::resource::let_go_idle`]), on a thread of its own: on the
+/// submitting thread it took 18 ms a look on average and up to 1.5 s
+/// (a 16 GB PC, 25,000 copies), all of it frame time. It decides by idle
+/// time and by who holds a copy, not by which thread asks, and a flush
+/// asked for was already done at the next look. A look still going when
+/// the next is due is not doubled. `VICTORY_SWEEP_THREAD=0`: as before.
+fn textures_let_go() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_THREAD").is_none_or(|v| v != "0")) {
         crate::resource::let_go_idle();
+        return;
+    }
+    static WAKE: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let wake = WAKE.get_or_init(|| {
+        let (send, take) = std::sync::mpsc::sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("victory-texture-sweep".into())
+            .spawn(move || {
+                while take.recv().is_ok() {
+                    crate::resource::let_go_idle();
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    match wake {
+        // Full: a look is due already.
+        Some(send) => {
+            let _ = send.try_send(());
+        }
+        None => crate::resource::let_go_idle(),
     }
 }
 
@@ -2419,8 +2457,42 @@ impl Drop for HostList {
     }
 }
 
-/// The most preludes [`PRELUDES`] keeps.
-const PRELUDES_KEPT: usize = 256;
+/// The most preludes [`PRELUDES`] keeps: `VICTORY_PRELUDES_KEPT`, else 256,
+/// or 32 on a PC of less than 24 GiB of RAM (each pair costs the driver
+/// about 2.9 MB of the PC's memory, and more once its allocator grew).
+fn preludes_kept() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let found = std::env::var("VICTORY_PRELUDES_KEPT").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        crate::residency::scaled_default(found, 32, 256).min(4096) as usize
+    })
+}
+
+/// Under the PC's memory pressure: the preludes [`PRELUDES`] keeps, down to
+/// `keep`, the oldest allocators first. They were trimmed only by their cap,
+/// so a spike of lists left hundreds of allocators of the driver's memory
+/// for good. Returns how many went.
+pub(crate) fn trim_preludes(keep: usize) -> usize {
+    let gone: Vec<(Prelude, u64)> = {
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() <= keep {
+            return 0;
+        }
+        // Newest allocators first: those past `keep` are the oldest.
+        kept.sort_by_key(|&(_, made)| std::cmp::Reverse(made));
+        kept.drain(keep..).collect()
+    };
+    let n = gone.len();
+    PRELUDES_ALIVE.fetch_sub(n as u64, Ordering::Relaxed);
+    // Released outside the lock.
+    drop(gone);
+    n
+}
+
+/// The preludes [`PRELUDES`] keeps now, for the memory line.
+pub(crate) fn preludes_idle() -> usize {
+    PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3824,6 +3896,41 @@ pub(crate) fn drop_spare_chunks() {
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
 /// to [`spare_trim_to`]'s line, over both pools).
 /// Returns the bytes freed; zero if the pools were already empty.
+/// Under the PC's memory pressure, at most every ten seconds: the process's
+/// heaps give back the free memory they keep (`HeapOptimizeResources`, all
+/// heaps). The layer's heap held 3.3 GB in 3.6 million blocks on a 16 GB PC,
+/// with 600 MB more committed and free, while the PC had 50 MB of RAM free.
+/// `VICTORY_HEAP_OPTIMIZE=0`: not.
+fn optimize_heaps(now: u64) {
+    use std::sync::atomic::AtomicU64;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_OPTIMIZE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let last = LAST.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 10_000 {
+        return;
+    }
+    LAST.store(now.max(1), Ordering::Relaxed);
+    #[repr(C)]
+    struct Info {
+        version: u32,
+        flags: u32,
+    }
+    let info = Info { version: 1, flags: 0 };
+    // SAFETY: a null heap handle asks for every heap of the process; the
+    // structure is the documented version-1 HEAP_OPTIMIZE_RESOURCES_INFORMATION.
+    unsafe {
+        windows_sys::Win32::System::Memory::HeapSetInformation(
+            std::ptr::null_mut(),
+            windows_sys::Win32::System::Memory::HeapOptimizeResources,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<Info>(),
+        );
+    }
+}
+
 pub fn trim_spare_chunks() -> u64 {
     uav_pool::trim_uav_spare_pressure();
     let mut left = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
@@ -3908,6 +4015,9 @@ fn make_or_free_and_retry<T>(
 
 /// Upload buffers made on the second try ([`make_or_free_and_retry`]).
 static UPLOAD_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// State preludes recorded a second time after `E_OUTOFMEMORY`.
+static PRELUDE_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct CardShared {
     root: ID3D12RootSignature,
@@ -4679,29 +4789,79 @@ impl Deferred {
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
-        self.copies.clear();
-        self.uploads.clear();
+        // Trimmed, not just cleared: 1,100 lists each kept their largest
+        // recording's tables, an estimated 300-500 MB of heap on 16 GB.
+        self.copies.trim();
+        self.uploads.trim();
         self.prelude_uploads.clear();
         self.upload_bytes = 0;
-        self.kept.clear();
-        self.bound.clear();
-        self.refreshed.clear();
-        self.gpu_written.clear();
-        self.filled.clear();
-        self.constants.clear();
+        self.kept.trim();
+        self.bound.trim();
+        self.refreshed.trim();
+        self.gpu_written.trim();
+        self.filled.trim();
+        self.constants.trim();
         self.batch_writes = None;
-        self.textures.clear();
-        self.writes.clear();
-        self.backs.clear();
+        self.textures.trim();
+        self.writes.trim();
+        self.backs.trim();
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.framegen_camera = Default::default();
         self.detiles.clear();
-        self.placed_written.clear();
+        self.placed_written.trim();
         self.placed_cbv = None;
         self.held.clear();
+    }
+}
+
+/// Clearing a table for reuse, but giving back its room when that is more
+/// than four times what it held (and over [`TRIM_FLOOR`] entries): a busy
+/// recording's room stays, a one-off peak's goes.
+pub(crate) trait Trim {
+    fn trim(&mut self);
+}
+
+const TRIM_FLOOR: usize = 64;
+
+/// Pipeline names a host list keeps for reports ([`HostList::used_pipeline`]).
+const PIPELINE_NAMES_KEPT: usize = 24;
+
+/// The room to shrink to, if `room` is too much for `len` entries.
+fn trimmed_room(len: usize, room: usize) -> Option<usize> {
+    let keep = len.max(TRIM_FLOOR);
+    (room > 4 * keep).then_some(2 * keep)
+}
+
+impl<T> Trim for Vec<T> {
+    fn trim(&mut self) {
+        let room = trimmed_room(self.len(), self.capacity());
+        self.clear();
+        if let Some(room) = room {
+            self.shrink_to(room);
+        }
+    }
+}
+
+impl<T: Eq + std::hash::Hash, S: std::hash::BuildHasher> Trim for std::collections::HashSet<T, S> {
+    fn trim(&mut self) {
+        let room = trimmed_room(self.len(), self.capacity());
+        self.clear();
+        if let Some(room) = room {
+            self.shrink_to(room);
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher> Trim for std::collections::HashMap<K, V, S> {
+    fn trim(&mut self) {
+        let room = trimmed_room(self.len(), self.capacity());
+        self.clear();
+        if let Some(room) = room {
+            self.shrink_to(room);
+        }
     }
 }
 
@@ -11360,7 +11520,7 @@ impl HostList {
             return;
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
+        if kept.len() < preludes_kept() {
             kept.push(prelude);
         } else {
             drop(kept);
@@ -11415,8 +11575,8 @@ impl HostList {
         if crate::query::enabled() {
             *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
         }
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).trim();
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).trim();
         self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
@@ -12072,10 +12232,10 @@ impl HostList {
         // before the prelude records again; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
         let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
-        let (allocator, list) = (&*allocator, &*list);
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live. A fresh allocator is new and empty.
-        let recorded = unsafe {
+        // SAFETY (the closure's): the prelude is not executing (every
+        // submission is waited for); the textures are live. A fresh
+        // allocator is new and empty.
+        let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList, fresh: bool| unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !plan.aliasing.is_empty() {
@@ -12104,6 +12264,40 @@ impl HostList {
                 list.Close()
             })
         };
+        let mut recorded = record(allocator, list, fresh);
+        // Out of video memory (the PC's memory shared with the card at the
+        // system's budget, as on an 8 GB card with 16 GB of RAM): the spares
+        // no list holds are freed and the prelude is recorded once more, on
+        // a new allocator, before the run is given up.
+        if let Err(e) = &recorded
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            let freed = free_all_spares();
+            for (upload, _) in &plan.uploads {
+                upload.staging().unrecord_detile(plan.submission);
+            }
+            for staging in &plan.detiles {
+                staging.unrecord_detile(plan.submission);
+            }
+            // SAFETY: plain object creation.
+            let again: windows::core::Result<ID3D12CommandAllocator> = host()
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+                .and_then(|h| unsafe { h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) });
+            if let Ok(again) = again {
+                retire(std::mem::replace(allocator, again));
+                *made = now_ms();
+                recorded = record(allocator, list, true);
+                let times = PRELUDE_RETRIED.fetch_add(1, Ordering::Relaxed) + 1;
+                if times.is_power_of_two() {
+                    tracing::warn!(
+                        freed_mb = freed >> 20,
+                        times,
+                        ok = recorded.is_ok(),
+                        "a host state prelude refused for want of memory (0x8007000E) was recorded again on a new allocator once the spares were freed"
+                    );
+                }
+            }
+        }
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
@@ -12195,7 +12389,11 @@ impl HostList {
     pub(crate) fn used_pipeline(&self, name: &str) {
         {
             let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-            if !pipelines.contains(name) {
+            // The names only feed slow-submission warnings (which print a
+            // few) and the card meter's list names: past a few dozen per
+            // list they were 100k+ small heap blocks for nothing.
+            let room = if crate::cardmeter::pipelines() { usize::MAX } else { PIPELINE_NAMES_KEPT };
+            if pipelines.len() < room && !pipelines.contains(name) {
                 pipelines.insert(name.to_owned());
             }
         }

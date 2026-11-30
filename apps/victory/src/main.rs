@@ -628,7 +628,7 @@ fn main() -> Result<()> {
                 println!("The shader cache was not cleared: {e:#}. Starting the game.");
             }
             // An explicit request also runs when the automatic preload already completed.
-            // (After the clearing above: an emptied cache is preloaded as well, #4176.)
+            // (After the clearing above: a cache left without made pipelines is preloaded as well, #4176.)
             let mark = play::preload_needed(&ready);
             if preload || mark.is_some() {
                 play::preload(&ready.exe, mark.as_deref());

@@ -1320,7 +1320,7 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     mark_path(home, program).filter(|mark| !mark.is_file())
 }
 
-/// `%LOCALAPPDATA%ictory\warmed\<hash>` for this exe's bytes, there or not.
+/// The warmed mark for this exe's bytes, there or not.
 fn mark_path(home: &Path, program: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(program).ok()?;
     let hash = blake3::hash(&bytes).to_hex();
@@ -1361,12 +1361,13 @@ pub(crate) struct Ready {
     /// game runs (`preload`), since the driver has none of them yet.
     pub(crate) warmup_mark: Option<PathBuf>,
     /// That mark's path even when it is there (`None` with the warm-up restart):
-    /// an empty shader cache is preloaded too ([`preload_needed`]).
+    /// a cache without made pipelines is preloaded too ([`preload_needed`]).
     pub(crate) preload_mark: Option<PathBuf>,
 }
 
-/// The mark to preload with: this exe's first start, or a shader cache with no
-/// pipelines in it (deleted by hand, cleared, or of an earlier translator).
+/// The mark to preload with: this exe's first start, or a shader cache whose
+/// pipeline book has no host pipelines made from it (deleted by hand, cleared,
+/// or of an earlier translator).
 pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
     if ready.warmup_mark.is_some() {
         return ready.warmup_mark.clone();
@@ -1381,17 +1382,15 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
 }
 
 /// The title's pipeline book is there (what a preload makes from) but no host
-/// pipelines were made from it: emptied by hand, cleared, or of another translator.
-/// Without a book a preload has nothing to make, and the game records one as it plays.
+/// pipelines were made from it. Without a book a preload has nothing to make,
+/// and the game records one as it plays.
 fn needs_pipelines(pipelines: &Path) -> bool {
     fn made_in(dir: &Path) -> bool {
         std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
             if e.file_type().is_ok_and(|t| t.is_dir()) {
                 made_in(&e.path())
             } else {
-                name.starts_with("host-pipelines.bin") && e.metadata().is_ok_and(|m| m.len() > 0)
+                e.file_name().to_string_lossy().starts_with("host-pipelines.bin") && e.metadata().is_ok_and(|m| m.len() > 0)
             }
         })
     }
@@ -1501,7 +1500,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // `--set VICTORY_WARMUP_RESTART=<seconds>`: the warm-up restart instead.
     // With or without frame generation: draws wait for their pipelines
     // (VICTORY_PIPELINE_WAIT_ALL), so a start that makes them in the world stutters (#4176).
-    // A named VICTORY_CACHE_DIR (benches, tests) preloads only when its cache is empty.
+    // A named VICTORY_CACHE_DIR (benches, tests) preloads only when its pipelines are missing.
     let restart = s.contains_key("VICTORY_WARMUP_RESTART");
     let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
     let warmup_mark = if restart || named_cache { None } else { warmup_mark(&home, &program) };

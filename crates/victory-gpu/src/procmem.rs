@@ -225,10 +225,110 @@ fn heaps() -> (u64, u64, usize) {
     }
 }
 
+/// `VICTORY_PROCESS_HEAPS=2`, at most once a minute: each heap's blocks in
+/// use walked (`HeapWalk`, under the heap's lock: the process's allocations
+/// wait meanwhile), by heap and by size class (powers of two), the largest
+/// first, to tell what holds the process's heaps (3.4 GB of them on a 16 GB
+/// PC, nothing else saying what): the process's own heap is the layer's
+/// and the C runtime's (Rust allocates there), the others mostly the
+/// driver's.
+fn heap_walk() -> Option<String> {
+    use windows_sys::Win32::System::Memory::{
+        GetProcessHeap, GetProcessHeaps, HeapLock, HeapUnlock, HeapWalk, PROCESS_HEAP_ENTRY,
+    };
+    const PROCESS_HEAP_ENTRY_BUSY: u16 = 0x0004;
+    let mb = |b: u64| b >> 20;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) < 60_000 {
+        return None;
+    }
+    LAST.store(now.max(1), Relaxed);
+    let began = std::time::Instant::now();
+    let mut per_heap: Vec<(u64, u64, bool)> = Vec::new();
+    let mut classes = [(0u64, 0u64); 40];
+    // SAFETY: the handles are the process's own heaps; each is locked while
+    // it is walked, and the entry is the documented in/out structure.
+    unsafe {
+        let own = GetProcessHeap();
+        let n = GetProcessHeaps(0, std::ptr::null_mut()) as usize;
+        let mut handles = vec![std::ptr::null_mut(); n + 8];
+        let n = (GetProcessHeaps(handles.len() as u32, handles.as_mut_ptr()) as usize).min(handles.len());
+        for &h in &handles[..n] {
+            if HeapLock(h) == 0 {
+                continue;
+            }
+            let mut e: PROCESS_HEAP_ENTRY = std::mem::zeroed();
+            let (mut blocks, mut bytes) = (0u64, 0u64);
+            while HeapWalk(h, &mut e) != 0 {
+                if e.wFlags & PROCESS_HEAP_ENTRY_BUSY != 0 {
+                    let size = e.cbData as u64;
+                    blocks += 1;
+                    bytes += size;
+                    let class = (64 - size.max(1).leading_zeros()) as usize;
+                    let c = &mut classes[class.min(39)];
+                    c.0 += 1;
+                    c.1 += size;
+                }
+            }
+            HeapUnlock(h);
+            per_heap.push((bytes, blocks, h == own));
+        }
+    }
+    per_heap.sort_by_key(|h| std::cmp::Reverse(h.0));
+    let heaps: Vec<String> = per_heap
+        .iter()
+        .take(5)
+        .map(|&(bytes, blocks, own)| format!("{} MB in {blocks} blocks{}", mb(bytes), if own { " (the process's own)" } else { "" }))
+        .collect();
+    let mut by_class: Vec<(usize, (u64, u64))> = classes.iter().copied().enumerate().filter(|(_, c)| c.1 > 0).collect();
+    by_class.sort_by_key(|c| std::cmp::Reverse(c.1.1));
+    let sizes: Vec<String> = by_class
+        .iter()
+        .take(8)
+        .map(|&(class, (n, bytes))| {
+            let from = if class == 0 { 0 } else { 1u64 << (class - 1) };
+            format!("{} MB in {n} blocks of {}..{} KiB", mb(bytes), from >> 10, (1u64 << class) >> 10)
+        })
+        .collect();
+    Some(format!(
+        "; walked in {} ms: heaps {}; by size {}",
+        began.elapsed().as_millis(),
+        heaps.join(", "),
+        sizes.join(", ")
+    ))
+}
+
 /// Whether the line is made (`VICTORY_PROCESS_MEMORY=0`: not).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
+}
+
+/// Whether the walk is due: at most every `VICTORY_PROCESS_MEMORY_S`
+/// seconds (60 by default; the frame-rate line asks every 5).
+///
+/// The walk asks the system about every region of the address space
+/// (76,000 of them in the prison prologue on 16 GB, 2026-11-30), and that
+/// took 340-500 ms, at times 1.1 s, every five seconds. Meanwhile the
+/// address space's lock is the walk's: the layer's own `GetWriteWatch`,
+/// `VirtualProtect` and `VirtualAlloc` calls, made in every submission,
+/// wait behind it (a timeline of the diagnostics build showed a frame's
+/// present waiting in `VirtualQuery`).
+fn walk_due() -> bool {
+    static EVERY_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let every = *EVERY_MS.get_or_init(|| {
+        std::env::var("VICTORY_PROCESS_MEMORY_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60) * 1000
+    });
+    let now = crate::host::now_ms().max(1);
+    let last = LAST.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) < every {
+        return false;
+    }
+    LAST.store(now, Relaxed);
+    true
 }
 
 /// Starts the line on a thread of its own; called with the frame-rate
@@ -236,7 +336,7 @@ fn on() -> bool {
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || WALKING.swap(true, Relaxed) {
+    if !on() || !walk_due() || WALKING.swap(true, Relaxed) {
         return;
     }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
@@ -269,16 +369,41 @@ fn log() {
     // Ours, in the process's own commit. The texture staging and the upload
     // buffers are the card driver's (system memory it shares with the card).
     let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
-    // The card's memory the driver maps is named too (`card_mapped`).
-    let found = census.private[0] + census.mapped[0] + ours + census.write_combined;
+    // (The title's mapped section pages are not in the private bytes, the
+    // system's `PagefileUsage`: counted here they hid 6.9 GB of what the
+    // layer and the driver hold behind "named" on a 16 GB PC.)
+    // The card's memory the driver maps as write-combined private pages is named too (`card_mapped`, #4288).
+    let found = census.private[0] + ours + census.write_combined;
+    let lists = [
+        crate::host::ALIVE[0].load(Relaxed),
+        crate::host::PRELUDES_ALIVE.load(Relaxed),
+        crate::host::preludes_idle() as u64,
+        crate::list::TRIMMED_LISTS.load(Relaxed),
+    ];
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
-    let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
+    // At most once a minute: `HeapSummary` holds each heap's lock while it
+    // counts, and with 3.6 million blocks every allocation in the process
+    // waited for it. At every line (5 s) it froze the game 1.5-2 s each
+    // time, 37 frames over 500 ms in three minutes of play against 4
+    // without it (lowmem bench, 2026-11-30).
+    static HEAPS_LAST: AtomicU64 = AtomicU64::new(0);
+    let heaps_due = {
+        let now = crate::host::now_ms();
+        let last = HEAPS_LAST.load(Relaxed);
+        (last == 0 || now.saturating_sub(last) >= 60_000) && {
+            HEAPS_LAST.store(now.max(1), Relaxed);
+            true
+        }
+    };
+    let heaps = if heaps_due && std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
         let (allocated, committed, n) = heaps();
+        let walk = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v == "2") { heap_walk() } else { None };
         format!(
-            "; the process's {n} heaps hold {} MB in blocks and {} MB committed ({} MB free but kept)",
+            "; the process's {n} heaps hold {} MB in blocks and {} MB committed ({} MB free but kept){}",
             mb(allocated),
             mb(committed),
-            mb(committed.saturating_sub(allocated))
+            mb(committed.saturating_sub(allocated)),
+            walk.unwrap_or_default()
         )
     } else {
         String::new()
@@ -298,7 +423,8 @@ fn log() {
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
+         {} MB, unnamed {} MB of the private bytes (the driver's own: host lists {}, preludes {} of them {} kept, \
+         idle lists trimmed {}); largest at host addresses: {}{heaps}",
         mb(private),
         mb(working),
         mb(seen),
@@ -331,6 +457,10 @@ fn log() {
         mb(lists_held_bytes),
         mb(found),
         mb(private.saturating_sub(found)),
+        lists[0],
+        lists[1],
+        lists[2],
+        lists[3],
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
     );
 }
