@@ -1617,7 +1617,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                     crate::resource::twin_copy_left_out(twin, u32::MAX, "whole copy, other layout");
                     continue;
                 }
-                crate::texture::host_written(twin);
+                crate::texture::host_written_view(twin);
                 crate::texture::host_write_listed(list, twin);
                 ensure_state(list, twin, COPY_DEST);
                 // SAFETY: an open list; live textures laid out alike.
@@ -1898,7 +1898,7 @@ extern "system" fn copy_texture_region(
                 crate::resource::twin_copy_left_out(twin, twin_sub, "level not held");
                 continue;
             };
-            crate::texture::host_written(twin);
+            crate::texture::host_written_view(twin);
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
             let mut location = dst;
