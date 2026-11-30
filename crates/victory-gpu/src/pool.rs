@@ -739,13 +739,43 @@ pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).free_bytes + lock(&SMALL).free_bytes
 }
 
-/// The widest free range of the texture blocks now (both pools): a texture no
-/// wider is placed without a new block. Unlike [`texture_room`], pieces that
-/// rest are not in it, nor is free space split into ranges too small to use.
-pub(crate) fn texture_widest_free() -> u64 {
+/// The widest free range a texture of `bytes` can take without a new block:
+/// in the pool it goes to ([`pool_for`], told by its size: [`widest_for`]).
+/// Unlike [`texture_room`], pieces that rest are not in it, nor is free space
+/// split into ranges too small to use. Taking the wider of the two pools for
+/// every texture let small faces through on the large pool's room while their
+/// own pool grew a block for each burst: 2026-11-30, 1.25 million faces over
+/// the line in 20 minutes with none refused at the whole card, and the card at
+/// 13.7 GB of a 10.6 GB budget.
+pub(crate) fn texture_widest_free(bytes: u64) -> u64 {
     let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
-    widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
+    let small = (small_apart() && small_placement()).then(|| widest(&lock(&SMALL)));
+    widest_for(bytes, widest(&lock(&TEXTURES)), small)
 }
+
+/// The bytes a texture of `bytes` that would get no new block can take: its
+/// pool's widest range after the start is aligned (`large`, `small`: each
+/// pool's widest range; `small` is `None` when small textures share the large
+/// pool). The host places a texture at 4 KiB, in the small pool, only when
+/// its most detailed level is 64 KiB or less: a texture of 64 KiB or less in
+/// all goes there, one over 256 KiB cannot (its first level is over 64 KiB
+/// whatever its levels and layers), and between the two, where the size alone
+/// does not tell, it must fit in either. Before, a large texture was refused
+/// on the small pool's room (#4199 review).
+fn widest_for(bytes: u64, large: u64, small: Option<u64>) -> u64 {
+    const LARGE_ALIGN: u64 = 64 << 10;
+    const SMALL_ALIGN: u64 = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+    let large = large.saturating_sub(LARGE_ALIGN - 1);
+    let Some(small) = small.map(|s| s.saturating_sub(SMALL_ALIGN - 1)) else {
+        return large;
+    };
+    match bytes {
+        0..=0x1_0000 => small,
+        0x1_0001..=0x4_0000 => large.min(small),
+        _ => large,
+    }
+}
+
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(any(test, feature = "diagnostics"))]
@@ -1745,6 +1775,26 @@ mod tests {
         assert!(!small(4096, false));
         assert!(std::ptr::eq(pool_for(4096, true).0, &SMALL));
         assert!(std::ptr::eq(pool_for(64 << 10, true).0, &TEXTURES));
+    }
+
+    /// A texture is judged by its own pool's room: a small face by the small
+    /// pool's (the 2026-11-30 flood), a large texture by the large pool's
+    /// whatever the small pool holds (#4199 review), between the two by both;
+    /// a range is only as wide as what is left after its start is aligned.
+    #[test]
+    fn widest_free_is_its_own_pools() {
+        const MIB: u64 = 1 << 20;
+        const KIB: u64 = 1 << 10;
+        // A 12 KiB face: the small pool full is no room, the large one's aside.
+        assert_eq!(super::widest_for(12 * KIB, 300 * MIB, Some(0)), 0);
+        assert_eq!(super::widest_for(12 * KIB, 300 * MIB, Some(8 * MIB)), 8 * MIB - 4095);
+        // A 1 MiB texture: the small pool's room does not refuse it.
+        assert_eq!(super::widest_for(MIB, 300 * MIB, Some(0)), 300 * MIB - 64 * KIB + 1);
+        // 128 KiB: the size alone does not tell its pool, so it must fit in both.
+        assert_eq!(super::widest_for(128 * KIB, 300 * MIB, Some(8 * MIB)), 8 * MIB - 4095);
+        // Small textures sharing the large pool.
+        assert_eq!(super::widest_for(12 * KIB, MIB, None), MIB - 64 * KIB + 1);
+        assert_eq!(super::widest_for(12 * KIB, 1000, None), 0);
     }
 
     #[test]
