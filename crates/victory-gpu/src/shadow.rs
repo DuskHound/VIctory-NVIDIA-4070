@@ -1402,6 +1402,10 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
         if let Some(ranges) = ranges
             && !ranges.is_empty()
         {
+            #[cfg(feature = "diagnostics")]
+            for &(a, b) in ranges.iter() {
+                crate::backing::sent(shadow.start as usize + a, b - a);
+            }
             out.push((shadow, ranges));
         }
     }
@@ -7703,6 +7707,8 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
+        crate::backing::refreshed(from, to - from);
+        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
@@ -8095,6 +8101,8 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        #[cfg(feature = "diagnostics")]
+        crate::backing::refreshed(from, to.saturating_sub(from));
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);

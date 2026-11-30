@@ -19,6 +19,8 @@
 mod ahead;
 #[cfg(windows)]
 mod alias_rt;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod backing;
 #[cfg(windows)]
 mod barstat;
 mod ambient;
@@ -30,6 +32,8 @@ mod capture;
 mod cardmeter;
 #[cfg(windows)]
 mod clobber;
+#[cfg(windows)]
+mod chain;
 #[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]

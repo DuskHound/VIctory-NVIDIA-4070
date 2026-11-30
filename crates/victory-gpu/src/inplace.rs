@@ -673,6 +673,8 @@ pub fn title_memory_section_gone(section: usize) {
     // Nothing of ours may outlive the section: the port's regions over it are forgotten here
     // (their views stay mapped only while placed buffers hold them).
     crate::port::section_gone(section);
+    #[cfg(feature = "diagnostics")]
+    crate::backing::section_gone(section);
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
@@ -716,6 +718,8 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
         }
         sync_view_bounds(&v);
     }
+    #[cfg(feature = "diagnostics")]
+    crate::backing::view_made(section);
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
@@ -1091,6 +1095,18 @@ pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
         section: duplicate,
         offset,
     })
+}
+
+/// `[at, at + len)` cut where the title's views of physical pages begin
+/// and end (`crate::backing`): each share with the section its view shows
+/// and that section's bytes, or `None` where no view is.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn view_shares(at: usize, len: usize) -> Vec<(usize, usize, Option<(usize, u64)>)> {
+    let v = views();
+    crate::backing::shares_in(&v.views, at, len)
+        .into_iter()
+        .map(|(from, to, section)| (from, to, section.map(|s| (s, v.sections.iter().find(|x| x.0 == s).map_or(0, |x| x.1)))))
+        .collect()
 }
 
 /// Another address of the title memory `[at, at + len)`, if it is a view of

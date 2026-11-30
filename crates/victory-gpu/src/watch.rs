@@ -2618,6 +2618,8 @@ fn placeholders_freed(at: usize, len: usize) {
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     refusals_given(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::backing::allocated(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -4342,6 +4344,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
     } else {
         0
     };
+    #[cfg(feature = "diagnostics")]
+    crate::backing::freed(at, len);
     crate::shadow::write_combined_freed(at, len);
     crate::shadow::protection_freed(at, len);
     crate::shadow::gpu_readonly_freed(at, ro_len);
