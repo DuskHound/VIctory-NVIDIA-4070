@@ -16,6 +16,7 @@ tracing.workspace = true
 anyhow.workspace = true
 tempfile.workspace = true
 victory-formats.workspace = true
+victory-simd.workspace = true
 victory-pipeline.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 

@@ -3929,6 +3929,10 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let scan = victory_simd::memory::byte_kernels();
+    if scan.vector {
+        return changed_runs_with(now, was, scan);
+    }
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -3952,6 +3956,26 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             i += 1;
         }
         runs.push((first, i - first));
+    }
+    runs
+}
+
+/// [`changed_runs`] with `victory-simd`'s scans (`VICTORY_SIMD_MEMORY=0`:
+/// the loop above): equal and differing stretches 32 bytes a comparison,
+/// to the byte the loop above finds.
+fn changed_runs_with(now: &[u8], was: &[u8], scan: victory_simd::memory::ByteKernels) -> Vec<(usize, usize)> {
+    let n = now.len().min(was.len());
+    let (now, was) = (&now[..n], &was[..n]);
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        i += (scan.common_prefix)(&now[i..], &was[i..]);
+        if i >= n {
+            break;
+        }
+        let len = (scan.differing_prefix)(&now[i..], &was[i..]);
+        runs.push((i, len));
+        i += len;
     }
     runs
 }
@@ -5369,6 +5393,33 @@ mod merge_tests {
             assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "{changes:?}");
         }
         assert!(changed_runs(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn changed_runs_are_the_same_with_the_vector_scans() {
+        let Some(scan) = victory_simd::memory::vector_kernels() else { return };
+        let scalar = victory_simd::memory::SCALAR;
+        let mut seed = 11u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let was: Vec<u8> = (0..5000).map(|_| random() as u8).collect();
+        for density in [0, 1, 20, 200, 1000] {
+            let mut now = was.clone();
+            for b in &mut now {
+                if random() % 1000 < density {
+                    *b ^= 1 + random() as u8 % 255;
+                }
+            }
+            // Unaligned starts and every short length, as the callers' slices are.
+            for (from, to) in [(0, 5000), (1, 4999), (3, 300), (31, 33), (64, 64), (100, 357), (4000, 4096)] {
+                let (a, b) = (&now[from..to], &was[from..to]);
+                let want = crate::shadow::changed_runs_with(a, b, scalar);
+                assert_eq!(crate::shadow::changed_runs_with(a, b, scan), want, "density {density}, {from}..{to}");
+                assert_eq!(changed_runs(a, b), want, "density {density}, {from}..{to}");
+            }
+        }
     }
 }
 
@@ -7615,14 +7666,9 @@ impl Shadow {
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
-    /// taken whole (0: none is known). The caller holds `copy_lock`.
-    fn ranged(&self, from: usize, to: usize) -> u64 {
-        let (slots, memo) = self.ranged_parts(from, to);
-        slots.max(memo)
-    }
-
-    /// [`Shadow::ranged`]: what the two slots say, and what the memo's slot
-    /// of `[from, to)` says (0 where it holds another range, or none).
+    /// taken whole (0: none is known), as what the two slots say and what
+    /// the memo's slot of `[from, to)` says (0 where it holds another range,
+    /// or none). The caller holds `copy_lock`.
     fn ranged_parts(&self, from: usize, to: usize) -> (u64, u64) {
         let held = |slot: &(AtomicUsize, AtomicUsize, AtomicU64)| {
             let a = slot.0.load(Ordering::Relaxed);
