@@ -372,8 +372,8 @@ mod tests {
         // An empty range is nothing.
         note_range(&mut ranges, 0x5000, 0x5000, 4);
         assert_eq!(ranges.len(), 2);
-        // Past the most, one span holds them all.
-        for i in 0..MOST_RANGES {
+        // Past the most, one span holds them all (two now, and 31 more).
+        for i in 0..MOST_RANGES - 1 {
             note_range(&mut ranges, 0x10_0000 + 0x100 * i * 2, 0x10_0000 + 0x100 * i * 2 + 0x10, 9);
         }
         assert_eq!(ranges.len(), 1);
@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn only_recent_ranges_count_and_only_where_they_overlap() {
-        let ranges = [(0x100, 0x200, 10), (0x400, 0x500, 30)];
+        let ranges = [(0x100, 0x200, 20), (0x400, 0x500, 30)];
         // Both recent at frame 31: the span of the parts inside, the latest write.
         assert_eq!(recent(&ranges, 0x180, 0x480, 31, 16), Some((0x180, 0x480, 1)));
         // At frame 40 only the second is recent.

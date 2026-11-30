@@ -7681,7 +7681,7 @@ fn read_backs(list: &HostList) {
             }
             // The clobber watch: whether what the title is handed jumps (its
             // light metering's 5x1 and 1x1 float targets).
-            if crate::clobber::on() && depth == 1 && rows == 1 && row <= 96 && row >= 4 {
+            if crate::clobber::on() && depth == 1 && rows == 1 && (4..=96).contains(&row) {
                 let mut values = [0f32; 24];
                 std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), row & !3);
                 crate::clobber::read_back(*at, &values[..row / 4]);
