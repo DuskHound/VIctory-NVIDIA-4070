@@ -5597,7 +5597,9 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
 ///
 /// The next read of that memory makes a new copy and copies the window
-/// again. Called before a submission starts, by the thread that submits.
+/// again. Called before a submission starts, by the thread that submits, or
+/// by the sweep's thread (`crate::host::sweeper`, why that holds is said
+/// there).
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     trim_exact_pool(crate::residency::pressured());
@@ -5609,6 +5611,8 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
+        // (Measured on the sweep's thread, `crate::host::sweeper`.)
+        let held = std::time::Instant::now();
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
         let idle: Vec<(u64, u64)> = map
@@ -5624,7 +5628,10 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let gone = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        drop(map);
+        crate::host::sweeper::held(crate::host::sweeper::Held::Windows, held);
+        gone
     };
     card_late_windows();
     if !gone.is_empty() {

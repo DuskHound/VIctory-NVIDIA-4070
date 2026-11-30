@@ -892,7 +892,8 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// those of textures no longer sampled were kept for the run (2,246 of
 /// them, 2.1 GB, at the end of run 24). The next list that samples such a
 /// texture makes a staging buffer anew, detiles and uploads once more.
-/// Called before a submission starts, by the thread that submits.
+/// Called before a submission starts, by the thread that submits, or by the
+/// sweep's thread (`crate::host::sweeper`, why that holds is said there).
 pub(crate) fn let_go_idle() {
     let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()));
 }

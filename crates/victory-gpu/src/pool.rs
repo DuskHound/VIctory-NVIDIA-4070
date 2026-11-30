@@ -60,17 +60,25 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
+    // (A pool passed by is counted on the sweep's thread's line,
+    // `crate::host::sweeper`.)
     for textures in [&TEXTURES, &SMALL] {
         if let Ok(mut pool) = textures.try_lock() {
             pool.reclaim(tick, texture_limit, true);
+        } else {
+            crate::host::sweeper::skipped();
         }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         pool.reclaim(tick, staging_limit, true);
+    } else {
+        crate::host::sweeper::skipped();
     }
     for buffers in [&UPLOADS, &SHARED] {
         if let Ok(mut pool) = buffers.try_lock() {
             pool.reclaim(tick, buffers_limit, true);
+        } else {
+            crate::host::sweeper::skipped();
         }
     }
     if stats_on() {

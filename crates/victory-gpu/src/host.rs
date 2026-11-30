@@ -900,6 +900,8 @@ fn idle_reclaim() -> bool {
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
+/// With [`sweep_off_thread`] the pass itself ([`sweep_pass`]) is only asked
+/// for here, and runs on the sweep's thread ([`sweeper`]).
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
@@ -909,8 +911,13 @@ fn sweep() {
     }
     let mut reclaimed_request = false;
     if crate::draw::take_idle_reclaim_request() {
-        crate::resource::let_go_idle();
-        reclaimed_request = true;
+        // With the whole sweep on its thread, a whole pass there at once
+        // (its `let_go_idle` is the one asked for): the textures' sweep
+        // runs on one thread at a time.
+        if !(sweep_off_thread() && sweeper::ask(now_ms())) {
+            crate::resource::let_go_idle();
+            reclaimed_request = true;
+        }
     }
     // Slot eviction chosen off this thread since the last sweep: carried out
     // here, at every submission's sweep (`VICTORY_SLOT_EVICT_ASIDE`).
@@ -925,6 +932,25 @@ fn sweep() {
     {
         return;
     }
+    if sweep_off_thread() && sweeper::ask(now) {
+        return;
+    }
+    sweep_pass(reclaimed_request);
+}
+
+/// The whole sweep off the submitting thread ([`sweeper`],
+/// `VICTORY_SWEEP_OFF_THREAD=1`), except with `VICTORY_UPCOPY_CHECK=1`,
+/// whose look needs the card at rest before the sweep.
+fn sweep_off_thread() -> bool {
+    sweeper::on() && !upcheck::on()
+}
+
+/// [`sweep`]'s work: on the submitting thread, or on the sweep's thread
+/// ([`sweeper`]), where its steps are the slices ([`sweeper::slice`]; on
+/// any other thread that does nothing). `reclaimed_request`: the textures'
+/// sweep already ran this time, for a reclaim asked for by a draw.
+fn sweep_pass(reclaimed_request: bool) {
+    use sweeper::slice;
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
@@ -932,8 +958,9 @@ fn sweep() {
     send::tick();
     let pressured = crate::residency::pressured();
     if pressured {
+        slice("the pressure trims");
         if idle_reclaim() {
-            crate::list::trim_idle(now);
+            crate::list::trim_idle(now_ms());
         }
         trim_spare_uploads();
         trim_spare_chunks();
@@ -942,13 +969,18 @@ fn sweep() {
         crate::texture::trim_spare_linear();
     }
     crate::shadow::trim_snapshot_pool(pressured);
+    slice("the UAV spares");
     uav_pool::sweep_uav_spare();
+    slice("the blocks' room and the memory line");
     let video = host().and_then(|h| h.video_memory());
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();
+    slice("the windows");
     crate::shadow::let_go_idle();
+    slice("the staging buffers");
     crate::texture::let_go_idle();
+    slice("the textures");
     if !reclaimed_request {
         crate::resource::let_go_idle();
     }
@@ -7432,6 +7464,7 @@ mod send;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+pub(crate) mod sweeper;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -10254,7 +10287,13 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if sweep_off_thread() {
+            // Only a word to the sweep's thread, whatever is in the air, and
+            // no settle for it: why that holds is said at [`sweeper`].
+            let asked = std::time::Instant::now();
+            sweep();
+            sweeper::submit_side(asked.elapsed());
+        } else if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
