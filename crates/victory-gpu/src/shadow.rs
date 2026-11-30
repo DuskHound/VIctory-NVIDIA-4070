@@ -117,6 +117,17 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    /// Whether what shaders write in it is left on the card, not copied back
+    /// ([`wc_no_back`]): its card side may hold bytes that neither title
+    /// memory nor the CPU's side has ([`Shadow::leaves`], [`keep_left`]).
+    left: std::sync::atomic::AtomicBool,
+    /// Of a copy with `left`: per page of title memory (its number), the
+    /// ranges refreshes took since the title last wrote the page
+    /// ([`Cover`], [`keep_left`]). Taken under `copy_lock`.
+    cover: Mutex<BTreeMap<usize, Cover>>,
+    /// With `crate::clobber` on: the ranges (offsets) shaders were declared
+    /// to write and leave on the card, and the frame of the last write.
+    left_ranges: Mutex<Vec<(usize, usize, u64)>>,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -4452,7 +4463,9 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 ///   so takes back what shaders wrote in the same 4 KiB page since: mixed
 ///   pages lose the shaders' bytes (with the write-back they were in title
 ///   memory). Not the dwords alone (`send_changed`): the title writing a
-///   value it wrote before (a counter set to 0 again) would not go up.
+///   value it wrote before (a counter set to 0 again) would not go up. A
+///   page taken again with no write of the title's since goes up only as
+///   what changed ([`keep_left`]).
 /// - Another host copy of the same bytes (a texture placed there) does not
 ///   see what shaders wrote through title memory.
 fn wc_no_back() -> bool {
@@ -4611,6 +4624,97 @@ fn send_changed() -> bool {
         }
         std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0")
     })
+}
+
+/// Whether a refresh of a copy whose shader writes stay on the card
+/// ([`wc_no_back`], [`Shadow::leaves`]) sends only the dwords that changed
+/// for pages the title wrote nothing in since the copy last took any part of
+/// them (`VICTORY_WC_KEEP_LEFT=0`: whole, as before).
+///
+/// Why: the card's side of such a copy holds what shaders wrote and title
+/// memory never gets, so whatever title bytes go up over it put older bytes
+/// back. [`wc_no_back`] takes that on for pages the title writes. It also
+/// happened where the title wrote nothing: [`Shadow::copy_stale`] takes a
+/// page again whenever neither `copied` nor a remembered range says it is
+/// current, and `copied` notes only pages a refresh held whole. A page that
+/// draws read a few hundred bytes of at a time (constants) is never noted;
+/// its ranges are current only while one of the two `ranged` slots or the
+/// range's memo slot still holds them. When another range takes the slot,
+/// the next refresh copies the range again from title memory and sends it
+/// whole, and the shaders' bytes there go back to what the title last wrote,
+/// often its first values. A value a pass carries from frame to frame (light
+/// metering adapting over seconds) then jumps back and adapts again: the
+/// white-outs that fade back over 10-25 s of #1387 and #2259 look like that
+/// (not shown to be it).
+///
+/// What it changes: each such copy keeps, per page, the ranges refreshes
+/// took since the title last wrote the page ([`Cover`]). A range of a page
+/// that [`Shadow::copy_stale`] would take again, and that lies inside them,
+/// goes through the compare of [`send_changed`] instead: the title's bytes
+/// against the CPU's side, which holds what was taken. What the compare
+/// cannot see, the title writing again the value it wrote before, did not
+/// happen: the write watch says the title wrote nothing in the page since
+/// those bytes were taken. A change it missed still goes up, as its dwords.
+/// Everything else goes up as before: a range not all taken since the last
+/// write (another range of the page taken after it says nothing of this
+/// one: a counter set to 0 again stays [`wc_no_back`]'s case), and pages
+/// written since.
+fn keep_left() -> bool {
+    crate::toggled!("VICTORY_WC_KEEP_LEFT")
+}
+
+/// Of a page of a copy whose shader writes stay on the card ([`keep_left`]):
+/// the ranges (title addresses, joined) that refreshes took at or after the
+/// write-watch asking `since`, the last that found the title writing the
+/// page (0: none did).
+#[derive(Default, Debug)]
+struct Cover {
+    since: u64,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl Cover {
+    /// Most ranges a page keeps; past that one is forgotten (it then goes up
+    /// whole at its next re-take, as before).
+    const MOST: usize = 64;
+
+    /// The last asking that found the title writing the page is `write`:
+    /// what was taken before it is not current any more.
+    fn written(&mut self, write: u64) {
+        if write > self.since {
+            self.since = write;
+            self.ranges.clear();
+        }
+    }
+
+    /// Whether all of `[a, b)` was taken since the page's last title write.
+    /// (Ranges are joined where they touch: one holds it, or none.)
+    fn holds(&self, a: usize, b: usize) -> bool {
+        self.ranges.iter().any(|&(x, y)| x <= a && b <= y)
+    }
+
+    /// `[a, b)` is taken, after the last title write [`Cover::written`] was
+    /// told of.
+    fn took(&mut self, a: usize, b: usize) {
+        if a >= b || self.holds(a, b) {
+            return;
+        }
+        let (mut a, mut b) = (a, b);
+        // (Stored ranges never touch each other, so one pass joins every
+        // range that touches the new one.)
+        self.ranges.retain(|&(x, y)| {
+            let touches = x <= b && a <= y;
+            if touches {
+                a = a.min(x);
+                b = b.max(y);
+            }
+            !touches
+        });
+        self.ranges.push((a, b));
+        if self.ranges.len() > Self::MOST {
+            self.ranges.remove(0);
+        }
+    }
 }
 
 /// Since the last frame-rate line, of pages taken into copies in the
@@ -5162,6 +5266,11 @@ impl Drop for Shadow {
         crate::residency::fallback_freed(self.fallback.0, self.fallback.1);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if crate::clobber::on()
+            && let Some(wrote) = self.left_ranges.get_mut().unwrap_or_else(|e| e.into_inner()).iter().map(|r| r.2).max()
+        {
+            crate::clobber::freed(self.start, self.len, self.id, wrote);
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -5431,6 +5540,171 @@ mod landing_tests {
 }
 
 #[cfg(test)]
+mod keep_left_tests {
+    use super::{Cover, MEMO_SLOTS, PAGE, Shadow, memo_slot};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    /// Title memory of two pages on a page line, filled with 0x11, and a
+    /// copy of it with two sides, both sides zeros.
+    struct Two {
+        room: Vec<u8>,
+        title: usize,
+        side: Vec<u8>,
+        copy: Arc<Shadow>,
+    }
+
+    fn two(left: bool) -> Two {
+        let room = vec![0x11u8; 3 * PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        let mut side = vec![0u8; 2 * PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        copy.left.store(left, Ordering::Relaxed);
+        Two { room, title, side, copy }
+    }
+
+    impl Two {
+        /// Refreshes title offsets `[a, b)` at asking `now`, the title having
+        /// written `written` (pages and askings); what goes up, joined.
+        fn refresh(&self, a: usize, b: usize, now: u64, written: &[(usize, u64)]) -> Vec<(usize, usize)> {
+            self.copy.copy_stale(self.title + a, self.title + b, now, written);
+            let mut dirty = self.copy.take_dirty();
+            dirty.sort_unstable();
+            super::joined(dirty)
+        }
+
+        /// A range of page 1, longer than `len`, whose memo slot is the one of
+        /// `[a, b)` (of page 0): taking it makes the copy forget `[a, b)`.
+        fn evicting(&self, a: usize, b: usize, len: usize) -> (usize, usize) {
+            let slot = memo_slot(self.title + a, self.title + b, MEMO_SLOTS);
+            (PAGE..2 * PAGE - len)
+                .step_by(4)
+                .map(|at| (at, at + len))
+                .find(|&(x, y)| memo_slot(self.title + x, self.title + y, MEMO_SLOTS) == slot)
+                .expect("a range with the same memo slot")
+        }
+
+        fn page(&self, offset: usize) -> usize {
+            (self.title + offset) / PAGE
+        }
+
+        /// Where title offset `offset` is in `room`.
+        fn at(&self, offset: usize) -> usize {
+            self.title - self.room.as_ptr() as usize + offset
+        }
+    }
+
+    /// A copy whose shader writes stay on the card: a part of a page the
+    /// title wrote nothing in, taken again once the copy forgot it was
+    /// current, sends nothing (it went up whole before, over what shaders
+    /// left there); once the title writes the page it goes up whole, as
+    /// before. A copy whose shader writes come back is taken again whole, as
+    /// before.
+    #[test]
+    fn a_range_taken_again_without_a_title_write_keeps_what_shaders_left() {
+        let (a, b) = (0x100, 0x200);
+        for left in [true, false] {
+            let mut t = two(left);
+            // First take: whole.
+            assert_eq!(t.refresh(a, b, 1, &[]), [(a, b)]);
+            assert!(t.side[a..b].iter().all(|&x| x == 0x11));
+            // Another part of the same page: never taken, so it goes up
+            // (whole, or as the bytes that are not zeros, which are all).
+            assert_eq!(t.refresh(0x1000, 0x1400, 2, &[]), [(0x1000, 0x1400)]);
+            // A longer range in page 1 in `[a, b)`'s memo slot: the two
+            // range slots and the memo no longer hold `[a, b)`.
+            let (c, d) = t.evicting(a, b, 0x800);
+            assert_eq!(t.refresh(c, d, 3, &[]), [(c, d)]);
+            // Taken again, the title having written nothing.
+            let again = t.refresh(a, b, 4, &[]);
+            if left {
+                assert_eq!(again, [], "nothing changed: nothing goes over the card's bytes");
+            } else {
+                assert_eq!(again, [(a, b)], "shader writes come back: taken whole as before");
+            }
+            // The title writes the page: whole, as before.
+            let i = t.at(a + 8);
+            t.room[i] = 0x22;
+            let page = t.page(a);
+            let (c, d) = t.evicting(a, b, 0x900);
+            t.refresh(c, d, 5, &[]);
+            assert_eq!(t.refresh(a, b, 6, &[(page, 6)]), [(a, b)]);
+            assert_eq!(t.side[a + 8], 0x22);
+            // Forgotten again, no write since that take: nothing, again.
+            let (c, d) = t.evicting(a, b, 0xa00);
+            t.refresh(c, d, 7, &[]);
+            let again = t.refresh(a, b, 8, &[(page, 6)]);
+            assert_eq!(again.is_empty(), left);
+            drop(t.room);
+        }
+    }
+
+    /// The title sets a word again to the value it wrote before (a counter
+    /// set to 0, which shaders count up on the card). The page is written; a
+    /// range taken after that write says nothing of another range of the same
+    /// page taken before it: that one goes up whole, and the 0 with it.
+    #[test]
+    fn a_word_the_title_sets_again_goes_up_although_another_range_was_taken_since() {
+        let (a, b) = (0x100, 0x200);
+        let (counter, past) = (0x2000, 0x2010);
+        let t = two(true);
+        let page = t.page(a);
+        assert_eq!(t.refresh(a, b, 1, &[]), [(a, b)]);
+        assert_eq!(t.refresh(counter, past, 1, &[]), [(counter, past)]);
+        // Asking 2 finds the page written (title memory reads the same).
+        assert_eq!(t.refresh(a, b, 2, &[(page, 2)]), [(a, b)]);
+        assert_eq!(t.refresh(counter, past, 2, &[(page, 2)]), [(counter, past)]);
+        // Taken since that write: from here on nothing goes up for it.
+        assert_eq!(t.refresh(counter, past, 3, &[(page, 2)]), []);
+        drop(t.room);
+    }
+
+    /// A change the write watch did not report still goes up, as the dwords
+    /// that changed (the compare finds it).
+    #[test]
+    fn a_change_the_write_watch_missed_goes_up_as_its_dwords() {
+        let (a, b) = (0x100, 0x200);
+        let mut t = two(true);
+        assert_eq!(t.refresh(a, b, 1, &[]), [(a, b)]);
+        let (c, d) = t.evicting(a, b, 0x800);
+        assert_eq!(t.refresh(c, d, 2, &[]), [(c, d)]);
+        let at = t.at(a + 0x40);
+        t.room[at..at + 4].copy_from_slice(&0x3F80_0000u32.to_le_bytes());
+        assert_eq!(t.refresh(a, b, 3, &[]), [(a + 0x40, a + 0x44)]);
+        assert_eq!(&t.side[a + 0x40..a + 0x44], &0x3F80_0000u32.to_le_bytes());
+        drop(t.room);
+    }
+
+    #[test]
+    fn a_cover_holds_what_was_taken_since_the_last_write_and_nothing_else() {
+        let mut c = Cover::default();
+        assert!(!c.holds(0x10, 0x20));
+        c.took(0x10, 0x20);
+        c.took(0x20, 0x30);
+        c.took(0x80, 0x90);
+        // Joined where they touch: a range across both is held.
+        assert!(c.holds(0x18, 0x28) && c.holds(0x80, 0x90));
+        // Not across a gap, nor past an end.
+        assert!(!c.holds(0x28, 0x88) && !c.holds(0x80, 0x91));
+        // A write no newer than what it knows changes nothing.
+        c.written(0);
+        assert!(c.holds(0x10, 0x30));
+        c.written(5);
+        assert!(!c.holds(0x10, 0x20));
+        c.took(0x10, 0x20);
+        c.written(5);
+        c.written(4);
+        assert!(c.holds(0x10, 0x20));
+        // Past the most, a range is forgotten, never made up.
+        for i in 0..2 * Cover::MOST {
+            c.took(0x1000 + 0x20 * i, 0x1000 + 0x20 * i + 0x10);
+        }
+        assert_eq!(c.ranges.len(), Cover::MOST);
+        assert!(!c.holds(0x1000, 0x1030));
+    }
+}
+
+#[cfg(test)]
 mod parts_tests {
     use super::{PAGE, by_parts};
 
@@ -5600,6 +5874,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    crate::clobber::tick();
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
     let gone: Vec<Arc<Shadow>> = {
@@ -5989,9 +6264,16 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            left: Default::default(),
+            cover: Mutex::default(),
+            left_ranges: Mutex::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
-                NEXT.fetch_add(1, Ordering::Relaxed)
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                if crate::clobber::on() {
+                    crate::clobber::made(start, len, id);
+                }
+                id
             },
             card: None,
             window: false,
@@ -6084,6 +6366,9 @@ impl Shadow {
                     || self.mapped && !self.window)
                     && (wc_pieces() || self.write_combined())
             };
+            if wc_left {
+                self.leaves(address, len.min(self.left(address)));
+            }
             for (a, b) in unified_pieces(address, len.min(self.left(address)), false, wc_left, Some(self)) {
                 list.defer_gpu_write(self, a as usize, (b - a) as usize);
             }
@@ -6101,6 +6386,7 @@ impl Shadow {
             let clamped = len.min(self.left(address));
             list.note_batch_write(address, clamped);
             self.written.store(true, Ordering::Relaxed);
+            self.leaves(address, clamped);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
             if unified_stats() {
                 unified_pieces(address, clamped, true, false, None);
@@ -6139,6 +6425,9 @@ impl Shadow {
                 (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
                     && (wc_pieces() || self.write_combined())
             };
+            if wc_left {
+                self.leaves(address, len);
+            }
             for (a, b) in unified_pieces(address, len, false, wc_left, Some(self)) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, b - a, pipeline);
@@ -6154,6 +6443,7 @@ impl Shadow {
             let clamped = len.min(self.left(address));
             list.note_batch_write(address, clamped);
             self.written.store(true, Ordering::Relaxed);
+            self.leaves(address, clamped);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
             if unified_stats() {
                 unified_pieces(address, clamped, true, false, None);
@@ -7414,6 +7704,12 @@ impl Shadow {
         // lock-free `nothing_new_with` / `nothing_new_single` readers load `copied`
         // without `copy_lock`, so stamps must be published only after their bytes land.
         let mut stamp: Vec<usize> = Vec::new();
+        // Of a copy whose shader writes stay on the card ([`keep_left`]):
+        // the parts of pages to take again that were all taken since the
+        // title last wrote the page. Only what differs goes up.
+        let keep = self.card.is_some() && self.left.load(Ordering::Relaxed) && keep_left();
+        let mut cover = keep.then(|| self.cover.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut quiet: Vec<(usize, usize)> = Vec::new();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -7431,12 +7727,33 @@ impl Shadow {
                     memo_kept += ((page + 1) * PAGE).min(to) - (page * PAGE).max(from);
                 }
             }
+            // The page's part in the range: whether all of it was taken since
+            // the title last wrote the page; from here on it is, whatever
+            // happens below.
+            let (a, b) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+            let held = cover.as_mut().is_some_and(|cover| {
+                let c = cover.entry(page).or_default();
+                c.written(write);
+                let held = c.holds(a, b);
+                c.took(a, b);
+                held
+            });
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     stamp.push(page - base);
+                }
+                if held {
+                    if let Some((first, known)) = run.take() {
+                        runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                    }
+                    match quiet.last_mut() {
+                        Some((_, end)) if *end == a => *end = b,
+                        _ => quiet.push((a, b)),
+                    }
+                    continue;
                 }
                 // Cut where pages taken before meet pages never taken.
                 let again = taken != 0;
@@ -7458,7 +7775,7 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let bytes = if runs.is_empty() {
+        let mut bytes = if runs.is_empty() {
             0
         } else {
             let runs = if again_at.is_empty() {
@@ -7469,6 +7786,10 @@ impl Shadow {
             };
             self.take_all(runs)
         };
+        drop(cover);
+        for (a, b) in quiet {
+            bytes += self.take_quiet(a, b);
+        }
         for i in stamp {
             self.copied[i].store(now, Ordering::Release);
         }
@@ -7629,10 +7950,6 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
-        thread_local! {
-            /// A page of title memory, as read.
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
@@ -7640,6 +7957,49 @@ impl Shadow {
             return self.copy(from, to);
         };
         let whole = !known && card.before.get().is_none();
+        let [send_total, send_unchanged, send_bytes, send_runs] = self.take_into(from, to, whole);
+        if send_total != 0 {
+            SEND[0].fetch_add(send_total, Ordering::Relaxed);
+        }
+        if send_unchanged != 0 {
+            SEND[1].fetch_add(send_unchanged, Ordering::Relaxed);
+        }
+        if send_bytes != 0 {
+            SEND[2].fetch_add(send_bytes, Ordering::Relaxed);
+        }
+        if send_runs != 0 {
+            SEND[3].fetch_add(send_runs, Ordering::Relaxed);
+        }
+        to - from
+    }
+
+    /// Of a copy whose shader writes stay on the card: [`Shadow::take`] of
+    /// `[from, to)`, all of which was taken since the title last wrote its
+    /// page ([`keep_left`]). Only the dwords where title memory differs from
+    /// the CPU's side go up, so what shaders left beside them on the card
+    /// stays.
+    fn take_quiet(&self, from: usize, to: usize) -> usize {
+        if self.card.is_none() {
+            return self.copy(from, to);
+        }
+        let [looked, _, sent, _] = self.take_into(from, to, false);
+        if crate::clobber::on() {
+            crate::clobber::kept(looked, sent);
+        }
+        to - from
+    }
+
+    /// Takes title memory `[from, to)` into a copy with two sides: `whole`, or
+    /// only the dwords that differ from the CPU's side. Bytes looked at, of
+    /// them those found as they were, bytes to go up, and their runs.
+    fn take_into(&self, from: usize, to: usize, whole: bool) -> [u64; 4] {
+        thread_local! {
+            /// A page of title memory, as read.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if whole {
+            self.watch_sent(from, to);
+        }
         let start = self.start as usize;
         let upcheck = crate::host::upcheck::on();
         let (mut send_total, mut send_unchanged, mut send_bytes, mut send_runs) = (0u64, 0u64, 0u64, 0u64);
@@ -7689,25 +8049,16 @@ impl Shadow {
             self.changed_runs(all_runs.iter().copied());
             self.card_changed_runs(all_runs.into_iter());
         }
-        if send_total != 0 {
-            SEND[0].fetch_add(send_total, Ordering::Relaxed);
-        }
-        if send_unchanged != 0 {
-            SEND[1].fetch_add(send_unchanged, Ordering::Relaxed);
-        }
-        if send_bytes != 0 {
-            SEND[2].fetch_add(send_bytes, Ordering::Relaxed);
-        }
-        if send_runs != 0 {
-            SEND[3].fetch_add(send_runs, Ordering::Relaxed);
-        }
-        to - from
+        [send_total, send_unchanged, send_bytes, send_runs]
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from < to {
+            self.watch_sent(from, to);
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -7777,6 +8128,45 @@ impl Shadow {
     /// Whether shaders were ever declared to write it.
     pub(crate) fn written(&self) -> bool {
         self.written.load(Ordering::Relaxed)
+    }
+
+    /// Shaders write `[address, address + len)` and what they write stays on
+    /// the card ([`wc_no_back`]): from here on a refresh of the copy sends
+    /// only what the title changed where the title wrote nothing since
+    /// ([`keep_left`]). With `crate::clobber` on, the range is noted.
+    fn leaves(&self, address: u64, len: u64) {
+        if !self.left.load(Ordering::Relaxed) {
+            self.left.store(true, Ordering::Relaxed);
+        }
+        if crate::clobber::on() {
+            let (from, to) = self.inside(address as usize, len as usize);
+            let mut ranges = self.left_ranges.lock().unwrap_or_else(|e| e.into_inner());
+            crate::clobber::note_range(&mut ranges, from, to, crate::clobber::frame());
+        }
+    }
+
+    /// With `crate::clobber` on: title bytes `[from, to)` (title addresses)
+    /// are about to go over the copy's CPU side, and from it to the card. Where
+    /// shaders left writes on the card lately and the bytes differ, a line.
+    fn watch_sent(&self, from: usize, to: usize) {
+        if !crate::clobber::on() || !self.left.load(Ordering::Relaxed) || self.card.is_none() {
+            return;
+        }
+        let start = self.start as usize;
+        let (a, b) = (from.max(start) - start, to.min(start + self.len as usize).saturating_sub(start));
+        let hit = {
+            let ranges = self.left_ranges.lock().unwrap_or_else(|e| e.into_inner());
+            crate::clobber::recent(&ranges, a, b, crate::clobber::frame(), crate::clobber::window())
+        };
+        let Some((a, b, ago)) = hit else {
+            return;
+        };
+        let mut title = vec![0u8; b - a];
+        crate::host::copy_mapped(title.as_mut_ptr(), (start + a) as *const u8, b - a, false);
+        // SAFETY: inside the mapping of the copy's CPU side (`a < b <= len`),
+        // which the refresh about to write it holds.
+        let held = unsafe { std::slice::from_raw_parts(self.data.add(a), b - a) };
+        crate::clobber::sent(self.id, self.start, self.len, a, b, ago, held, &title);
     }
 
     /// `bytes` were put into title memory at `address`, and the submission
