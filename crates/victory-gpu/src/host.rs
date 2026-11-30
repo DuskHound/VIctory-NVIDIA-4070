@@ -7931,6 +7931,13 @@ fn read_backs(list: &HostList) {
                     std::ptr::copy_nonoverlapping(source, destination, row);
                 }
             }
+            // The clobber watch: whether what the title is handed jumps (its
+            // light metering's 5x1 and 1x1 float targets).
+            if crate::clobber::on() && depth == 1 && rows == 1 && (4..=96).contains(&row) {
+                let mut values = [0f32; 24];
+                std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), row & !3);
+                crate::clobber::read_back(*at, &values[..row / 4]);
+            }
             // The walls trace: what the title is handed (one row of at
             // most 24 values: its 5x1 and 1x1 float targets).
             if walls_trace() && depth == 1 && rows == 1 && row <= 96 {
