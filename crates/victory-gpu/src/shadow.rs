@@ -575,7 +575,8 @@ fn card_room_kept_of(most: u64, held: u64, refused: u64) -> u64 {
 
 /// The card's use, in bytes of a budget of `budget`, up to which a copy of a
 /// title buffer gets a side in the card's memory ([`card_room_for`],
-/// [`card_admission`], [`wc_mapped_for`]): `share` hundredths of the budget
+/// [`card_admission`], [`wc_mapped_for`]; windows the CPU maps,
+/// [`window_mapped_for`], at 80): `share` hundredths of the budget
 /// (97 with [`card_room_kept_on`], 80 without), and never past `queue_line`,
 /// the texture queue's own line (`resource::room_line`), as for windows and
 /// arenas already (`resource::card_copy_fits`, #971).
@@ -1078,8 +1079,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if !host.mapped_card_memory() {
         return None;
     }
+    // (and not past the texture queue's line, as other copies: [`card_copy_line`])
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > card_copy_line(budget, 80, crate::resource::room_line(budget))
     {
         return None;
     }
