@@ -576,6 +576,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
   repository.
 - [docs/crash-addresses.md](docs/crash-addresses.md): the stops seen most often,
   by their address in `crashes.log`, with what is known of each.
+- [docs/simd.md](docs/simd.md): the shared SIMD kernels, their `VICTORY_SIMD*`
+  switches, and what is and is not vectorised.
 
 ## Credits
 
