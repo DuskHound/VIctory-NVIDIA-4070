@@ -678,12 +678,12 @@ mod tests {
         let Some(host) = host() else { return };
         let (dest, mapped) = host.shared_buffer(16).expect("test destination");
         let mut source = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let mut keep = None;
+        let mut keep = Vec::new();
         // SAFETY: the destination is mapped for 16 bytes and has no GPU users yet.
         unsafe { std::ptr::write_bytes(mapped, 0xcc, 16) };
         run(host, |list| {
             // SAFETY: these ranges fit both buffers; keep holds the upload through the fence.
-            keep = Some(unsafe { host.snapshot_private_ranges(list, &dest, source.as_ptr(), &[(2, 5), (9, 13)]) });
+            unsafe { host.snapshot_private_ranges(list, &dest, source.as_ptr(), &[(2, 5), (9, 13)], &mut keep) };
             source.fill(0xff);
         }).expect("GPU copy completed");
         // SAFETY: the fence in run completed and the mapping is still live.
