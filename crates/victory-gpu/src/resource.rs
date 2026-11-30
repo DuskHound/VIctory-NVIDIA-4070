@@ -2490,7 +2490,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // host texture: those draw black while the normal queue fills the
             // line. The 72% setting is unchanged; this only reserves headroom
             // inside it.
-            let line = room_line(budget).saturating_sub(face_headroom_bytes());
+            let line = texture_line(budget).saturating_sub(face_headroom_bytes());
             let credited = queue_use(memory, used) < line;
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
@@ -2970,12 +2970,12 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
             crate::pool::texture_room(),
             crate::shadow::card_room_kept(),
             targets_room_kept(memory),
-            room_line(budget),
+            texture_line(budget),
             // What `room()` actually compares against, after the headroom
             // kept inside the 72% line, and the texture bytes that count
             // toward first uploads. Logging only the raw line made the
             // starvation look like it began 20 seconds later than it did.
-            room_line(budget).saturating_sub(face_headroom_bytes()),
+            texture_line(budget).saturating_sub(face_headroom_bytes()),
             KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total(),
         ]
         .map(|bytes| bytes >> 20),
@@ -3072,6 +3072,181 @@ fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, fram
 #[cfg(any(windows, test))]
 fn line_for(budget: u64) -> u64 {
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
+}
+
+// --- The texture line under the PC's commit ---------------------------------
+//
+// On NVIDIA the card's memory the layer holds is mapped into the process by
+// the driver (write-combined private pages, `crate::procmem::card_mapped`) and
+// counted in its private bytes, the commit Windows has to back with RAM or the
+// page file. The texture queue fills the card up to its line whatever the PC's
+// commit: on an RTX 5080 with 32 GB of RAM the process went from 28.4 to
+// 33.1 GB private in five minutes of walking while the card went from 12.4 to
+// 15.2 GB, the PC's commit left 0.3-2.4 GB, and Windows grew its page file
+// during camera turns (24.6 -> 26.6 GB). On another 32 GB PC the 28 -> 3 fps
+// drops went away with a 32-64 GB page file (#3443).
+//
+// So while the PC's commit left (of the moment, without the page file's
+// growth) is under `VICTORY_TEXTURE_COMMIT_FLOOR_MB`, the texture line comes
+// down by what it lacks, a step at a time, and the sweep and slot eviction let
+// idle textures go down to it as on a smaller card. It comes down further
+// only once the card's use has followed, and not while texture blocks hold
+// much free space: textures let go out of blocks that stay (holes) give no
+// commit back, and new textures fill those holes first. It goes back up
+// slowly once the commit has room.
+
+/// The PC's commit the texture queue keeps free, in bytes
+/// (`VICTORY_TEXTURE_COMMIT_FLOOR_MB`, 4096; `0`: none, the line as before).
+#[cfg(windows)]
+fn commit_floor() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_COMMIT_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(COMMIT_FLOOR_MB)
+            << 20
+    })
+}
+
+/// [`commit_floor`]'s default, in MiB: the line under which the layer's own
+/// pressure starts (`crate::residency`: 4 GiB of commit).
+#[cfg(any(windows, test))]
+const COMMIT_FLOOR_MB: u64 = 4096;
+/// The most the line comes down by in a second, and goes back up by.
+#[cfg(any(windows, test))]
+const CUT_DOWN_STEP: u64 = 256 << 20;
+#[cfg(any(windows, test))]
+const CUT_UP_STEP: u64 = 128 << 20;
+/// How far over the floor the commit left must be before the line goes up.
+#[cfg(any(windows, test))]
+const CUT_HYSTERESIS: u64 = 1 << 30;
+/// Free space in texture blocks from which the line goes no deeper.
+#[cfg(any(windows, test))]
+const CUT_HOLES: u64 = 2 * CUT_DOWN_STEP;
+
+/// How far the line is down now, in bytes.
+#[cfg(windows)]
+static COMMIT_CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since the start: seconds the line was cut, and the deepest cut.
+#[cfg(windows)]
+static COMMIT_CUT_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// What the line's cut looks at, once a second.
+#[derive(Clone, Copy, Debug)]
+#[cfg(any(windows, test))]
+struct CutInputs {
+    /// [`commit_floor`]; 0: off.
+    floor: u64,
+    /// Whether the card's memory counts in the process's commit.
+    counted_in_commit: bool,
+    /// The PC's commit left now, without the page file's growth.
+    headroom: u64,
+    /// The card's use as the texture queue counts it ([`queue_use`]).
+    counted: u64,
+    /// The texture line before the cut.
+    line: u64,
+    /// How near the cut line the use must be to count as there (2 % of the
+    /// budget: the band the sweep's card rule lets nothing go in).
+    slack: u64,
+    /// The deepest cut allowed.
+    most: u64,
+    /// Free space in texture blocks (`crate::pool::texture_room`).
+    holes: u64,
+}
+
+/// The cut after a second with `t`.
+#[cfg(any(windows, test))]
+fn next_cut(cut: u64, t: CutInputs) -> u64 {
+    if t.floor == 0 || !t.counted_in_commit {
+        return 0;
+    }
+    let cut = cut.min(t.most);
+    if t.headroom >= t.floor + CUT_HYSTERESIS {
+        return cut.saturating_sub(CUT_UP_STEP);
+    }
+    // Short of the floor by less than the hysteresis: as it is.
+    if t.headroom >= t.floor
+        // The use has not come down to the line yet: the sweep is on its way.
+        || t.counted > t.line.saturating_sub(cut) + t.slack
+        // The textures that went left holes in blocks that stay: no commit
+        // came back, and new textures take that room first.
+        || t.holes >= CUT_HOLES
+    {
+        return cut;
+    }
+    (cut + (t.floor - t.headroom).min(CUT_DOWN_STEP)).min(t.most)
+}
+
+/// How far the texture line is down for the PC's commit now, in bytes.
+#[cfg(windows)]
+pub(crate) fn commit_cut() -> u64 {
+    COMMIT_CUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The line the texture queue weighs the card's use against ([`room`]),
+/// what the sweep and slot eviction let idle textures go down to, before the
+/// headroom kept for faces: [`room_line`] less [`commit_cut`].
+#[cfg(windows)]
+pub(crate) fn texture_line(budget: u64) -> u64 {
+    room_line(budget).saturating_sub(commit_cut())
+}
+
+/// Once a second, by the submission sweep: the texture line's cut for the
+/// PC's commit ([`next_cut`]), and a line when it starts, ends, or every
+/// 30 s while it lasts.
+#[cfg(windows)]
+pub(crate) fn commit_cut_tick(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let floor = commit_floor();
+    let Some([budget, used, ..]) = memory else { return };
+    let Some(status) = crate::residency::memory_status() else { return };
+    let mapped = crate::procmem::card_mapped();
+    let line = room_line(budget).saturating_sub(face_headroom_bytes());
+    let inputs = CutInputs {
+        floor,
+        // Half the card's use is mapped into the process: its commit counts
+        // the card's memory (none of it on drivers that do not map it).
+        counted_in_commit: mapped.is_some_and(|wc| wc >= used / 2),
+        headroom: status.ullAvailPageFile,
+        counted: queue_use(memory, used),
+        line,
+        slack: budget / 50,
+        most: (budget / 4).min(line.saturating_sub(texture_floor_bytes(Some(budget)))),
+        holes: crate::pool::texture_room(),
+    };
+    let was = COMMIT_CUT.load(Relaxed);
+    let cut = next_cut(was, inputs);
+    COMMIT_CUT.store(cut, Relaxed);
+    if cut > 0 {
+        COMMIT_CUT_SEEN[0].fetch_add(1, Relaxed);
+        COMMIT_CUT_SEEN[1].fetch_max(cut, Relaxed);
+    }
+    static SAID_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let started_or_ended = (was == 0) != (cut == 0);
+    if started_or_ended || (cut > 0 && now >= SAID_AT.load(Relaxed) + 30_000) {
+        SAID_AT.store(now, Relaxed);
+        tracing::info!(
+            "texture line under the PC's commit (VICTORY_TEXTURE_COMMIT_FLOOR_MB={}): {} MB down ({} MB at most), the line {} MB; \
+             the PC's commit left {} MB (of a limit of {} MB, without the page file's growth); the card {} MB in use of a budget of \
+             {} MB ({} MB free in texture blocks), {} MB of the process's private bytes write-combined (the card's memory \
+             mapped into it); cut {} s since the start, at most {} MB",
+            floor >> 20,
+            cut >> 20,
+            inputs.most >> 20,
+            line.saturating_sub(cut) >> 20,
+            status.ullAvailPageFile >> 20,
+            status.ullTotalPageFile >> 20,
+            used >> 20,
+            budget >> 20,
+            inputs.holes >> 20,
+            mapped.unwrap_or(0) >> 20,
+            COMMIT_CUT_SEEN[0].load(Relaxed),
+            COMMIT_CUT_SEEN[1].load(Relaxed) >> 20,
+        );
+    }
 }
 
 /// Whether the card can give `len` more bytes to a copy of title memory (a ray-tracing arena or a
@@ -3445,7 +3620,7 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory);
-            let line = room_line(budget).saturating_sub(face_headroom_bytes());
+            let line = texture_line(budget).saturating_sub(face_headroom_bytes());
             crate::host::vram_keep_below(budget, used, line)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -4212,7 +4387,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let need = match settings {
         _ if forced => u64::MAX,
         Some(((high, low, cap), [budget, used, ..])) => {
-            let room_eff = room_line(budget).saturating_sub(face_headroom_bytes());
+            let room_eff = texture_line(budget).saturating_sub(face_headroom_bytes());
             // Counted as the texture queue counts it, what is kept for card
             // copies of buffers and for render targets included: else the
             // queue says "no room, new textures wait" while eviction, short
@@ -8349,6 +8524,122 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+    }
+
+    /// The bench's 16 GB card (budget 15,209 MB) on a 32 GB PC: the line, the
+    /// slack and the deepest cut as `commit_cut_tick` makes them, no holes.
+    fn cut_inputs(headroom_mb: u64, counted_mb: u64) -> CutInputs {
+        const MIB: u64 = 1 << 20;
+        let budget = 15_209 * MIB;
+        let line = line_for(budget) - 256 * MIB;
+        CutInputs {
+            floor: COMMIT_FLOOR_MB * MIB,
+            counted_in_commit: true,
+            headroom: headroom_mb * MIB,
+            counted: counted_mb * MIB,
+            line,
+            slack: budget / 50,
+            most: (budget / 4).min(line - texture_floor_bytes(Some(budget))),
+            holes: 64 * MIB,
+        }
+    }
+
+    /// Off by its switch (0), or where the card's memory is not in the
+    /// process's commit: the line is never cut, whatever the commit left.
+    #[test]
+    fn the_line_is_not_cut_when_off_or_when_the_card_is_not_in_the_commit() {
+        let mut off = cut_inputs(500, 14_000);
+        off.floor = 0;
+        assert_eq!(next_cut(768 << 20, off), 0);
+        let mut not_counted = cut_inputs(500, 14_000);
+        not_counted.counted_in_commit = false;
+        assert_eq!(next_cut(768 << 20, not_counted), 0);
+        // With room on the PC: nothing either.
+        assert_eq!(next_cut(0, cut_inputs(6_000, 14_000)), 0);
+        assert_eq!(next_cut(0, cut_inputs(4_500, 14_000)), 0);
+    }
+
+    /// Short of commit with the card at its line: one step down, or what is
+    /// short if that is less.
+    #[test]
+    fn short_of_commit_the_line_comes_down_a_step() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(next_cut(0, cut_inputs(1_500, 13_900)), CUT_DOWN_STEP);
+        // 100 MB short: 100 MB down.
+        assert_eq!(next_cut(0, cut_inputs(3_996, 13_900)), 100 * MIB);
+        // Followed: the next step.
+        let t = cut_inputs(1_700, 0);
+        assert_eq!(next_cut(CUT_DOWN_STEP, t), 2 * CUT_DOWN_STEP);
+    }
+
+    /// Not deeper while the card's use has not followed the last step (the
+    /// sweep is still letting textures go), nor while texture blocks hold
+    /// 512 MiB free: what went left holes, which gives no commit back.
+    #[test]
+    fn the_line_waits_for_the_card_and_for_blocks_to_go() {
+        let cut = CUT_DOWN_STEP;
+        let t = cut_inputs(1_500, 14_300);
+        assert!(t.counted > t.line - cut + t.slack);
+        assert_eq!(next_cut(cut, t), cut);
+        let mut t = cut_inputs(1_500, 0);
+        t.counted = t.line - cut;
+        assert_eq!(next_cut(cut, t), 2 * cut);
+        t.holes = CUT_HOLES;
+        assert_eq!(next_cut(cut, t), cut);
+    }
+
+    /// Never deeper than the deepest cut: a quarter of the budget, and the
+    /// texture floor kept.
+    #[test]
+    fn the_cut_stops_at_its_most() {
+        let t = cut_inputs(100, 0);
+        assert_eq!(next_cut(t.most - (64 << 20), t), t.most);
+        assert_eq!(next_cut(t.most, t), t.most);
+        assert_eq!(next_cut(t.most + (1 << 30), cut_inputs(4_200, 0)), t.most);
+        assert!(t.line - t.most >= texture_floor_bytes(Some(15_209 << 20)));
+        assert_eq!(t.most, (15_209u64 << 20) / 4);
+    }
+
+    /// The line goes back up by the smaller step once the commit left is a
+    /// GiB over the floor, and holds between the floor and that.
+    #[test]
+    fn with_room_again_the_line_goes_back_up_slowly() {
+        let cut = 3 * CUT_DOWN_STEP;
+        assert_eq!(next_cut(cut, cut_inputs(4_600, 13_000)), cut);
+        assert_eq!(next_cut(cut, cut_inputs(5_200, 13_000)), cut - CUT_UP_STEP);
+        assert_eq!(next_cut(CUT_UP_STEP / 2, cut_inputs(9_000, 13_000)), 0);
+    }
+
+    /// A walk, a second at a time, from the card at its line and 1.2 GB of
+    /// commit left. The sweep brings the card's use down to the cut line
+    /// within the second. When the textures that go empty whole blocks, the
+    /// commit left rises by what went: the cut settles at what was short and
+    /// the commit left at the floor. When they leave holes (no block goes),
+    /// the commit left stays: the cut stops once the holes reach 512 MiB.
+    #[test]
+    fn a_walk_settles_at_the_floor_or_stops_at_holes() {
+        const MIB: u64 = 1 << 20;
+        for blocks_go in [true, false] {
+            let start = cut_inputs(1_200, 0);
+            let mut counted = start.line;
+            let mut cut = 0u64;
+            for _ in 0..120 {
+                let mut t = start;
+                let went = start.line - counted;
+                t.counted = counted;
+                t.headroom = if blocks_go { start.headroom + went } else { start.headroom };
+                t.holes = if blocks_go { 0 } else { went };
+                cut = next_cut(cut, t);
+                counted = counted.min(start.line - cut);
+            }
+            let went = start.line - counted;
+            if blocks_go {
+                assert_eq!(cut, 2_896 * MIB, "what was short");
+                assert_eq!(start.headroom + went, start.floor);
+            } else {
+                assert_eq!(cut, CUT_HOLES, "holes: two steps");
+            }
+        }
     }
 
     /// A copy of title memory fits while the use with it stays at the texture queue's line.

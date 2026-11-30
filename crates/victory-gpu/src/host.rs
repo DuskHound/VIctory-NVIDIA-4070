@@ -944,6 +944,7 @@ fn sweep() {
     crate::shadow::trim_snapshot_pool(pressured);
     uav_pool::sweep_uav_spare();
     let video = host().and_then(|h| h.video_memory());
+    crate::resource::commit_cut_tick(video);
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();
@@ -18082,7 +18083,7 @@ impl Host {
                 !crate::resource::room(memory)
             } else {
                 memory.is_none_or(|[budget, used, ..]| {
-                    used.saturating_sub(crate::pool::texture_room()) >= crate::resource::room_line(budget)
+                    used.saturating_sub(crate::pool::texture_room()) >= crate::resource::texture_line(budget)
                 })
             };
             let pressed = crate::residency::pressured() || card;
