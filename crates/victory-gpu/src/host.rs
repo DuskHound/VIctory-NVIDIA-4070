@@ -17830,12 +17830,21 @@ impl Host {
     /// instead, ~150,000 slots were held back a 5 s line for a minute of the
     /// cutscene). Looked at twice a second.
     fn sweep_every_ms(&self) -> u64 {
-        const PRESSED_MS: u64 = 1500;
+        // The pressed interval, `VICTORY_SWEEP_PRESSED_MS` (1,500 by
+        // default): with the card always pressed in the world (a full
+        // texture budget, an RTX 5070 Ti, 2026-11-30), each sweep's settle
+        // and texture pass made a frame of 107-110 ms instead of ~42, about
+        // half the sweeps standing still; longer gaps trade that for idle
+        // textures let go later.
+        static PRESSED_EVERY: OnceLock<u64> = OnceLock::new();
+        let pressed_ms = *PRESSED_EVERY.get_or_init(|| {
+            std::env::var("VICTORY_SWEEP_PRESSED_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1500)
+        });
         static EVERY: OnceLock<u64> = OnceLock::new();
         let every = *EVERY.get_or_init(|| {
             std::env::var("VICTORY_SWEEP_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
         });
-        if every <= PRESSED_MS {
+        if every <= pressed_ms {
             return every;
         }
         static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -17865,10 +17874,10 @@ impl Host {
             };
             let pressed = crate::residency::pressured() || card;
             if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
-                tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
+                tracing::info!(pressed, every_ms = if pressed { pressed_ms } else { every }, "sweeps behind flights");
             }
         }
-        if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
+        if PRESSED.load(Ordering::Relaxed) { pressed_ms } else { every }
     }
 
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
