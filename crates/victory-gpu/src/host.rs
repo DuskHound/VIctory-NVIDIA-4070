@@ -16807,12 +16807,14 @@ impl Meter {
             if crate::shadow::cards() {
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::info!(
-                    "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
+                    "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB, second sides \
+                     in the PC's memory {} MB; per frame: \
                      {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
                      ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
                     card[7],
                     card[8] >> 20,
                     card[9] >> 20,
+                    card[10] >> 20,
                     per_frame(0) / 1e6,
                     per_frame(1),
                     per_frame(2),

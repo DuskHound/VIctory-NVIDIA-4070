@@ -88,14 +88,14 @@ fn alias_roundtrips(two_sided: bool) {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, base as u64, BYTES as u64);
     if two_sided {
-        let staging = cpu.expect("card copy required; set VICTORY_CARD_BUFFERS_MIN_KB=64");
+        let (staging, on_card) = cpu.expect("card copy required; set VICTORY_CARD_BUFFERS_MIN_KB=64");
         let file = std::env::var("VICTORY_CARD_CPU_FILE").as_deref() == Ok("1");
         let private = std::env::var("VICTORY_CARD_CPU_HEAP").as_deref() == Ok("1");
         assert_eq!(staging.shared().is_none(), file || private);
         shadow.card = Some(super::Card {
             staging, before: Default::default(), before_lock: Default::default(),
             dirty: Default::default(), sent: Default::default(), touched: Default::default(),
-            me: Default::default(), size: BYTES as u64, arena: super::Arena::No,
+            me: Default::default(), size: BYTES as u64, arena: super::Arena::No, system: !on_card,
         });
     }
     let shadow = Arc::new(shadow);
