@@ -1870,6 +1870,9 @@ fn create() -> anyhow::Result<Host> {
         let fence: ID3D12Fence = device
             .CreateFence(0, D3D12_FENCE_FLAG_NONE)
             .context("CreateFence")?;
+        // The dedicated COPY queue for lazy readback, when the switch is on
+        // (`VICTORY_GPU_OWNED=1`); nothing at all when it is not.
+        crate::gpu_owned::init(&device, &fence);
         let event = CreateEventW(None, false, false, None).context("CreateEventW")?;
         let rtvs: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -4773,6 +4776,9 @@ enum Step {
     Host(Box<dyn Fn() + Send>, (usize, usize)),
     /// Shaders write a range (address, bytes) of a buffer's host copy.
     GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    /// Shaders may write a range (address, bytes) of a copy in the card's
+    /// memory, left there until the CPU touches it (`crate::gpu_owned`).
+    GpuOwned(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Brings a texture's staging buffer up to date: once per submission,
     /// whichever lists sample it, until a `Copy` or `Run` intervenes.
     Texture(std::sync::Arc<crate::texture::Staging>),
@@ -5919,6 +5925,8 @@ struct Handoff {
     parts: Vec<usize>,
     take: Option<CardTake<'static>>,
     flown: bool,
+    /// The blocks this submission leaves on the card (`crate::gpu_owned`).
+    gpu_owned: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize)>,
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
@@ -6473,7 +6481,7 @@ fn blocked_with(written: &[(usize, usize)], runs: &[&HostList], count: bool, fil
                         return Some(WHY_READ);
                     }
                 },
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
+                Step::Refresh(..) | Step::GpuWrite(..) | Step::GpuOwned(..) | Step::Host(..) => {}
             }
         }
     }
@@ -10249,6 +10257,9 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        // The blocks left on the card are made no-access here, the fence value
+        // they wait for published before anything reads them.
+        let _gpu_owned = crate::gpu_owned::arm(&h.gpu_owned, h.fence);
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -10920,6 +10931,7 @@ impl Host {
                 parts,
                 take,
                 flown,
+                gpu_owned: std::mem::take(&mut batch.gpu_owned),
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
             };
@@ -10981,6 +10993,9 @@ impl Host {
             }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
+                // Before the first list runs: the blocks are no-access, and
+                // the fence value they wait for is `*submitted`.
+                let _gpu_owned = crate::gpu_owned::arm(&batch.gpu_owned, *submitted);
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     before_send(&self.queue);
@@ -11035,6 +11050,10 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        // The blocks are made no-access before the first group runs; their
+        // readbacks wait for the last group's fence value, which this
+        // submission is about to signal.
+        let _gpu_owned = crate::gpu_owned::arm(&batch.gpu_owned, *submitted + groups.len() as u64);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -12844,6 +12863,26 @@ impl HostList {
         }
     }
 
+    /// Shaders of the list may write `[address, address + len)` of a copy in
+    /// the card's memory: left on the card until the CPU touches it
+    /// (`crate::gpu_owned`, `VICTORY_GPU_OWNED=1`). Which blocks of the range
+    /// are so left is decided at submission.
+    pub(crate) fn defer_gpu_owned(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        let mut deferred = self.deferred();
+        if let Some(log) = &mut deferred.batch_writes {
+            log.note(address as u64, len as u64);
+        }
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.gpu_written.insert(key) || !declare_once() {
+            deferred.copies.push(Step::GpuOwned(shadow.clone(), address, len));
+        }
+    }
+
     /// A batched clamp was recorded: what shaders are declared to write
     /// from here on is noted for [`HostList::batch_written`]
     /// (`VICTORY_INDIRECT_BATCH=3`).
@@ -13575,6 +13614,33 @@ impl HostList {
                     }
                     continue;
                 }
+                Step::GpuOwned(shadow, address, len) => {
+                    // The shaders start from the title's data: this copy's
+                    // pending refresh first, as for a declared write.
+                    batch.flush_one(shadow);
+                    #[cfg(feature = "diagnostics")]
+                    add(C::GpuWrites, 1);
+                    // Blocks whole inside the copy, not demoted and not the
+                    // CPU's to write: left on the card. The rest is declared
+                    // and copied back eagerly, as before.
+                    let (address, len) = (*address, *len);
+                    let end = address + len;
+                    let mut at = address / crate::gpu_owned::BLOCK * crate::gpu_owned::BLOCK;
+                    while at < end {
+                        let block_end = at + crate::gpu_owned::BLOCK;
+                        let (from, to) = (address.max(at), end.min(block_end));
+                        if block_end <= end
+                            && !crate::gpu_owned::is_demoted(at / crate::gpu_owned::BLOCK)
+                            && shadow.block_ready_for_gpu_owned(at, address, end)
+                        {
+                            batch.gpu_owned.push((std::sync::Arc::clone(shadow), at));
+                        } else if from < to && batch.note_gpu_write(shadow, from, to - from) {
+                            shadow.writing(from, to - from);
+                        }
+                        at = block_end;
+                    }
+                    continue;
+                }
                 Step::Texture(staging) => {
                     if batch.texture_due_staging(staging) {
                         batch.due.push(staging.clone());
@@ -14043,6 +14109,9 @@ struct Batch {
     front_dirty: Vec<(usize, usize, usize)>,
     front_given: Vec<u32>,
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// `(copy, first byte)` of the 64 KiB blocks this submission leaves on the
+    /// card (`crate::gpu_owned`).
+    gpu_owned: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize)>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
 }
@@ -14444,6 +14513,7 @@ impl Batch {
         self.front_dirty.clear();
         self.front_given.clear();
         self.gpu_writes_seen.clear();
+        self.gpu_owned.clear();
         self.declared.clear();
         self.declared_at.clear();
         SPARE_BATCH.set(Some(self));
@@ -15245,6 +15315,12 @@ fn flush_sift() -> bool {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    // A copy of ours reads and writes title memory without faulting: a block
+    // the card owns comes back first.
+    crate::gpu_owned::ensure_cpu_accessible(src as usize, len);
+    if title_dst {
+        crate::gpu_owned::ensure_cpu_accessible(dst as usize, len);
+    }
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {

@@ -154,6 +154,7 @@ mod hlsl;
 mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
+pub(crate) mod gpu_owned;
 #[cfg(windows)]
 mod port;
 
