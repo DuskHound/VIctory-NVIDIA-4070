@@ -740,9 +740,11 @@ pub(crate) fn texture_room() -> u64 {
 /// 10.6 GB budget.
 pub(crate) fn texture_widest_free() -> u64 {
     let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
+    // (Small textures have a pool of their own only when they are placed at
+    // 4 KiB and kept apart: `texture` and [`pool_for`].)
     widest_either(
         widest(&lock(&TEXTURES)),
-        small_apart().then(|| widest(&lock(&SMALL))),
+        (small_apart() && small_placement()).then(|| widest(&lock(&SMALL))),
     )
 }
 
