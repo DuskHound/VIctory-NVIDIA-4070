@@ -965,6 +965,20 @@ mod window_mapped_default_tests {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Up to what share of the card's budget in use a window is made in card
+/// memory the CPU maps: `VICTORY_WINDOWS_BAR_PERCENT` (80 by default, 50 to
+/// 97). The textures picked by index fill the card to their own line
+/// (`VICTORY_TEXTURE_ROOM_PERCENT`, 90), so at 80 an 8 GB card kept every
+/// window in the PC's memory and its shaders read them across the bus, the
+/// frame's largest cost there (60 ms of the card a frame at 640x360). With
+/// the textures' line lowered, a line above it gives the windows that room.
+fn window_mapped_percent() -> u64 {
+    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_BAR_PERCENT").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(80).clamp(50, 97)
+    })
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -978,7 +992,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_mapped_percent()
     {
         return None;
     }
