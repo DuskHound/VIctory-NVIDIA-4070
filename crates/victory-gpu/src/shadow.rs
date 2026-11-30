@@ -5599,6 +5599,9 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    // A copy the card owned for long enough is brought back, so nothing of
+    // ours holds it and it can be let go below.
+    crate::gpu_owned::sweep_idle(300);
     const IDLE_FRAMES: u64 = 4;
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
@@ -6039,6 +6042,75 @@ impl Shadow {
         guards
     }
 
+    /// With `crate::gpu_owned`: whether shader writes to this copy may be
+    /// left on the card and brought back by a fault — a copy with a side in
+    /// the card's memory, not a window's mapped side, not in place.
+    pub(crate) fn gpu_owned_ready(&self) -> bool {
+        self.card.is_some() && self.place.is_none() && !self.mapped
+    }
+
+    /// Whether the 64 KiB block at `block` (a title address) may be left to
+    /// the card for a submission that declares `[from, to)`: it is whole
+    /// inside the copy, the copy has not changed on the CPU without it going
+    /// up, no shader write of ours is pending there, and the page has few
+    /// enough views for one trap to serve them all.
+    pub(crate) fn block_ready_for_gpu_owned(&self, block: usize, from: usize, to: usize) -> bool {
+        if !self.gpu_owned_ready() || from >= to {
+            return false;
+        }
+        let start = self.start as usize;
+        let end = start + self.len as usize;
+        let block_end = block.saturating_add(crate::gpu_owned::BLOCK);
+        if block < start || block_end > end {
+            return false;
+        }
+        // Bytes the CPU changed that have not gone to the card's side yet:
+        // the card's are older, and a readback would take the older ones.
+        let Some(card) = self.card.as_ref() else {
+            return false;
+        };
+        if !card.dirty.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return false;
+        }
+        if self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < block_end && e > block)
+        {
+            return false;
+        }
+        crate::inplace::pages_of(block).len() <= crate::gpu_owned::MOST_VIEWS
+    }
+
+    /// The bytes of `address`'s 64 KiB block came back from the card: put
+    /// them in the copy's CPU side under `copy_lock`, and note the pages as
+    /// copied after the asking that tells of the write.
+    pub(crate) fn sync_from_gpu_owned(&self, address: usize, bytes: &[u8]) {
+        if self.card.is_none() || self.place.is_some() {
+            return;
+        }
+        let Some(off) = self.offset_in(address as u64) else {
+            return;
+        };
+        let off = off as usize;
+        let n = bytes.len().min((self.len as usize).saturating_sub(off));
+        if n == 0 {
+            return;
+        }
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `off + n` lies inside the copy's allocation (`data`, `len`
+        // bytes); `copy_lock` keeps a landing out while the bytes go in.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(off), n) };
+        let base = self.start as usize / PAGE;
+        let now = crate::watch::latest_asking();
+        let first = address / PAGE;
+        let last = (address + n) / PAGE;
+        for page in first..last {
+            if let Some(slot) = page.checked_sub(base).and_then(|at| self.copied.get(at)) {
+                slot.store(now, Ordering::Release);
+            }
+        }
+        self.changed(address, address + n);
+    }
+
     /// Shaders of `list` may write `[address, address + len)` of the copy
     /// (unordered access): after the list's submission has run, the range
     /// is copied back into title memory, where the title reads it; until
@@ -6109,6 +6181,12 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        if crate::gpu_owned::on() && self.gpu_owned_ready() {
+            // The bytes stay on the card until the title's CPU touches them
+            // (`crate::gpu_owned`).
+            list.defer_gpu_owned(self, address as usize, len as usize);
+            return;
+        }
         if unified_stats() {
             unified_pieces(address, len, false, false, None);
         }
@@ -6162,6 +6240,10 @@ impl Shadow {
         }
         let len = len.min(self.left(address));
         if len == 0 {
+            return;
+        }
+        if crate::gpu_owned::on() && !gpu_ro_skip() && self.gpu_owned_ready() {
+            list.defer_gpu_owned(self, address as usize, len as usize);
             return;
         }
         if unified_stats() {
@@ -7024,6 +7106,19 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        if crate::gpu_owned::has_any() {
+            // Other copies' blocks under this range come back; this copy's
+            // own blocks are the ones its shaders wrote, and are not copied
+            // over them.
+            crate::gpu_owned::ensure_for_shadow(self.id, from, to);
+            if let Some(gaps) = crate::gpu_owned::free_gaps(self.id, from, to) {
+                return match gaps.as_slice() {
+                    [] => 0,
+                    &[(a, b)] => self.update_free(a, b),
+                    _ => self.update_free_gaps(&gaps),
+                };
+            }
+        }
         if self.has_pending.load(Ordering::Acquire) {
             let mut busy: Vec<(usize, usize)> = self
                 .pending
@@ -7071,6 +7166,14 @@ impl Shadow {
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return true;
+        }
+        if crate::gpu_owned::has_any() {
+            if crate::gpu_owned::all_owned_by(self.id, from, to) {
+                return true;
+            }
+            if crate::gpu_owned::any_in_range(from, to) {
+                return false;
+            }
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
@@ -7140,6 +7243,14 @@ impl Shadow {
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return true;
+        }
+        if crate::gpu_owned::has_any() {
+            if crate::gpu_owned::all_owned_by(self.id, from, to) {
+                return true;
+            }
+            if crate::gpu_owned::any_in_range(from, to) {
+                return false;
+            }
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;

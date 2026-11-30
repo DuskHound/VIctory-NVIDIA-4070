@@ -125,6 +125,12 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+/// The asking after which a page copied now counts as copied: what
+/// `crate::gpu_owned` notes for the bytes it brings back from the card.
+pub(crate) fn latest_asking() -> u64 {
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Page ranges `(first, last)` of memory of ours that only its owner writes,
 /// and whose owner tells every write ([`owner_wrote`]): the kernel is not
 /// asked about them, the journal alone answers.
@@ -3246,6 +3252,20 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
 
+/// Takes the guards off `block` (a 64 KiB block) before `crate::gpu_owned`
+/// makes it no-access: the trap is its own from then on, and a block found
+/// no-access with the guards' bit set would be given back as it was.
+pub(crate) fn release_for_gpu_owned(block: usize) {
+    if !PROTECTED.any(block, block + 1) {
+        return;
+    }
+    let mut g = guards();
+    if !PROTECTED.any(block, block + 1) {
+        return;
+    }
+    open(&mut g, block * BLOCK, (block + 1) * BLOCK);
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -3261,6 +3281,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // A block the card owns is `PAGE_NOACCESS`: bring its bytes back before
+    // the guards look at it, or the guards take it for absent memory.
+    if crate::gpu_owned::any_in(first, last) {
+        crate::gpu_owned::ensure_cpu_accessible(start, end.saturating_sub(start));
+    }
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
             let g = guards_timed();
@@ -3804,6 +3829,9 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // The kernel's write does not fault into the handler: a block the card
+    // owns is brought back first, as for a read through the kernel.
+    crate::gpu_owned::ensure_cpu_accessible(at, len);
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -4275,6 +4303,8 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // The bytes at the address change: the card's are not the title's now.
+    crate::gpu_owned::ensure_cpu_accessible(at, len);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -4295,6 +4325,9 @@ pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    // The mapping goes: what the card held there is not to be written back,
+    // and its protection is not ours to change again.
+    crate::gpu_owned::drop_range(at, len);
     crate::texback::remapped(at, len);
     #[cfg(windows)]
     crate::hwrt::title_memory_freed(at, len);
@@ -4322,6 +4355,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if crate::gpu_owned::has_any() {
+        let freed = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::gpu_owned::drop_range(at, freed);
+    }
     let ro_len = if len != 0 {
         len
     } else if crate::shadow::has_gpu_readonly_from(at) {
@@ -4534,6 +4571,9 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    // A view made real is about to be touched: its bytes come back from the
+    // card before the protection changes below.
+    crate::gpu_owned::ensure_cpu_accessible(at, len);
     let mut g = guards();
     open(&mut g, at, at.saturating_add(len));
 }
