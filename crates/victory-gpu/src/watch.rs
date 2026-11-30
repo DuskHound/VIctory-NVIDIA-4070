@@ -1093,6 +1093,22 @@ fn gap_pages(kb: usize) -> usize {
     kb.saturating_mul(1 << 10) / PAGE
 }
 
+/// A kept asking visits the ranges of the entire submission. On a frame
+/// with many sparse reads, joining gaps of up to 8 MiB can make Windows
+/// walk several times more pages than the submission actually reads.
+/// `VICTORY_ASK_ONCE_GAP_KB=8192` restores the previous limit.
+fn once_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let asked = std::env::var("VICTORY_ASK_ONCE_GAP_KB").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let gap = asked.map_or(gap_pages(512), gap_pages);
+        if asked.is_some() {
+            tracing::info!(kb = gap * (PAGE >> 10), "gaps joined by a kept write-watch asking (VICTORY_ASK_ONCE_GAP_KB)");
+        }
+        gap
+    })
+}
+
 /// The runs [`ask_ahead`] asks about: of sorted `pieces` (first page, last), those no further than
 /// `gap` pages apart, [`AHEAD_MAX`] at most together; each run its pieces `[i, k)` and its pages.
 fn ahead_runs(pieces: &[(usize, usize)], gap: usize) -> Vec<(usize, usize, usize, usize)> {
@@ -1618,27 +1634,12 @@ pub(crate) fn ask_once_direct(ranges: &[(usize, usize)]) {
         }
         tagged.sort_unstable();
         tagged.dedup();
-        let runs = res_runs(&tagged, AHEAD_GAP);
+        let runs = res_runs(&tagged, once_gap());
         held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
         let (asked, written) = ask_by_res_runs(&tagged, &runs, ask_run_all);
         (merged(asked), written)
     } else {
-        let mut runs = Vec::new();
-        let mut i = 0;
-        while i < pieces.len() {
-            let first = pieces[i].0;
-            let mut last = pieces[i].1;
-            let mut k = i + 1;
-            while k < pieces.len()
-                && pieces[k].0 <= last + AHEAD_GAP
-                && last.max(pieces[k].1) - first <= AHEAD_MAX
-            {
-                last = last.max(pieces[k].1);
-                k += 1;
-            }
-            runs.push((i, k, first, last));
-            i = k;
-        }
+        let runs = ahead_runs(&pieces, once_gap());
         held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
         let (mut asked, mut written) = (Vec::new(), Vec::new());
         for &(i, k, ..) in &runs {
@@ -1719,22 +1720,7 @@ pub(crate) fn ask_once_delta_reask_direct(uncovered: &[(usize, usize)], reask: &
     }
     pieces.sort_unstable();
     pieces.dedup();
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        runs.push((i, k, first, last));
-        i = k;
-    }
+    let runs = ahead_runs(&pieces, once_gap());
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     for &(i, k, ..) in &runs {
@@ -6043,6 +6029,27 @@ mod tests {
             VirtualFree(b as *mut _, 0, MEM_RELEASE);
             VirtualFree(a as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn a_write_between_submission_ranges_is_still_seen_when_read() {
+        let _one = crate::watch::one_view_test();
+        const SIZE: usize = 32 * PAGE;
+        // SAFETY: fresh test memory, released below.
+        let at = unsafe { VirtualAlloc(std::ptr::null_mut(), SIZE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let middle = at + SIZE / 2;
+        // SAFETY: inside the fresh writable allocation.
+        unsafe { (middle as *mut u8).write_volatile(1) };
+        ask_once(&[(at, at + PAGE), (at + SIZE - PAGE, at + SIZE)]);
+        if once() {
+            assert_eq!(asked(middle, middle + PAGE).is_some(), once_gap() >= SIZE / PAGE - 2);
+        }
+        let (_, dirty) = writes(middle, middle + PAGE, false).expect("write-watched memory");
+        assert!(dirty.iter().any(|&(page, _)| page == middle / PAGE));
+        ask_once_end();
+        // SAFETY: the same allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
     /// `ahead_contains` agrees between linear and binary search paths,
