@@ -4535,16 +4535,32 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// fifth of the budget is free; the PC's memory of the CPU's side is saved.
 /// Copies already made, or turned down for room, keep their two sides or
 /// stay in the PC's memory.
-fn wc_bar(len: u64) -> bool {
+fn wc_bar_mode() -> Option<&'static str> {
     static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let mode = MODE.get_or_init(|| std::env::var("VICTORY_WC_BAR").ok());
-    wc_bar_allowed(mode.as_deref(), wc_no_back_cutoff(), len)
+    MODE.get_or_init(|| std::env::var("VICTORY_WC_BAR").ok()).as_deref()
 }
 
+fn wc_bar_is_smart() -> bool {
+    matches!(wc_bar_mode(), Some("3") | Some("smart"))
+}
+
+fn wc_bar(len: u64, allow_uav: bool) -> bool {
+    wc_bar_allowed_with_uav(wc_bar_mode(), wc_no_back_cutoff(), len, allow_uav)
+}
+
+#[cfg(test)]
 fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64) -> bool {
+    wc_bar_allowed_with_uav(mode, cutoff, len, true)
+}
+
+fn wc_bar_allowed_with_uav(mode: Option<&str>, cutoff: Option<u64>, len: u64, allow_uav: bool) -> bool {
     match mode {
         Some("1") => cutoff.is_some_and(|min| len >= min),
         Some("2") => true,
+        // `VICTORY_WC_BAR=3` / `smart`: place read-only (`!allow_uav`) WC buffers
+        // of any size directly in CPU-mapped ReBAR VRAM while keeping small UAV-capable
+        // buffers two-sided so GPU->CPU write-backs (mip feedback, hair compute) stay intact.
+        Some("3") | Some("smart") => !allow_uav || cutoff.is_some_and(|min| len >= min),
         _ => false,
     }
 }
@@ -6095,7 +6111,7 @@ impl Shadow {
         // on the card.
         if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
             || wc_no_back_pc() && self.card.is_none() && !self.mapped && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
-            || self.mapped && !self.window)
+            || self.mapped && !self.window && (!wc_bar_is_smart() || wc_no_back_cutoff().is_some_and(|min| self.len >= min)))
             && self.write_combined()
         {
             let clamped = len.min(self.left(address));
@@ -6148,7 +6164,7 @@ impl Shadow {
         }
         if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min()
             || wc_no_back_pc() && self.card.is_none() && !self.mapped && wc_no_back() && self.len >= wc_no_back_min()
-            || self.mapped && !self.window)
+            || self.mapped && !self.window && (!wc_bar_is_smart() || wc_no_back_cutoff().is_some_and(|min| self.len >= min)))
             && self.write_combined()
         {
             let clamped = len.min(self.left(address));
@@ -8504,6 +8520,7 @@ mod land_tests {
 
 struct Entry {
     end: u64,
+    allow_uav: bool,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -8526,11 +8543,17 @@ impl Buffers {
         self.sizes.keys().next_back().copied().unwrap_or(0)
     }
 
+    #[cfg(test)]
     fn insert(&mut self, resource: usize, start: u64, len: u64) {
+        self.insert_with_flags(resource, start, len, true);
+    }
+
+    fn insert_with_flags(&mut self, resource: usize, start: u64, len: u64, allow_uav: bool) {
         if let Some(prev) = self.map.insert(
             (start, resource),
             Entry {
                 end: start + len,
+                allow_uav,
                 shadow: None,
             },
         ) {
@@ -8653,7 +8676,12 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(resource, start, len);
+    buffers().insert_with_flags(resource, start, len, true);
+}
+
+/// A title buffer exists at `start` (`len` bytes) with `ALLOW_UNORDERED_ACCESS` flag metadata (``).
+pub(crate) fn register_with_flags(resource: usize, start: u64, len: u64, allow_uav: bool) {
+    buffers().insert_with_flags(resource, start, len, allow_uav);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -9026,7 +9054,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
         // memory that the CPU maps, no CPU's side, nothing sent, and what
         // shaders write stays there ([`wc_bar`]).
-        if wc_bar(len)
+        if wc_bar(len, entry.allow_uav)
             && is_write_combined(key.0, len)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
@@ -10267,6 +10295,10 @@ mod write_combined_tests {
         assert!(wc_bar_allowed(Some("1"), Some(0), 4));
         assert!(wc_bar_allowed(Some("2"), None, 4));
         assert!(wc_bar_allowed(Some("2"), Some(min), 4));
+        assert!(super::wc_bar_allowed_with_uav(Some("3"), Some(min), 4, false));
+        assert!(!super::wc_bar_allowed_with_uav(Some("3"), Some(min), 4, true));
+        assert!(super::wc_bar_allowed_with_uav(Some("smart"), Some(min), min, true));
+        assert!(super::wc_bar_allowed_with_uav(Some("smart"), None, 4, false));
     }
 
     /// A copy counts as write-combined only inside one such region, and not
@@ -11475,6 +11507,7 @@ mod buffer_lookup_tests {
             (base, 3),
             Entry {
                 end: base + 1024,
+                allow_uav: true,
                 shadow: None,
             },
         );
