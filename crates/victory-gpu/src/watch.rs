@@ -257,11 +257,136 @@ pub(crate) fn is_kept() -> bool {
     KEPT.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Reads the last asking number recorded for 64 KiB `page` in [`JOURNAL`].
+#[cfg(test)]
+pub(crate) fn written_asking(page: usize) -> Option<u64> {
+    journal().written.get(&page).copied()
+}
+
 /// Snapshot of the current `ahead` page ranges into a reusable buffer so
 /// batched `nothing_new_with` checks avoid locking [`JOURNAL`] or allocating.
 pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
     out.clear();
     out.extend_from_slice(&journal().ahead);
+}
+
+/// Global monotonic `SeqCst` write epoch advanced when title memory is written,
+/// remapped, or freed while `VICTORY_SUBMIT_PIPE=1` is active, so overlapped
+/// `watch_pipe` snapshots can bound `hi_ep` against concurrent writes.
+static WRITING_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+const WRITE_LOG_CAP: usize = 256;
+
+struct WriteLog {
+    last_ep: u64,
+    min_lost_ep: u64,
+    entries: std::collections::VecDeque<(u64, usize, usize)>,
+}
+
+static WRITE_LOG: Mutex<WriteLog> = Mutex::new(WriteLog {
+    last_ep: 1,
+    min_lost_ep: 0,
+    entries: std::collections::VecDeque::new(),
+});
+
+/// Advances and returns the global `SeqCst` write epoch without recording a
+/// specific range (causing [`writes_since_epoch`] for earlier epochs to fail
+/// closed to `None`).
+#[inline]
+pub(crate) fn begin_write_epoch() -> u64 {
+    WRITING_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// Advances the global `SeqCst` write epoch and logs `[at, at + len)` (along
+/// with any aliased views) into [`WRITE_LOG`] so `watch_pipe::finish_early_watch`
+/// can re-ask only intersecting intervals.
+pub(crate) fn record_write_epoch(at: usize, len: usize) -> u64 {
+    let aliases = if len > 0 { elsewhere(at, len) } else { Vec::new() };
+    let mut log = WRITE_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let ep = begin_write_epoch();
+    if ep != log.last_ep + 1 {
+        log.min_lost_ep = log.min_lost_ep.max(ep - 1);
+    }
+    log.last_ep = ep;
+    let push_entry = |log: &mut WriteLog, start: usize, end: usize| {
+        if log.entries.len() >= WRITE_LOG_CAP
+            && let Some((old_ep, _, _)) = log.entries.pop_front()
+        {
+            log.min_lost_ep = log.min_lost_ep.max(old_ep);
+        }
+        log.entries.push_back((ep, start, end));
+    };
+    push_entry(&mut log, at, at.saturating_add(len));
+    for (_, others) in aliases {
+        for other in others {
+            push_entry(&mut log, other, other.saturating_add(BLOCK));
+        }
+    }
+    ep
+}
+
+/// Batched [`record_write_epoch`] for landing flushes (`landed_direct` /
+/// `landed_beside`), taking [`WRITE_LOG`] once for all spans and their aliases.
+pub(crate) fn record_write_epoch_spans(spans: &[(usize, usize)]) -> u64 {
+    if spans.is_empty() {
+        return current_write_epoch();
+    }
+    let aliases = elsewhere_in(spans.iter().copied());
+    let mut log = WRITE_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let ep = begin_write_epoch();
+    if ep != log.last_ep + 1 {
+        log.min_lost_ep = log.min_lost_ep.max(ep - 1);
+    }
+    log.last_ep = ep;
+    let push_entry = |log: &mut WriteLog, start: usize, end: usize| {
+        if log.entries.len() >= WRITE_LOG_CAP
+            && let Some((old_ep, _, _)) = log.entries.pop_front()
+        {
+            log.min_lost_ep = log.min_lost_ep.max(old_ep);
+        }
+        log.entries.push_back((ep, start, end));
+    };
+    for &(at, len) in spans {
+        push_entry(&mut log, at, at.saturating_add(len));
+    }
+    for (_, others) in aliases {
+        for other in others {
+            push_entry(&mut log, other, other.saturating_add(BLOCK));
+        }
+    }
+    ep
+}
+
+/// Returns non-empty byte ranges written strictly after `since_ep` if the
+/// write log still covers `(since_ep, current_write_epoch()]` completely, or
+/// `None` if the ring overflowed or saw an unlogged [`begin_write_epoch`].
+pub(crate) fn writes_since_epoch(since_ep: u64) -> Option<Vec<(usize, usize)>> {
+    if current_write_epoch() == since_ep {
+        return Some(Vec::new());
+    }
+    let log = WRITE_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = current_write_epoch();
+    if cur == since_ep {
+        return Some(Vec::new());
+    }
+    if log.last_ep != cur
+        || since_ep < log.min_lost_ep
+        || log.entries.front().is_none_or(|e| e.0 > since_ep + 1)
+    {
+        return None;
+    }
+    let out: Vec<(usize, usize)> = log
+        .entries
+        .iter()
+        .filter_map(|&(ep, s, e)| (ep > since_ep && s < e).then_some((s, e)))
+        .collect();
+    Some(out)
+}
+
+/// Reads the current global `SeqCst` write epoch as Stage 1 `hi_ep` upper bound.
+#[inline]
+pub(crate) fn current_write_epoch() -> u64 {
+    WRITING_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
@@ -817,6 +942,12 @@ fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) ->
     })
 }
 
+/// Single-source serialization for `GetWriteWatch(WRITE_WATCH_FLAG_RESET)`
+/// when `VICTORY_SUBMIT_PIPE=1`, preventing concurrent kernel `AddressCreationLock`
+/// / working-set / PFN lock contention and cross-core TLB shootdown storms.
+/// Ordered strictly after [`ASKING`] (`ASKING` -> `KERNEL_WATCH_LOCK`).
+static KERNEL_WATCH_LOCK: Mutex<()> = Mutex::new(());
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
@@ -835,17 +966,35 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        // SAFETY: the answer buffer holds `count` entries.
-        let failed = unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        } != 0;
+        let failed = if crate::host::watch_pipe::on() {
+            let _kernel_guard = KERNEL_WATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the answer buffer holds `count` entries; `KERNEL_WATCH_LOCK`
+            // keeps `GetWriteWatch(RESET)` single-source across threads.
+            let rc = unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    (first * PAGE) as *const _,
+                    (last - first) * PAGE,
+                    found.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            };
+            rc != 0
+        } else {
+            // SAFETY: the answer buffer holds `count` entries.
+            let rc = unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    (first * PAGE) as *const _,
+                    (last - first) * PAGE,
+                    found.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            };
+            rc != 0
+        };
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -1155,8 +1304,18 @@ pub(crate) fn once() -> bool {
 
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) in a single pass, including lone ranges, and lets that asking
-/// stand until [`ask_once_end`].
+/// stand until [`ask_once_end`]. Routed onto the single `watch_pipe` collector
+/// thread when `VICTORY_SUBMIT_PIPE=1`.
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+    if !once() {
+        return;
+    }
+    crate::host::watch_pipe::ask_once(ranges);
+}
+
+/// Direct single-source execution of [`ask_once`] called by `watch_pipe` (or
+/// inline when `VICTORY_SUBMIT_PIPE` is off).
+pub(crate) fn ask_once_direct(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
@@ -1203,6 +1362,99 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    j.kept = !ahead.is_empty();
+    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+    j.ahead = ahead;
+}
+
+/// Incrementally asks `uncovered` and re-asks `reask` (carving overlapping
+/// page spans out of `journal().ahead` so previously cached pages are
+/// refreshed) without resetting unaffected ranges already gathered by
+/// `early_watch`.
+pub(crate) fn ask_once_delta_reask_direct(uncovered: &[(usize, usize)], reask: &[(usize, usize)]) {
+    if !once() || (uncovered.is_empty() && reask.is_empty()) {
+        return;
+    }
+    if !reask.is_empty() {
+        let cuts = merged(
+            reask
+                .iter()
+                .filter(|&&(s, e)| s < e)
+                .map(|&(s, e)| (s / PAGE, e.div_ceil(PAGE)))
+                .collect(),
+        );
+        if !cuts.is_empty() {
+            let mut j = journal_mut();
+            let old = std::mem::take(&mut j.ahead);
+            for (mut a, b) in old {
+                for &(rs, re) in &cuts {
+                    if re <= a {
+                        continue;
+                    }
+                    if rs >= b {
+                        break;
+                    }
+                    if a < rs {
+                        j.ahead.push((a, rs));
+                    }
+                    a = a.max(re);
+                    if a >= b {
+                        break;
+                    }
+                }
+                if a < b {
+                    j.ahead.push((a, b));
+                }
+            }
+            j.kept = !j.ahead.is_empty();
+            KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+        }
+    }
+    crate::heap_hooks::tell_watch();
+    let owned_ranges = owned_snapshot();
+    let existing = journal().ahead.clone();
+    let mut pieces: Vec<(usize, usize)> = uncovered
+        .iter()
+        .chain(reask.iter())
+        .filter(|&&(start, end)| start < end && !published_after_tell(start, end))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !ahead_contains(&existing, first, last) && !owned_in(&owned_ranges, first, last))
+        .collect();
+    if pieces.is_empty() {
+        return;
+    }
+    pieces.sort_unstable();
+    pieces.dedup();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push((i, k, first, last));
+        i = k;
+    }
+    let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    for &(i, k, ..) in &runs {
+        ask_run_all(&pieces[i..k], &mut asked, &mut written);
+    }
+    note_hot(&written);
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.note(page, parts, now);
+    }
+    j.ahead.extend(asked);
+    let ahead = merged(std::mem::take(&mut j.ahead));
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
@@ -1410,7 +1662,13 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    if len == 0 || !is_kept() {
+    if len == 0 {
+        return;
+    }
+    if crate::host::watch_pipe::on() {
+        record_write_epoch(at, len);
+    }
+    if !is_kept() {
         return;
     }
     let mut j = journal_mut();
@@ -1762,7 +2020,15 @@ pub(crate) fn nothing_new_all(looks: &[(usize, usize, Vec<u64>, u64)]) -> Vec<bo
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
+    /// Routed through the single `watch_pipe` collector thread when
+    /// `VICTORY_SUBMIT_PIPE=1`.
     pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        crate::host::watch_pipe::take_tracked(self, from, to)
+    }
+
+    /// Direct execution of [`Self::take`] called on the `watch_pipe` collector
+    /// thread (or inline when `VICTORY_SUBMIT_PIPE` is off).
+    pub(crate) fn take_direct(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from >= to {
             return Vec::new();
@@ -2604,6 +2870,9 @@ fn placeholders_freed(at: usize, len: usize) {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    if crate::host::watch_pipe::on() && len != 0 {
+        record_write_epoch(at, len);
+    }
     refusals_given(at, len);
     if len == 0 || !known_holes() {
         return;
@@ -3138,6 +3407,9 @@ pub(crate) fn landed_direct(spans: &[(usize, usize)]) {
     if spans.is_empty() {
         return;
     }
+    if crate::host::watch_pipe::on() {
+        record_write_epoch_spans(spans);
+    }
     let frame = crate::frame::current();
     for &(at, len) in spans {
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -3172,6 +3444,9 @@ pub(crate) fn landed_direct(spans: &[(usize, usize)]) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    if crate::host::watch_pipe::on() {
+        record_write_epoch_spans(spans);
+    }
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
@@ -3745,6 +4020,9 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    if crate::host::watch_pipe::on() {
+        record_write_epoch(at, len);
+    }
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3772,6 +4050,9 @@ pub fn writing(at: usize, len: usize) {
 pub fn stream_written(at: usize, len: usize, all_views: bool) {
     if len == 0 {
         return;
+    }
+    if crate::host::watch_pipe::on() {
+        record_write_epoch(at, len);
     }
     if !light() {
         writing(at, len);
@@ -3835,6 +4116,10 @@ impl Drop for KernelWrite {
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
         }
+        drop(g);
+        if crate::host::watch_pipe::on() {
+            record_write_epoch(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
+        }
     }
 }
 
@@ -3888,6 +4173,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
         return;
+    }
+    if crate::host::watch_pipe::on() {
+        record_write_epoch(at, len);
     }
     let mode = page_writes();
     let end = at.saturating_add(len);
@@ -4275,6 +4563,9 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    if crate::host::watch_pipe::on() && len != 0 {
+        record_write_epoch(at, len);
+    }
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -4295,6 +4586,9 @@ pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    if crate::host::watch_pipe::on() && len != 0 {
+        record_write_epoch(at, len);
+    }
     crate::texback::remapped(at, len);
     #[cfg(windows)]
     crate::hwrt::title_memory_freed(at, len);
@@ -4322,6 +4616,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if crate::host::watch_pipe::on() {
+        if len != 0 {
+            record_write_epoch(at, len);
+        } else {
+            let _ = begin_write_epoch();
+        }
+    }
     let ro_len = if len != 0 {
         len
     } else if crate::shadow::has_gpu_readonly_from(at) {
@@ -7473,5 +7774,128 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+}
+
+#[cfg(test)]
+mod watch_pipe_epoch_tests {
+    use super::{
+        PAGE, WRITE_LOG_CAP, ask_once_delta_reask_direct, ask_once_direct, ask_once_end, asked,
+        begin_write_epoch, current_write_epoch, is_kept, nothing_new_single, one_view_test,
+        record_write_epoch, record_write_epoch_spans, writes, writes_since_epoch, written_asking,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn write_log_tracks_ranges_gaps_and_overflow_falls_back_to_none() {
+        let _one = one_view_test();
+        let mut verified = false;
+        for _ in 0..8 {
+            let ep0 = record_write_epoch(0, 0);
+            let ep1 = record_write_epoch(0x4000_0000, PAGE);
+            let ep2 = record_write_epoch_spans(&[(0x5000_0000, 2 * PAGE), (0x5100_0000, PAGE)]);
+            assert!(ep2 > ep1 && ep1 > ep0);
+            if let Some(logged) = writes_since_epoch(ep0) {
+                assert!(logged.contains(&(0x4000_0000, 0x4000_0000 + PAGE)));
+                assert!(logged.contains(&(0x5000_0000, 0x5000_0000 + 2 * PAGE)));
+                assert!(logged.contains(&(0x5100_0000, 0x5100_0000 + PAGE)));
+                verified = true;
+                break;
+            }
+        }
+        assert!(verified, "write log should capture recorded spans within ring capacity");
+
+        // Bare `begin_write_epoch()` -> last_ep != current_write_epoch() -> None.
+        let mut gap_verified = false;
+        for _ in 0..8 {
+            let ep_before_gap = record_write_epoch(0, 0);
+            let ep_gap = begin_write_epoch();
+            assert_eq!(writes_since_epoch(ep_before_gap), None);
+
+            // A subsequent logged write must NOT mask the earlier unlogged gap for
+            // epochs before `ep_gap`, while epochs at `ep_gap` still see the new write.
+            let _ep_after_gap = record_write_epoch(0x5200_0000, PAGE);
+            assert_eq!(writes_since_epoch(ep_before_gap), None);
+            if let Some(after) = writes_since_epoch(ep_gap) {
+                assert!(after.contains(&(0x5200_0000, 0x5200_0000 + PAGE)));
+                gap_verified = true;
+                break;
+            }
+        }
+        assert!(gap_verified, "post-gap logged writes should remain visible from ep_gap");
+
+        // Exceed ring capacity -> fail-closed fallback to None.
+        let ep_ring = current_write_epoch();
+        for i in 0..=WRITE_LOG_CAP {
+            record_write_epoch(0x6000_0000 + i * PAGE, PAGE);
+        }
+        assert_eq!(writes_since_epoch(ep_ring), None);
+    }
+
+    #[test]
+    fn ask_once_delta_reask_direct_carves_refreshes_and_updates_page_epochs() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+        let _one = one_view_test();
+        // SAFETY: fresh write-watched allocation freed at the end of the test.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                6 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(at, 0);
+
+        let base = at / PAGE;
+        let page2 = base + 2;
+        let (before_now, before_written) = writes(at, at + 6 * PAGE, false).unwrap();
+        let before_asking = before_written.iter().find(|&&(p, _)| p == page2).map_or(0, |&(_, w)| w);
+        let copied: Vec<AtomicU64> = (0..6).map(|_| AtomicU64::new(before_now)).collect();
+
+        // Retry only if an unrelated parallel test clears `JOURNAL.ahead` mid-step.
+        let mut verified = false;
+        for _ in 0..16 {
+            ask_once_direct(&[(at, at + 4 * PAGE)]);
+            if !is_kept() || asked(at, at + 4 * PAGE).is_none() {
+                continue;
+            }
+            assert!(asked(at + 5 * PAGE, at + 6 * PAGE).is_none());
+
+            // Write to middle page (page 2) and uncovered page (page 5) AFTER initial `ask_once_direct`.
+            // SAFETY: committed write-watched pages inside `at`.
+            unsafe {
+                ((at + 2 * PAGE) as *mut u8).write_volatile(0x7E);
+                ((at + 5 * PAGE) as *mut u8).write_volatile(0xA5);
+            }
+
+            // Carve and re-ask only [page 2, page 3), plus uncovered [page 5, page 6).
+            ask_once_delta_reask_direct(&[(at + 5 * PAGE, at + 6 * PAGE)], &[(at + 2 * PAGE, at + 3 * PAGE)]);
+            if asked(at, at + 4 * PAGE).is_none() || asked(at + 5 * PAGE, at + 6 * PAGE).is_none() {
+                continue;
+            }
+
+            let after_asking = written_asking(page2).unwrap_or(0);
+            assert!(after_asking > before_asking, "reask must observe new write epoch on page 2");
+            assert!(
+                !nothing_new_single(at + 2 * PAGE, at + 3 * PAGE, base, &copied, 0),
+                "WRITTEN_EPOCHS must reflect re-asked write on page 2"
+            );
+            assert!(
+                written_asking(base + 5).is_some_and(|w| w > before_now),
+                "uncovered delta page 5 must be observed"
+            );
+            verified = true;
+            break;
+        }
+        assert!(verified, "delta/reask must preserve ahead ranges and observe new writes");
+
+        ask_once_end();
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 }

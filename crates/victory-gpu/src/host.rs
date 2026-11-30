@@ -7439,6 +7439,7 @@ pub(crate) mod two_queues;
 pub(crate) mod upcheck;
 mod uav_pool;
 mod upq;
+pub(crate) mod watch_pipe;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
@@ -9899,6 +9900,9 @@ impl Host {
         if !late() {
             return;
         }
+        if watch_pipe::epoch_on() {
+            watch_pipe::bump_settle_gen();
+        }
         if relay() {
             // Nothing is settled here: the thread that lands flights does
             // it, in order, and this waits until nothing is in the air and
@@ -10065,6 +10069,9 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
+                if watch_pipe::epoch_on() {
+                    watch_pipe::bump_settle_gen();
+                }
                 crate::watch::ask_once(ranges);
                 stale = stale_under_flights(runs);
                 if stale.is_empty() {
@@ -10155,10 +10162,27 @@ impl Host {
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut batch = Batch::reused();
+        // `VICTORY_SUBMIT_PIPE=1`: single-source `GetWriteWatch` collector
+        // thread overlapped with `card_steps` / `sweep` below. Supersedes
+        // `VICTORY_ASK_FIRST` when enabled so two threads never race `ask_once`.
+        let pipe_early = late && watch_pipe::on() && crate::watch::once() && !upcheck::on();
+        let mut early_watch = if pipe_early {
+            batch.copy_spans(runs);
+            let Batch { spans, ranges, .. } = &mut batch;
+            ranges.clear();
+            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            let first_ranges = ranges.clone();
+            SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
+            let ticket = watch_pipe::begin_ask_once(first_ranges);
+            ahead.part(0);
+            ticket
+        } else {
+            watch_pipe::WatchTicket::empty()
+        };
         // `VICTORY_ASK_FIRST`: the submission's one asking begun now, on a
         // thread of its own, beside the planning and the look at flights
         // below; it is waited for where it was made before.
-        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
+        let asked_first = (!pipe_early && late && crate::watch::first() && !upcheck::on()).then(|| {
             batch.copy_spans(runs);
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
@@ -10201,6 +10225,9 @@ impl Host {
                 relay_wait(why, |line| {
                     blocked_by(line.blocking(), runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
                 });
+                if watch_pipe::epoch_on() {
+                    watch_pipe::bump_settle_gen();
+                }
             } else {
                 self.settle(&mut submitted, why);
             }
@@ -10209,6 +10236,9 @@ impl Host {
             card_steps::waited(true);
         } else if own.is_none() {
             card_steps::waited(false);
+        }
+        if waited_for_flights && early_watch.is_active() {
+            early_watch.cancel();
         }
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
@@ -10272,6 +10302,9 @@ impl Host {
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
             settled_for_sweep = true;
+            if early_watch.is_active() {
+                early_watch.cancel();
+            }
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -10304,7 +10337,7 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            if asked_first.is_none() || own.is_some() {
+            if (!pipe_early && asked_first.is_none()) || own.is_some() {
                 batch.copy_spans(runs);
                 let Batch { spans, ranges, .. } = &mut batch;
                 ranges.clear();
@@ -10312,23 +10345,27 @@ impl Host {
             }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             next("submit: asking the write watch");
-            match asked_first {
-                // Begun beside the first steps: waited for here. Made again,
-                // whole, if flights were waited for or settled since (what
-                // they landed is title memory written); else only what it
-                // does not hold is asked: the ranges of the list of steps
-                // done on the card, which was made after it.
-                Some(first) => {
-                    first.wait();
-                    ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
-                    if waited_for_flights || settled_for_sweep {
-                        ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
-                        crate::watch::ask_once(&batch.ranges);
-                    } else if own.is_some() && crate::watch::ask_more(&batch.ranges) {
-                        ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+            if pipe_early {
+                watch_pipe::finish_early_watch(early_watch, &batch.ranges, own.is_none(), waited_for_flights, settled_for_sweep);
+            } else {
+                match asked_first {
+                    // Begun beside the first steps: waited for here. Made again,
+                    // whole, if flights were waited for or settled since (what
+                    // they landed is title memory written); else only what it
+                    // does not hold is asked: the ranges of the list of steps
+                    // done on the card, which was made after it.
+                    Some(first) => {
+                        first.wait();
+                        ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                        if waited_for_flights || settled_for_sweep {
+                            ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                            crate::watch::ask_once(&batch.ranges);
+                        } else if own.is_some() && crate::watch::ask_more(&batch.ranges) {
+                            ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                        }
                     }
+                    None => crate::watch::ask_once(&batch.ranges),
                 }
-                None => crate::watch::ask_once(&batch.ranges),
             }
             split.part(0);
             next("submit: title bytes under flights' writes");
@@ -13339,6 +13376,7 @@ fn submit_split_line(frames: f64) {
              {again:.1} begun again after a wait for flights"
         );
     }
+    watch_pipe::log_line(frames);
 }
 
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
@@ -14056,6 +14094,9 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+        if watch_pipe::epoch_on() {
+            watch_pipe::bump_settle_gen();
+        }
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the

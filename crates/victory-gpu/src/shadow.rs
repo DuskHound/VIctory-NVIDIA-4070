@@ -4814,6 +4814,15 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     let kept = crate::dxr::keep_answers(at, title, merged);
     let merged = kept.as_deref().unwrap_or(merged);
     crate::watch::landing(at, title.len());
+    struct RecordEpochOnDrop(usize, usize);
+    impl Drop for RecordEpochOnDrop {
+        fn drop(&mut self) {
+            if crate::host::watch_pipe::on() {
+                crate::watch::record_write_epoch(self.0, self.1);
+            }
+        }
+    }
+    let _record_epoch = RecordEpochOnDrop(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
         return merged.len();
