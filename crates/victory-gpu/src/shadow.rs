@@ -231,18 +231,23 @@ impl Drop for CardCpu {
     }
 }
 
+/// A copy's side for shaders as [`card_for`] or [`window_card_for`] made it, and whether it lies
+/// in the card's memory (`false`: a second side in the PC's memory, [`CARD_SYSTEM_BYTES`]).
+type CardSide = (ID3D12Resource, bool);
+
 /// Allocate the GPU side first only for the private-mirror experiment. The
 /// stock path keeps its allocation order and neither path allocates an unused mirror.
-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
-    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)>
+/// `counted` is what a side in the card's memory from `make_card` was counted in.
+fn buffer_sides(size: u64, make_card: fn(u64) -> Option<CardSide>, counted: &AtomicU64)
+    -> Option<(ID3D12Resource, *mut u8, Option<(CardCpu, bool)>)>
 {
     let host = host()?;
     if CardCpu::private_enabled() {
-        if let Some(gpu) = make_card(size) {
+        if let Some((gpu, on_card)) = make_card(size) {
             if let Some((cpu, data)) = CardCpu::allocate(size) {
-                return Some((gpu, data, Some(cpu)));
+                return Some((gpu, data, Some((cpu, on_card))));
             }
-            counted.fetch_sub(size, Ordering::Relaxed);
+            (if on_card { counted } else { &CARD_SYSTEM_BYTES }).fetch_sub(size, Ordering::Relaxed);
             return None;
         }
         let (buffer, data) = host.shared_buffer(size)?;
@@ -250,7 +255,7 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted
     }
     let (buffer, data) = host.shared_buffer(size)?;
     Some(match make_card(size) {
-        Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer))),
+        Some((gpu, on_card)) => (gpu, data, Some((CardCpu::Shared(buffer), on_card))),
         None => (buffer, data, None),
     })
 }
@@ -289,6 +294,9 @@ struct Card {
     /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
     /// of those on the card are [`ARENA_CARD_BYTES`], not the windows' [`WINDOW_CARD_BYTES`].
     arena: Arena,
+    /// Whether the side shaders see is a second side in the PC's memory (`VICTORY_CARD_ALL`,
+    /// `VICTORY_WINDOWS_OWN`), not the card's: its bytes are [`CARD_SYSTEM_BYTES`] ([`card_count`]).
+    system: bool,
 }
 
 /// What a [`Card`] is of the ray-tracing arenas of title memory by address.
@@ -300,6 +308,21 @@ enum Arena {
     OnCard,
     /// An arena's, its card side in the PC's memory: nothing of the card's.
     Spilled,
+}
+
+/// The count that holds the bytes of a [`Card`]'s side for shaders, by where it lies: an arena's
+/// own ([`Arena`]); a second side in the PC's memory, of a copy or a window ([`CARD_SYSTEM_BYTES`]);
+/// a window's side on the card ([`WINDOW_CARD_BYTES`]); else a copy's side on the card
+/// ([`CARD_BYTES`]). A window's second side in the PC's memory once came off `CARD_BYTES` when it
+/// went, which it was never added to.
+fn card_count(arena: Arena, system: bool, window: bool) -> &'static AtomicU64 {
+    match arena {
+        Arena::OnCard => &ARENA_CARD_BYTES,
+        Arena::Spilled => &ARENA_SPILLED_BYTES,
+        Arena::No if system => &CARD_SYSTEM_BYTES,
+        Arena::No if window => &WINDOW_CARD_BYTES,
+        Arena::No => &CARD_BYTES[0],
+    }
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -409,12 +432,14 @@ fn resolve_card_limits(
 }
 
 /// The smallest title buffer whose copy goes to the card's memory, and the
-/// most bytes of such copies (their "before" twins not counted: a copy
-/// shaders write takes its size twice), both in bytes:
+/// most bytes of such copies in the card's memory, their "before" twins
+/// counted ([`card_held`]), both in bytes:
 /// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
 /// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
 /// `<= 12 GiB` budgets, 1 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
-/// on `>= 20 GiB` budgets), and explicit env vars always override.
+/// on `>= 20 GiB` budgets), and explicit env vars always override. The budget
+/// is `Host::video_memory`'s, which `VICTORY_VRAM_BUDGET_MB` already caps: 4096
+/// gives 737 MiB, not the 2048 of the card's own budget.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
@@ -448,8 +473,35 @@ fn card_limits() -> (u64, u64) {
     })
 }
 
-/// Bytes alive of copies' card sides, and of their "before" twins.
+/// Bytes alive of copies' card sides in the card's memory, and of their
+/// "before" twins as the card holds them ([`card_before_bytes`]).
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Bytes alive of second sides in the PC's memory (`VICTORY_CARD_ALL` for
+/// copies, `VICTORY_WINDOWS_OWN` for windows): nothing of the card's, so not
+/// in [`CARD_BYTES`]. They were, and with `VICTORY_CARD_ALL` (on in play) they
+/// took the room kept for copies on the card ([`card_room_kept`]) and their
+/// limit ([`card_limits`]), and the line "host copies in the card's memory"
+/// counted them.
+static CARD_SYSTEM_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// What the card holds for copies of title buffers: their sides in its
+/// memory and their "before" twins ([`CARD_BYTES`]). What [`card_limits`]'
+/// second number limits.
+fn card_held() -> u64 {
+    CARD_BYTES[0].load(Ordering::Relaxed).saturating_add(CARD_BYTES[1].load(Ordering::Relaxed))
+}
+
+/// The card's memory a copy of `size` bytes takes for its "before" twin: the
+/// hashes of its pieces ([`card_hash_bytes`]) in a buffer of their own, and a
+/// buffer of its own takes whole 64 KiB blocks of the card
+/// (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`). Counted as the hashes' bytes,
+/// some 48 of the 65,536 a copy of 64 KiB takes: with `VICTORY_CARD_ALL` and
+/// `VICTORY_CARD_BUFFERS_MIN_KB=64` (both on in play) every copy shaders write
+/// has one.
+fn card_before_bytes(size: u64) -> u64 {
+    card_hash_bytes(size).next_multiple_of(1 << 16)
+}
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
@@ -479,7 +531,10 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// went on being kept (616 MB to the end of the run). So now: the texture
 /// queue also keeps room for the targets (`resource::targets_room_kept`),
 /// a copy is made up to 97 hundredths of the budget (its room was kept),
-/// and the room of a copy turned down is given up ([`CARD_REFUSED`]).
+/// and the room of a copy turned down is given up ([`CARD_REFUSED`]). Not
+/// past the queue's own line, though ([`card_copy_line`]): the room above it
+/// is frame generation's and DLSS's, and copies made there once the room
+/// kept for them was spent took the card over its budget (#3597).
 fn card_room_kept_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_BUFFERS").is_none_or(|v| v != "0"))
@@ -498,13 +553,49 @@ pub(crate) fn card_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
+    card_room_kept_of(card_limits().1, card_held(), CARD_REFUSED[1].load(Ordering::Relaxed))
+}
+
+/// [`card_room_kept`] from its parts: of `most` ([`card_limits`]' second
+/// number), at most 1 GiB, less what the card holds for copies already
+/// (`held`, [`card_held`]: their twins too) and the bytes of copies turned
+/// down (`refused`). The copies made are in the card's use as the system
+/// counts it, which the texture queue weighs; this is only the room of the
+/// ones not made yet, and a copy is made only under the queue's line
+/// ([`card_copy_line`]), so a copy past it takes no room the queue left.
+fn card_room_kept_of(most: u64, held: u64, refused: u64) -> u64 {
     // Not more than such copies came to in any session, whatever they may
     // come to: on a card of 24 GB a quarter of its budget was kept for them,
     // 5 GB that never came (941 MB in 97 copies after fifteen minutes), and
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    most.min(SEEN).saturating_sub(held.saturating_add(refused))
+}
+
+/// The card's use, in bytes of a budget of `budget`, up to which a copy of a
+/// title buffer gets a side in the card's memory ([`card_room_for`],
+/// [`card_admission`], [`wc_mapped_for`]): `share` hundredths of the budget
+/// (97 with [`card_room_kept_on`], 80 without), and never past `queue_line`,
+/// the texture queue's own line (`resource::room_line`), as for windows and
+/// arenas already (`resource::card_copy_fits`, #971).
+///
+/// Above the queue's line is what play leaves for frame generation, DLSS
+/// and the render targets made with no room test
+/// (`VICTORY_TEXTURE_ROOM_PERCENT` 80 with frame generation, 86 ready but
+/// off). At 97 hundredths copies took it, with every copy made after the
+/// queue reached its line: on an RTX 5080 (budget 14,779 MB, the line at
+/// 70 %) the card's copies of title memory came to 2,979 MB and its use to
+/// 15,115 MB in 20 minutes, Streamline saying "Exceeded VRAM budget" 10,056
+/// times (#3597). The room kept for copies not made yet ([`card_room_kept`])
+/// lies under the line: a copy that takes it still fits.
+fn card_copy_line(budget: u64, share: u64, queue_line: u64) -> u64 {
+    (budget / 100 * share).min(queue_line)
+}
+
+/// [`card_copy_line`] for copies of title buffers with two sides, now.
+fn copy_line(budget: u64) -> u64 {
+    card_copy_line(budget, if card_room_kept_on() { 97 } else { 80 }, crate::resource::room_line(budget))
 }
 
 /// The copies in the card's memory.
@@ -546,9 +637,10 @@ pub(crate) fn live_span_bytes() -> u64 {
 }
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
-/// bytes and their "before" twins' bytes.
-pub(crate) fn card_stats() -> [u64; 10] {
-    let mut out = [0u64; 10];
+/// bytes, their "before" twins' bytes and the bytes of second sides in the
+/// PC's memory ([`CARD_SYSTEM_BYTES`]).
+pub(crate) fn card_stats() -> [u64; 11] {
+    let mut out = [0u64; 11];
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
@@ -558,6 +650,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
         + ARENA_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
+    out[10] = CARD_SYSTEM_BYTES.load(Ordering::Relaxed);
     out
 }
 
@@ -571,11 +664,14 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
-    if there.is_some() || !card_all() || size >= 1 << 30 {
-        return there;
+/// host has what it takes (`Host::card_ready`). With `VICTORY_CARD_ALL` a
+/// copy turned down gets a second side in the PC's memory instead (`false`).
+fn card_for(size: u64) -> Option<CardSide> {
+    if let Some(there) = card_room_for(size) {
+        return Some((there, true));
+    }
+    if !card_all() || size >= 1 << 30 {
+        return None;
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
@@ -583,8 +679,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let (buffer, _) = host.shared_buffer(size)?;
-    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    CARD_SYSTEM_BYTES.fetch_add(size, Ordering::Relaxed);
+    Some((buffer, false))
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -632,13 +728,12 @@ fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
     if !host.card_ready() {
         return Err(Fallback::HostUnavailable);
     }
-    let hundredths = if card_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+        && used + size > copy_line(budget)
     {
         return Err(Fallback::Budget);
     }
-    if CARD_BYTES[0].load(Ordering::Relaxed) + size > most {
+    if card_held().saturating_add(size) > most {
         return Err(Fallback::Cap);
     }
     Ok(())
@@ -665,10 +760,11 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // them, so the card's use stays where it was and the textures' share
     // shrinks by the copies' bytes, at most `card_limits`' second number.
     // (With `card_room_kept_on` the texture queue kept this copy's room
-    // free, and the copy may go up to the queue's own line.)
-    let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+    // free, and the copy may go up to the queue's own line, not past it:
+    // [`card_copy_line`].)
+    let line = host.video_memory().map(|[budget, used, ..]| (budget, used, copy_line(budget)));
+    if let Some((budget, used, line)) = line
+        && used + size > line
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
@@ -682,8 +778,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
                 size >> 10,
                 used >> 20,
                 budget >> 20,
-                (budget / 100 * hundredths) >> 20,
-                CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+                line >> 20,
+                card_held() >> 20,
                 most >> 20,
                 n,
                 bytes >> 20,
@@ -692,7 +788,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if !reserve_card_copy_bytes(&CARD_BYTES[0], size, most) {
+    // (the twins the card holds count against the same most: [`card_held`])
+    if !reserve_card_copy_bytes(&CARD_BYTES[0], size, most.saturating_sub(CARD_BYTES[1].load(Ordering::Relaxed))) {
         return None;
     }
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
@@ -871,11 +968,14 @@ fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
 }
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
-/// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = window_room_for(size);
-    if there.is_some() || !windows_own() || !cards() {
-        return there;
+/// be there ([`window_card_most`]); with `VICTORY_WINDOWS_OWN`, a second side
+/// in the PC's memory otherwise (`false`).
+fn window_card_for(size: u64) -> Option<CardSide> {
+    if let Some(there) = window_room_for(size) {
+        return Some((there, true));
+    }
+    if !windows_own() || !cards() {
+        return None;
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
@@ -885,7 +985,8 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     // The second side is system memory: it is counted in the placement ledger, not against
     // the windows' device-local budget.
     let (buffer, _) = host.shared_buffer(size)?;
-    Some(buffer)
+    CARD_SYSTEM_BYTES.fetch_add(size, Ordering::Relaxed);
+    Some((buffer, false))
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -1127,6 +1228,7 @@ fn card_late_windows() {
             me: std::sync::OnceLock::new(),
             size: len,
             arena: Arena::No,
+            system: false,
         });
         for (to, from) in [
             (&shadow.used, &old.used),
@@ -4558,12 +4660,11 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > card_copy_line(budget, 80, crate::resource::room_line(budget))
     {
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if !reserve_card_copy_bytes(&CARD_BYTES[0], size, most.saturating_sub(CARD_BYTES[1].load(Ordering::Relaxed))) {
         return None;
     }
     let made = host.mapped_card_buffer(size, true);
@@ -5173,19 +5274,11 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if card.arena == Arena::OnCard {
-                ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else if card.arena == Arena::Spilled {
-                ARENA_SPILLED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else if window && self.fallback.0 == 0 {
-                // Only a device-local side is charged to the windows' budget: a window whose
-                // second side is system memory is in the placement ledger instead.
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
-            }
+            // Only a device-local side is charged to the windows' budget: a window whose
+            // second side is system memory is in the placement ledger, and [`CARD_SYSTEM_BYTES`].
+            card_count(card.arena, card.system, window).fetch_sub(card.size, Ordering::Relaxed);
             if card.before.get_mut().is_some() {
-                CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+                CARD_BYTES[1].fetch_sub(card_before_bytes(card.size), Ordering::Relaxed);
             }
         }
     }
@@ -7876,7 +7969,7 @@ impl Shadow {
         let gpu = unsafe { buf.GetGPUVirtualAddress() };
         let set = card.before.set((buf, gpu));
         debug_assert!(set.is_ok());
-        CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+        CARD_BYTES[1].fetch_add(card_before_bytes(card.size), Ordering::Relaxed);
         true
     }
 
@@ -8114,6 +8207,7 @@ impl Shadow {
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
                 arena: Arena::No,
+                system: false,
             });
         }
         let shadow = Arc::new(shadow);
@@ -8338,6 +8432,7 @@ mod land_tests {
                 me: std::sync::OnceLock::new(),
             size: len as u64,
             arena: super::Arena::No,
+            system: false,
         });
         Some(shadow)
     }
@@ -9061,7 +9156,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         let Some((buffer, data, cpu)) = buffer_sides(size, card_for, &CARD_BYTES[0]) else {
             return BufferHit::Found(None);
         };
-        let card = cpu.map(|staging| {
+        let card = cpu.map(|(staging, on_card)| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = staging.shared() {
                 crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
@@ -9077,6 +9172,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 me: std::sync::OnceLock::new(),
                 size,
                 arena: Arena::No,
+                system: !on_card,
             }
         });
         if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
@@ -9492,6 +9588,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         me: std::sync::OnceLock::new(),
         size: len,
         arena,
+        system: false,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -9601,10 +9698,10 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         remember_placed(&shadow);
         return Some(shadow);
     }
-    let card_side: fn(u64) -> Option<ID3D12Resource> =
+    let card_side: fn(u64) -> Option<CardSide> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
     let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
-    let card = cpu.map(|staging| {
+    let card = cpu.map(|(staging, on_card)| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
             crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x}"));
@@ -9619,6 +9716,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             me: std::sync::OnceLock::new(),
             size: len,
             arena: Arena::No,
+            system: !on_card,
         }
     });
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }
@@ -10626,6 +10724,116 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (512 << 10, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+    }
+
+    /// `VICTORY_VRAM_BUDGET_MB` caps the budget `Host::video_memory` gives (`host::vram_budget_cap`),
+    /// which is the one `card_limits` reads: the limit is the capped budget's, not the card's.
+    #[test]
+    fn card_limits_follow_a_capped_budget() {
+        const MIB: u64 = 1 << 20;
+        // #3655's 4096 and #3463's 6000 on cards whose own budget would give 2048 MiB.
+        assert_eq!(resolve_card_limits(Some(4096 * MIB), None, None), (512 << 10, 737 * MIB));
+        assert_eq!(resolve_card_limits(Some(6000 * MIB), None, None), (512 << 10, 1080 * MIB));
+        // The bench's stand-in for 8 GB cards on a 16 GB one, and the 12 GB card of #3597's comment.
+        assert_eq!(resolve_card_limits(Some(8192 * MIB), None, None), (512 << 10, 1474 * MIB));
+        assert_eq!(resolve_card_limits(Some(10500 * MIB), None, None), (512 << 10, 1890 * MIB));
+        assert_eq!(resolve_card_limits(Some(14779 * MIB), None, None), (MIB, 2048 * MIB));
+    }
+
+    /// #3597: copies of title buffers were made up to 97 hundredths of the budget, past the
+    /// texture queue's line, into the room play leaves for frame generation.
+    #[test]
+    fn card_copies_stop_at_the_texture_queue_line() {
+        use super::{AtomicU64, Ordering, card_copy_line, card_room_kept_of, reserve_card_copy_bytes};
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // RTX 5080 (#3597), play with frame generation: the queue's line at 80 %.
+        let budget = 14_779 * MIB;
+        let line = budget / 100 * 80;
+        let (_, most) = resolve_card_limits(Some(budget), None, None);
+        assert_eq!(most, 2048 * MIB);
+        assert_eq!(card_copy_line(budget, 97, line), line);
+        // Without the queue's line in the way, as before: 97 (80 with the room switch off).
+        assert_eq!(card_copy_line(budget, 97, budget), budget / 100 * 97);
+        assert_eq!(card_copy_line(budget, 80, budget), budget / 100 * 80);
+        // #3597's own setting, the line at 70 %: copies stop there too, switch or not.
+        assert_eq!(card_copy_line(budget, 80, budget / 100 * 70), budget / 100 * 70);
+
+        // The textures have filled the card to the queue's line less the room kept for copies
+        // not made yet; copies of 1 MiB, each with its "before" twin, come until one is refused.
+        let kept = card_room_kept_of(most, 0, 0);
+        assert_eq!(kept, GIB);
+        let fill = |copy_line: u64| {
+            let (held, twins) = (AtomicU64::new(0), AtomicU64::new(0));
+            let mut used = line - kept;
+            while used + MIB <= copy_line
+                && reserve_card_copy_bytes(&held, MIB, most - twins.load(Ordering::Relaxed))
+            {
+                twins.fetch_add(super::card_before_bytes(MIB), Ordering::Relaxed);
+                used += MIB + super::card_before_bytes(MIB);
+            }
+            (used, held.into_inner(), twins.into_inner())
+        };
+        // Now: the copies take the room kept for them (their twins too) and stop at the line.
+        let (used, held, twins) = fill(card_copy_line(budget, 97, line));
+        assert!(used <= line);
+        assert!(line - used < MIB + super::card_before_bytes(MIB));
+        assert_eq!(held + twins, used - (line - kept));
+        // Before: on to the cap, 1 GiB and more past the line, where frame generation's 1.5-2 GB was.
+        let (used, held, twins) = fill(budget / 100 * 97);
+        assert!(used > line + GIB - MIB, "{} MiB past the line", (used - line) >> 20);
+        assert!(held + twins <= most && most - (held + twins) < MIB + super::card_before_bytes(MIB));
+    }
+
+    /// #3597 / #3655: a copy shaders write has a "before" twin, a buffer of its own on the card,
+    /// which was counted as the 16 bytes a piece of its hashes.
+    #[test]
+    fn card_room_kept_counts_the_twins() {
+        use super::{AtomicU64, card_before_bytes, card_hash_bytes, card_room_kept_of, reserve_card_copy_bytes};
+        const KIB: u64 = 1 << 10;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // A buffer of its own takes whole 64 KiB blocks of the card.
+        assert_eq!(card_hash_bytes(64 * KIB), 48);
+        assert_eq!(card_before_bytes(64 * KIB), 64 * KIB);
+        assert_eq!(card_before_bytes(MIB), 64 * KIB);
+        assert_eq!(card_before_bytes(256 * MIB), 128 * KIB);
+        assert_eq!(card_before_bytes(GIB - 64 * KIB), 320 * KIB);
+
+        let most = 2048 * MIB;
+        // 2 GiB of copies and their twins: no room is kept.
+        let twins = 2048 * card_before_bytes(MIB);
+        assert_eq!(card_room_kept_of(most, 2 * GIB + twins, 0), 0);
+        // 900 MiB in 1,800 copies of half a MiB with twins: 11.5 MiB kept, where counting the
+        // hashes alone kept almost 124.
+        let (copies, twins) = (1800 * 512 * KIB, 1800 * card_before_bytes(512 * KIB));
+        assert_eq!(card_room_kept_of(most, copies + twins, 0), 23 * MIB / 2);
+        assert_eq!(card_room_kept_of(most, copies + 1800 * card_hash_bytes(512 * KIB), 0) >> 20, 123);
+        // Copies turned down give their room up too, and nothing wraps.
+        assert_eq!(card_room_kept_of(most, 512 * MIB, 600 * MIB), 0);
+        assert_eq!(card_room_kept_of(most, u64::MAX, u64::MAX), 0);
+        // A copy is made only while its sides and the twins stay within the most.
+        let held = AtomicU64::new(1900 * MIB);
+        assert!(!reserve_card_copy_bytes(&held, 64 * MIB, most - 128 * MIB));
+        assert!(reserve_card_copy_bytes(&held, 20 * MIB, most - 128 * MIB));
+        assert_eq!(held.into_inner(), 1920 * MIB);
+    }
+
+    /// With `VICTORY_CARD_ALL` (on in play) a copy turned down for room gets a second side in the
+    /// PC's memory; its bytes are not the card's.
+    #[test]
+    fn second_sides_in_the_pcs_memory_are_not_card_bytes() {
+        use super::{ARENA_CARD_BYTES, ARENA_SPILLED_BYTES, Arena, CARD_BYTES, CARD_SYSTEM_BYTES, WINDOW_CARD_BYTES, card_count};
+        let is = |a: &'static super::AtomicU64, b: &'static super::AtomicU64| std::ptr::eq(a, b);
+        assert!(is(card_count(Arena::No, false, false), &CARD_BYTES[0]));
+        assert!(is(card_count(Arena::No, true, false), &CARD_SYSTEM_BYTES));
+        assert!(is(card_count(Arena::No, false, true), &WINDOW_CARD_BYTES));
+        // A window's second side (`VICTORY_WINDOWS_OWN`) once came off the copies' count.
+        assert!(is(card_count(Arena::No, true, true), &CARD_SYSTEM_BYTES));
+        for system in [false, true] {
+            assert!(is(card_count(Arena::OnCard, system, true), &ARENA_CARD_BYTES));
+            assert!(is(card_count(Arena::Spilled, system, true), &ARENA_SPILLED_BYTES));
+        }
     }
 
     #[test]
