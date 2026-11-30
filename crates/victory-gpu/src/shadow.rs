@@ -6661,6 +6661,21 @@ pub(crate) fn let_go_idle() {
 
 /// Host copies alive and the bytes of title memory they copy (counters only:
 /// the always-on process memory: line, crate::procmem).
+/// Snapshot bytes sized (a new snapshot is as big as its whole copy) and taken (the
+/// declared parts' bytes) since the memory line last asked (issue 4520).
+static SNAP_SIZED: AtomicU64 = AtomicU64::new(0);
+static SNAP_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// For the memory line: snapshot bytes sized and taken since the last call, and the
+/// snapshot buffers kept idle for reuse and their bytes.
+pub(crate) fn snapshot_use() -> [u64; 4] {
+    let (kept, kept_bytes) = {
+        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        (pool.idle.len() as u64, pool.idle.iter().map(|v| v.bytes.capacity() as u64).sum::<u64>())
+    };
+    [SNAP_SIZED.swap(0, Ordering::Relaxed), SNAP_TAKEN.swap(0, Ordering::Relaxed), kept, kept_bytes]
+}
+
 pub(crate) fn live_copies() -> [u64; 2] {
     [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
 }
@@ -7332,9 +7347,13 @@ impl Shadow {
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
+        SNAP_TAKEN.fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = before.get_or_insert_with(|| pooled(total));
+        let snapshot = before.get_or_insert_with(|| {
+            SNAP_SIZED.fetch_add(total as u64, Ordering::Relaxed);
+            pooled(total)
+        });
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
             // piece the part holds whole is current from now on; of a

@@ -467,6 +467,15 @@ fn log() {
         lists[3],
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
     );
+    // Issue 4520: a snapshot is sized to its whole copy, however little of it is declared.
+    let [sized, taken, kept, kept_bytes] = crate::shadow::snapshot_use();
+    tracing::info!(
+        "snapshots since the last line: {} MB sized for {} MB declared; {} idle kept for reuse, {} MB",
+        mb(sized),
+        mb(taken),
+        kept,
+        mb(kept_bytes)
+    );
 }
 
 #[cfg(test)]
