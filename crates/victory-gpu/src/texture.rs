@@ -933,40 +933,306 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<usize>>> = std::sync::RwLock::new(None);
 
+/// Entry count across [`HOST_WRITTEN_AT`] and [`HOST_WRITTEN_PLACED`]: checked
+/// lock-free on the hot memory-remap/free path (`crate::watch`).
+static HOST_WRITTEN_RANGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Default)]
+struct WrittenAt {
+    map: std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>,
+    max_bytes: u64,
+}
+
+impl WrittenAt {
+    fn insert(&mut self, address: u64, entry: (u64, u32, u32, u32, u32, usize)) {
+        self.max_bytes = self.max_bytes.max(entry.0);
+        if self.map.insert(address, entry).is_none() {
+            HOST_WRITTEN_RANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn remove_resource(&mut self, resource: usize) {
+        let before = self.map.len();
+        self.map.retain(|_, d| d.5 != resource);
+        let removed = before - self.map.len();
+        if removed != 0 {
+            HOST_WRITTEN_RANGES.fetch_sub(removed, std::sync::atomic::Ordering::Release);
+            if self.map.is_empty() {
+                self.max_bytes = 0;
+            }
+        }
+    }
+
+    fn has_overlap(&self, start: u64, end: u64) -> bool {
+        if self.map.is_empty() || start >= end {
+            return false;
+        }
+        let low = start.saturating_sub(self.max_bytes);
+        self.map.range(low..end).any(|(&at, d)| at.saturating_add(d.0) > start)
+    }
+
+    fn take_overlapping(&mut self, start: u64, end: u64) -> Vec<usize> {
+        if self.map.is_empty() || start >= end {
+            return Vec::new();
+        }
+        let low = start.saturating_sub(self.max_bytes);
+        let keys: Vec<u64> = self
+            .map
+            .range(low..end)
+            .filter_map(|(&at, d)| (at.saturating_add(d.0) > start).then_some(at))
+            .collect();
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut resources = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(d) = self.map.remove(&key) {
+                resources.push(d.5);
+            }
+        }
+        if !resources.is_empty() {
+            HOST_WRITTEN_RANGES.fetch_sub(resources.len(), std::sync::atomic::Ordering::Release);
+            if self.map.is_empty() {
+                self.max_bytes = 0;
+            }
+        }
+        resources
+    }
+}
+
+#[derive(Default)]
+struct WrittenPlaced {
+    /// Placed views (`PLACED_TEXTURES`) written via [`seed_later`] or
+    /// `placed_twins`: keyed by `(start_address, resource) -> bytes` so
+    /// multiple views at the same address coexist and never overwrite the
+    /// owning title resource in [`HOST_WRITTEN_AT`].
+    map: std::collections::BTreeMap<(u64, usize), u64>,
+    max_bytes: u64,
+}
+
+impl WrittenPlaced {
+    fn insert(&mut self, address: u64, resource: usize, bytes: u64) {
+        self.max_bytes = self.max_bytes.max(bytes);
+        if self.map.insert((address, resource), bytes).is_none() {
+            HOST_WRITTEN_RANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn remove_resource(&mut self, resource: usize) {
+        let before = self.map.len();
+        self.map.retain(|&(_, r), _| r != resource);
+        let removed = before - self.map.len();
+        if removed != 0 {
+            HOST_WRITTEN_RANGES.fetch_sub(removed, std::sync::atomic::Ordering::Release);
+            if self.map.is_empty() {
+                self.max_bytes = 0;
+            }
+        }
+    }
+
+    fn has_overlap(&self, start: u64, end: u64) -> bool {
+        if self.map.is_empty() || start >= end {
+            return false;
+        }
+        let low = start.saturating_sub(self.max_bytes);
+        self.map.range((low, 0)..(end, 0)).any(|(&(at, _), &bytes)| at.saturating_add(bytes) > start)
+    }
+
+    fn take_overlapping(&mut self, start: u64, end: u64) -> Vec<usize> {
+        if self.map.is_empty() || start >= end {
+            return Vec::new();
+        }
+        let low = start.saturating_sub(self.max_bytes);
+        let keys: Vec<(u64, usize)> = self
+            .map
+            .range((low, 0)..(end, 0))
+            .filter_map(|(&k, &bytes)| (k.0.saturating_add(bytes) > start).then_some(k))
+            .collect();
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut resources = Vec::with_capacity(keys.len());
+        for key in keys {
+            if self.map.remove(&key).is_some() {
+                resources.push(key.1);
+            }
+        }
+        if !resources.is_empty() {
+            HOST_WRITTEN_RANGES.fetch_sub(resources.len(), std::sync::atomic::Ordering::Release);
+            if self.map.is_empty() {
+                self.max_bytes = 0;
+            }
+        }
+        resources
+    }
+}
+
+fn mark_host_written(resource: usize) -> bool {
+    let already = HOST_WRITTEN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&resource));
+    if already {
+        return false;
+    }
+    HOST_WRITTEN
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(resource)
+}
+
+fn record_host_written(resource: usize, address: u64, bytes: u64, words: &[u32; 14]) {
+    if address != 0 && bytes > 0 {
+        HOST_WRITTEN_AT
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(address, (bytes, words[4], words[6], words[7], words[8], resource));
+    }
+}
+
+fn record_host_written_view(resource: usize, address: u64, bytes: u64) {
+    if address != 0 && bytes > 0 {
+        HOST_WRITTEN_PLACED
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(address, resource, bytes);
+    }
+}
+
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
-    let new = {
-        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
-    };
+    let new = mark_host_written(resource as usize);
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
-        if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
-        }
+        record_host_written(resource as usize, at as u64, bytes, &words);
+    }
+}
+
+/// A placed texture view (`PLACED_TEXTURES`) took its contents from a host
+/// copy (`seed_later` or `placed_twins`). Unlike [`host_written`], this does
+/// not overwrite [`HOST_WRITTEN_AT`]: a cached placed view is never passed to
+/// [`forget`], so overwriting the title-owned source entry would strand that
+/// address in [`HOST_WRITTEN_AT`] after the source is released. Its span is
+/// tracked in [`HOST_WRITTEN_PLACED`] instead so [`remapped`] clears its
+/// `HOST_WRITTEN` state when the title unmaps, remaps or frees that memory.
+pub(crate) fn host_written_view(resource: This) {
+    let new = mark_host_written(resource as usize);
+    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+        // SAFETY: 56 bytes in the description's layout.
+        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+        let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
+        record_host_written_view(resource as usize, at as u64, bytes);
     }
 }
 
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).
-static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
-    Mutex::new(std::collections::BTreeMap::new());
+static HOST_WRITTEN_AT: std::sync::RwLock<WrittenAt> = std::sync::RwLock::new(WrittenAt {
+    map: std::collections::BTreeMap::new(),
+    max_bytes: 0,
+});
+
+/// Placed views (`PLACED_TEXTURES`) marked host-written, tracked by address
+/// range so [`remapped`] invalidates them when the underlying pages are
+/// unmapped, remapped or freed.
+static HOST_WRITTEN_PLACED: std::sync::RwLock<WrittenPlaced> = std::sync::RwLock::new(WrittenPlaced {
+    map: std::collections::BTreeMap::new(),
+    max_bytes: 0,
+});
+
+/// Whether any host-written address range is tracked (fast lock-free check
+/// for `crate::watch::title_memory_freed`).
+pub(crate) fn has_host_written_ranges() -> bool {
+    HOST_WRITTEN_RANGES.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// The title unmapped, remapped or freed `[at, at + len)`: forget any
+/// overlapping [`HOST_WRITTEN_AT`] records, and clear any overlapping placed
+/// views from [`HOST_WRITTEN`], [`WRITE_SUBMITTED`], [`SEEDS`] and
+/// [`STAGING`] so a new texture later mapped at the same address uploads
+/// cleanly from title memory instead of reusing stale GPU-copied contents.
+pub(crate) fn remapped(at: usize, len: usize) {
+    if len == 0 || !has_host_written_ranges() {
+        return;
+    }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    if start >= end {
+        return;
+    }
+    let stale_sources = {
+        let hit = HOST_WRITTEN_AT
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_overlap(start, end);
+        if hit {
+            HOST_WRITTEN_AT
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_overlapping(start, end)
+        } else {
+            Vec::new()
+        }
+    };
+    let stale_views = {
+        let hit = HOST_WRITTEN_PLACED
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_overlap(start, end);
+        if hit {
+            HOST_WRITTEN_PLACED
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_overlapping(start, end)
+        } else {
+            Vec::new()
+        }
+    };
+    if !stale_views.is_empty() {
+        if let Some(set) = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            for &view in &stale_views {
+                set.remove(&view);
+            }
+        }
+        if let Some(set) = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            for &view in &stale_views {
+                set.remove(&view);
+            }
+        }
+        if let Some(map) = STAGING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            for &view in &stale_views {
+                map.remove(&view);
+            }
+        }
+    }
+    if (!stale_views.is_empty() || !stale_sources.is_empty())
+        && SEEDS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|seeds| !seeds.is_empty())
+        && let Some(seeds) = SEEDS.write().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        seeds.retain(|view, source| {
+            !stale_views.contains(view) && !stale_views.contains(source) && !stale_sources.contains(source)
+        });
+    }
+}
 
 /// The title texture the host copied into whose memory starts at `address`
 /// and that is laid out as description words `desc` say (width, height,
 /// layers and levels, a format of the same family): a view the title
 /// places there reads what the copy wrote ([`crate::resource::texture_at`]).
 pub(crate) fn host_written_like(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let &(_, width, height, layers_levels, format, resource) = map.get(&address)?;
+    let table = HOST_WRITTEN_AT.read().unwrap_or_else(|e| e.into_inner());
+    let &(_, width, height, layers_levels, format, resource) = table.map.get(&address)?;
     let family = |f: u32| crate::resource::family(crate::resource::pc_format(f));
     (desc[5] == 0 && (desc[4], desc[6], desc[7]) == (width, height, layers_levels) && family(desc[8]) == family(format))
         .then_some(resource as This)
@@ -984,8 +1250,8 @@ static SEEDS: std::sync::RwLock<Option<HashMap<usize, usize>>> = std::sync::RwLo
 /// with description words `desc` can take: the same width, height and
 /// layers, the same bytes per element or block, no fewer levels.
 pub(crate) fn host_written_block_like(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let &(_, width, height, layers_levels, format, resource) = map.get(&address)?;
+    let table = HOST_WRITTEN_AT.read().unwrap_or_else(|e| e.into_inner());
+    let &(_, width, height, layers_levels, format, resource) = table.map.get(&address)?;
     let block = |f: u32| crate::resource::element(crate::resource::pc_format(f));
     (desc[5] == 0
         && (desc[4], desc[6]) == (width, height)
@@ -1001,7 +1267,7 @@ pub(crate) fn host_written_block_like(address: u64, desc: &[u32; 14]) -> Option<
 /// reach). Later copies into `source` reach it too (`crate::resource::placed_twins`).
 pub(crate) fn seed_later(view: This, source: This) {
     SEEDS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(view as usize, source as usize);
-    host_written(view);
+    host_written_view(view);
     tracing::info!(view = ?view, source = ?source, "a view over a texture the host copied into takes its levels from it");
 }
 
@@ -1100,11 +1366,14 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
 /// them.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     let hit = {
-        let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
-        map.range(..=address)
-            .next_back()
-            .filter(|(at, d)| address < **at + d.0)
-            .map(|(at, d)| (*at, *d))
+        let table = HOST_WRITTEN_AT.read().unwrap_or_else(|e| e.into_inner());
+        let low = address.saturating_sub(table.max_bytes);
+        table
+            .map
+            .range(low..=address)
+            .rev()
+            .find(|&(&at, d)| address < at.saturating_add(d.0))
+            .map(|(&at, &d)| (at, d))
     };
     if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1151,7 +1420,16 @@ pub(crate) fn forget(resource: usize) {
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    if has_host_written_ranges() {
+        HOST_WRITTEN_AT
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_resource(resource);
+        HOST_WRITTEN_PLACED
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_resource(resource);
+    }
     if let Some(set) = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.remove(&resource);
     }
@@ -4261,5 +4539,186 @@ mod spare_linear_tests {
         let all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(all.1, 0, "bytes stayed after the trim");
         assert!(all.0.values().all(Vec::is_empty), "buffers stayed after the trim");
+    }
+}
+
+#[cfg(test)]
+mod host_written_lifecycle_tests {
+    use super::*;
+
+    fn desc_words(width: u32, height: u32, mips: u32, format: u32) -> [u32; 14] {
+        let mut w = [0u32; 14];
+        w[4] = width;
+        w[6] = height;
+        w[7] = (mips << 16) | 1;
+        w[8] = format;
+        w
+    }
+
+    #[test]
+    fn placed_view_does_not_overwrite_host_written_at_and_clears_on_remap() {
+        const ADDR: u64 = 0x7100_0000_0000;
+        const OTHER_ADDR: u64 = 0x7100_1000_0000;
+        const BYTES: u64 = 1_441_792;
+        const SOURCE: usize = 0x7100_0000_0010;
+        const VIEW_A: usize = 0x7100_0000_0020;
+        const VIEW_B: usize = 0x7100_0000_0030;
+        const OTHER_VIEW: usize = 0x7100_0000_0040;
+
+        // BC3_UNORM (77) 11 mips source; BC7_UNORM (98) and BC7_UNORM_SRGB (99) 9 mips placed views.
+        let src_desc = desc_words(1024, 1024, 11, 77);
+        let view_a_desc = desc_words(1024, 1024, 9, 98);
+
+        assert!(mark_host_written(SOURCE));
+        record_host_written(SOURCE, ADDR, BYTES, &src_desc);
+
+        // Two placed views at the exact same address (simulating seed_later and placed_twins).
+        SEEDS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(VIEW_A, SOURCE);
+        assert!(mark_host_written(VIEW_A));
+        record_host_written_view(VIEW_A, ADDR, BYTES);
+        WRITE_SUBMITTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(VIEW_A);
+
+        assert!(mark_host_written(VIEW_B));
+        record_host_written_view(VIEW_B, ADDR, BYTES);
+
+        assert!(mark_host_written(OTHER_VIEW));
+        record_host_written_view(OTHER_VIEW, OTHER_ADDR, 65_536);
+
+        // Neither placed view overwrote HOST_WRITTEN_AT[ADDR]: source is still the owner.
+        assert_eq!(host_written_like(ADDR, &src_desc), Some(SOURCE as This));
+        assert_eq!(host_written_block_like(ADDR, &view_a_desc), Some(SOURCE as This));
+
+        // Releasing the title-owned source removes HOST_WRITTEN_AT[ADDR] and its pending seed,
+        // while keeping the placed views marked host-written until their memory is remapped.
+        forget(SOURCE);
+        assert_eq!(host_written_like(ADDR, &src_desc), None);
+        assert_eq!(host_written_block_like(ADDR, &view_a_desc), None);
+        assert!(!host_wrote(SOURCE));
+        assert!(host_wrote(VIEW_A));
+        assert!(host_wrote(VIEW_B));
+        assert!(
+            !SEEDS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|s| s.contains_key(&VIEW_A))
+        );
+
+        // Zero-length and strictly adjacent remaps must leave both views intact.
+        remapped(ADDR as usize, 0);
+        remapped((ADDR - 4096) as usize, 4096);
+        remapped((ADDR + BYTES) as usize, 4096);
+        assert!(host_wrote(VIEW_A));
+        assert!(host_wrote(VIEW_B));
+        assert!(host_wrote(OTHER_VIEW));
+
+        // Overlapping remap inside [ADDR, ADDR + BYTES) clears both placed views and WRITE_SUBMITTED,
+        // without touching the unrelated view at OTHER_ADDR.
+        remapped((ADDR + 0x1_0000) as usize, 0x1_0000);
+        assert!(!host_wrote(VIEW_A));
+        assert!(!host_wrote(VIEW_B));
+        assert!(
+            !WRITE_SUBMITTED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|s| s.contains(&VIEW_A))
+        );
+        assert!(host_wrote(OTHER_VIEW));
+
+        // Cleanup.
+        remapped(OTHER_ADDR as usize, 65_536);
+        assert!(!host_wrote(OTHER_VIEW));
+    }
+
+    #[test]
+    fn remapped_handles_nested_intervals_boundary_overlap_and_overflow() {
+        const BASE: u64 = 0x7200_0000_0000;
+        const OUTER: usize = 0x7200_0000_0010;
+        const INNER: usize = 0x7200_0000_0020;
+        const KEEPER: usize = 0x7200_0000_0030;
+        const SEEDED_VIEW: usize = 0x7200_0000_0040;
+
+        let outer_desc = desc_words(1024, 1024, 9, 98);
+        let inner_desc = desc_words(64, 64, 1, 98);
+        let keeper_desc = desc_words(128, 128, 1, 98);
+
+        assert!(mark_host_written(OUTER));
+        record_host_written(OUTER, BASE, 0x20_0000, &outer_desc);
+        assert!(mark_host_written(INNER));
+        record_host_written(INNER, BASE + 0x1_0000, 0x1000, &inner_desc);
+        assert!(mark_host_written(KEEPER));
+        record_host_written(KEEPER, BASE + 0x40_0000, 0x1_0000, &keeper_desc);
+
+        SEEDS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(SEEDED_VIEW, OUTER);
+
+        // Remap strictly inside OUTER and past INNER's end: must still catch OUTER despite INNER sitting in between.
+        remapped((BASE + 0x5_0000) as usize, 0x1_0000);
+        assert_eq!(host_written_like(BASE, &outer_desc), None);
+        assert_eq!(host_written_like(BASE + 0x1_0000, &inner_desc), Some(INNER as This));
+        assert_eq!(host_written_like(BASE + 0x40_0000, &keeper_desc), Some(KEEPER as This));
+        assert!(
+            !SEEDS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|s| s.contains_key(&SEEDED_VIEW))
+        );
+
+        // 1-byte overlap at the final byte of INNER evicts INNER.
+        remapped((BASE + 0x1_0fff) as usize, 1);
+        assert_eq!(host_written_like(BASE + 0x1_0000, &inner_desc), None);
+        assert_eq!(host_written_like(BASE + 0x40_0000, &keeper_desc), Some(KEEPER as This));
+
+        // Overflowing length near the top of the address space must not panic or disturb KEEPER.
+        remapped(usize::MAX - 0x1000, usize::MAX);
+        assert_eq!(host_written_like(BASE + 0x40_0000, &keeper_desc), Some(KEEPER as This));
+
+        // Cleanup.
+        forget(OUTER);
+        forget(INNER);
+        forget(KEEPER);
+        assert_eq!(host_written_like(BASE + 0x40_0000, &keeper_desc), None);
+    }
+
+    #[test]
+    fn title_memory_freed_with_zero_len_clears_host_written_entries() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const SIZE: usize = 128 << 10;
+        // SAFETY: reserves and commits a fresh private test buffer.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let addr = base as u64;
+        const SOURCE: usize = 0x7300_0000_0010;
+        const VIEW: usize = 0x7300_0000_0020;
+        let desc = desc_words(256, 256, 1, 98);
+
+        assert!(mark_host_written(SOURCE));
+        record_host_written(SOURCE, addr, 64 << 10, &desc);
+        assert!(mark_host_written(VIEW));
+        record_host_written_view(VIEW, addr, 64 << 10);
+
+        crate::watch::title_memory_freed(base as usize, 0);
+
+        assert_eq!(host_written_like(addr, &desc), None);
+        assert!(!host_wrote(VIEW));
+
+        forget(SOURCE);
+        // SAFETY: releases the allocation created above.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
     }
 }
