@@ -1372,12 +1372,30 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
         return ready.warmup_mark.clone();
     }
     let cfg = victory_core::Config::load().ok()?;
-    let empty = !cfg.cache_dir.join("pipelines").join("known-pipelines.bin").is_file();
+    let empty = needs_pipelines(&cfg.cache_dir.join("pipelines"));
     if empty && ready.preload_mark.is_some() {
-        println!("The shader cache is empty: preloading shaders before the game starts.");
+        println!("The shader cache has no pipelines made for this version: preloading shaders before the game starts.");
         println!("This can take a while.");
     }
     empty.then(|| ready.preload_mark.clone()).flatten()
+}
+
+/// The title's pipeline book is there (what a preload makes from) but no host
+/// pipelines were made from it: emptied by hand, cleared, or of another translator.
+/// Without a book a preload has nothing to make, and the game records one as it plays.
+fn needs_pipelines(pipelines: &Path) -> bool {
+    fn made_in(dir: &Path) -> bool {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                made_in(&e.path())
+            } else {
+                name.starts_with("host-pipelines.bin") && e.metadata().is_ok_and(|m| m.len() > 0)
+            }
+        })
+    }
+    pipelines.join("known-pipelines.bin").is_file() && !made_in(pipelines)
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -1933,6 +1951,20 @@ mod tests {
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+    }
+
+    #[test]
+    fn a_book_without_made_pipelines_is_preloaded() {
+        let dir = std::env::temp_dir().join(format!("victory-needs-pipelines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("adapters/gpu0")).unwrap();
+        // No book: nothing to make.
+        assert!(!needs_pipelines(&dir));
+        std::fs::write(dir.join("known-pipelines.bin"), [1u8; 8]).unwrap();
+        assert!(needs_pipelines(&dir));
+        std::fs::write(dir.join("adapters/gpu0/host-pipelines.bin"), [1u8; 8]).unwrap();
+        assert!(!needs_pipelines(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
