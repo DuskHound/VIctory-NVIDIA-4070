@@ -487,6 +487,27 @@ fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
 }
 
+/// F1's ULTRA PERFORMANCE row: on, a start takes the cheapest picture and passes
+/// whatever the other rows say, so that weak PCs can play at all (it looks a lot worse).
+const ULTRA: &str = "VICTORY_MENU_ULTRA";
+/// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the water light, the light,
+/// reflection and fog estimates, repainted textures, the gray shadow lift.
+const ULTRA_OFF: &[&str] = &[
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_HW_RT",
+    "VICTORY_WATER_LIGHT",
+    "VICTORY_AMBIENT",
+    "VICTORY_AMBIENT_SPECULAR",
+    "VICTORY_AMBIENT_AIR",
+    "VICTORY_PAINTED_EVERY",
+    "VICTORY_SHADOW_LIFT",
+];
+/// ... the card memory it keeps under (6 GB in all, at most 1.5 GB of it for the title's
+/// memory arenas, which go to the PC's memory past that) ...
+const ULTRA_MEMORY: &[(&str, &str)] = &[("VICTORY_VRAM_BUDGET_MB", "6144"), ("VICTORY_MEMORY_CARD_MB", "1536")];
+/// ... and the passes it leaves out: face relocation and heat haze (as the default does).
+const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
+
 /// The lines `NAME=value` of the menu's file.
 fn parse_menu(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -503,16 +524,23 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+    // F1's ULTRA PERFORMANCE: the cheapest of everything, whatever the other rows say.
+    let ultra = saved(ULTRA) == Some("1");
+    let series_s = ultra || saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's. DLAA has none (`S_SIZES`): 720.
-    let s_res = saved("VICTORY_MENU_S_RES")
+    let s_res = (if ultra { Some("360") } else { saved("VICTORY_MENU_S_RES") })
         .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
         .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
         .map_or("720", |(h, _)| *h);
+    if ultra {
+        // DLSS's upscaling makes 640x360 the scene; without NVIDIA's files the start falls
+        // back to the game's own 1280x720 (the other sizes need DLSS).
+        dlss = "ultraperformance";
+    }
     if series_s
         && dlss != "off"
         && let Some((_, mode)) = S_SIZES.iter().find(|(h, _)| *h == s_res)
@@ -610,8 +638,20 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    if ultra {
+        // Over the rows and `--set`: every pass that costs and can go, goes.
+        for k in ULTRA_OFF {
+            s.remove(*k);
+        }
+        s.insert("VICTORY_LEAVE_OUT".to_owned(), ULTRA_LEAVE_OUT.to_owned());
+        // The memory it keeps under: 6 GB of the card, 12 GB of the PC.
+        for (k, v) in ULTRA_MEMORY {
+            s.insert((*k).to_owned(), (*v).to_owned());
+        }
+    }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    set(ULTRA, if ultra { "1" } else { "0" });
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
@@ -1226,10 +1266,14 @@ fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
 /// every shader was made before the game ran: `%LOCALAPPDATA%\victory\warmed\<hash>`.
 /// `None`: the exe could not be read.
 fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
+    mark_path(home, program).filter(|mark| !mark.is_file())
+}
+
+/// `%LOCALAPPDATA%ictory\warmed\<hash>` for this exe's bytes, there or not.
+fn mark_path(home: &Path, program: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(program).ok()?;
     let hash = blake3::hash(&bytes).to_hex();
-    let mark = home.join("warmed").join(&hash.as_str()[..16]);
-    (!mark.is_file()).then_some(mark)
+    Some(home.join("warmed").join(&hash.as_str()[..16]))
 }
 
 /// Keep paths as environment values when PowerShell starts the launcher again.
@@ -1265,6 +1309,24 @@ pub(crate) struct Ready {
     /// The first start of this victory.exe: every shader is made before the
     /// game runs (`preload`), since the driver has none of them yet.
     pub(crate) warmup_mark: Option<PathBuf>,
+    /// That mark's path even when it is there (`None` with the warm-up restart):
+    /// an empty shader cache is preloaded too ([`preload_needed`]).
+    pub(crate) preload_mark: Option<PathBuf>,
+}
+
+/// The mark to preload with: this exe's first start, or a shader cache with no
+/// pipelines in it (deleted by hand, cleared, or of an earlier translator).
+pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
+    if ready.warmup_mark.is_some() {
+        return ready.warmup_mark.clone();
+    }
+    let cfg = victory_core::Config::load().ok()?;
+    let empty = !cfg.cache_dir.join("pipelines").join("known-pipelines.bin").is_file();
+    if empty && ready.preload_mark.is_some() {
+        println!("The shader cache is empty: preloading shaders before the game starts.");
+        println!("This can take a while.");
+    }
+    empty.then(|| ready.preload_mark.clone()).flatten()
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -1368,15 +1430,13 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // before the game runs (main.rs calls `preload`), so the driver has them all before the
     // title's first frame instead of making them while the world loads.
     // `--set VICTORY_WARMUP_RESTART=<seconds>`: the warm-up restart instead.
-    // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
-    // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
-    let warmup_mark = if !s.contains_key("VICTORY_WARMUP_RESTART")
-        && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
-    {
-        warmup_mark(&home, &program)
-    } else {
-        None
-    };
+    // With or without frame generation: draws wait for their pipelines
+    // (VICTORY_PIPELINE_WAIT_ALL), so a start that makes them in the world stutters (#4176).
+    // A named VICTORY_CACHE_DIR (benches, tests) preloads only when its cache is empty.
+    let restart = s.contains_key("VICTORY_WARMUP_RESTART");
+    let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
+    let warmup_mark = if restart || named_cache { None } else { warmup_mark(&home, &program) };
+    let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
     if warmup_mark.is_some() {
         println!("First start of this version of victory.exe: preloading shaders before the game starts.");
         println!("This can take a while and is recorded once it succeeds.");
@@ -1413,7 +1473,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
     }
     keep_ram();
-    Ok(Ready { exe, series_s, warmup_mark })
+    Ok(Ready { exe, series_s, warmup_mark, preload_mark })
 }
 
 /// `VICTORY_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
@@ -1777,6 +1837,34 @@ mod tests {
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+    }
+
+    #[test]
+    fn ultra_performance_overrides_every_row() {
+        let menu = parse_menu(
+            "VICTORY_MENU_CONSOLE=series-x
+VICTORY_MENU_S_RES=720
+VICTORY_HW_RT=1
+VICTORY_AMBIENT=1
+VICTORY_LEAVE_OUT=
+VICTORY_MENU_ULTRA=1
+",
+        );
+        let (s, series_s) = settings(&options(), &menu, Some(Path::new("sdk")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert!(series_s);
+        assert_eq!(get("VICTORY_DLSS_MODE"), Some("ultraperformance"));
+        for k in ULTRA_OFF {
+            assert!(!s.contains_key(*k), "{k} still set");
+        }
+        assert_eq!(get("VICTORY_LEAVE_OUT"), Some(ULTRA_LEAVE_OUT));
+        assert_eq!((get("VICTORY_VRAM_BUDGET_MB"), get("VICTORY_MEMORY_CARD_MB")), (Some("6144"), Some("1536")));
+        assert_eq!(get("VICTORY_MENU_ULTRA"), Some("1"));
+        // Off, the rows count again.
+        let (s, series_s) = settings(&options(), &parse_menu("VICTORY_MENU_ULTRA=0
+"), None);
+        assert!(!series_s && !s.contains_key("VICTORY_VRAM_BUDGET_MB"));
+        assert_eq!(s.get("VICTORY_MENU_ULTRA").map(String::as_str), Some("0"));
     }
 
     #[test]
