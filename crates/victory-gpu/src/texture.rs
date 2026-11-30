@@ -282,7 +282,7 @@ fn partial_written() -> bool {
 
 /// Whether a guarded texture whose memory the hash found changed although
 /// the guard saw no write is hashed at every check for a while
-/// ([`HOT_FRAMES`]), not every eighth frame. A title that writes such a
+/// ([`HOT_FRAMES`]), not every 64th frame. A title that writes such a
 /// texture through another view of its pages (the guard sees none of it)
 /// every frame, a video's frames in a ring of three, showed each one up
 /// to eight frames late and in turns: the boot logo video and the loading
@@ -290,7 +290,7 @@ fn partial_written() -> bool {
 /// the presented picture cycled through three, a new one every eight
 /// frames). A texture also starts hot, for the ones written that way from
 /// the start (the six-star screen of the first seconds, which the hash
-/// never caught changing). `VICTORY_TEXTURE_HOT=0`: every eighth frame
+/// never caught changing). `VICTORY_TEXTURE_HOT=0`: every 64th frame
 /// only, as before.
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2755,8 +2755,10 @@ impl Staging {
         // is noted, a mapping is announced by the runtime. While neither
         // happened the texture is as it was. What the guard cannot see (a
         // write to the same pages through another view) is still found by
-        // the hash, which is taken every eighth frame only, by the
-        // texture's address, so the textures take turns.
+        // the hash, which is taken every 64th frame only, by the
+        // texture's address, so the textures take turns. Every eighth frame
+        // it was 6.0 ms a frame of all threads in the first cutscene, every
+        // 64th 2.5 ms (RTX 5070 Ti, runs h8 and h64 of 2026-11-30).
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
@@ -2767,7 +2769,7 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
         {
-            const HASH_EVERY: u64 = 8;
+            const HASH_EVERY: u64 = 64;
             let unwritten = last.asked != 0 && !changed;
             last.asked = now;
             let frame = crate::frame::current();
