@@ -61,17 +61,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     for textures in [&TEXTURES, &SMALL] {
-        if let Ok(mut pool) = textures.try_lock() {
-            pool.reclaim(tick, texture_limit, true);
-        }
+        reclaim_outside_lock(textures, tick, texture_limit);
     }
-    if let Ok(mut pool) = STAGING.try_lock() {
-        pool.reclaim(tick, staging_limit, true);
-    }
+    reclaim_outside_lock(&STAGING, tick, staging_limit);
     for buffers in [&UPLOADS, &SHARED] {
-        if let Ok(mut pool) = buffers.try_lock() {
-            pool.reclaim(tick, buffers_limit, true);
-        }
+        reclaim_outside_lock(buffers, tick, buffers_limit);
     }
     if stats_on() {
         static ASKED: AtomicU64 = AtomicU64::new(0);
@@ -79,6 +73,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             stats();
         }
     }
+}
+
+fn reclaim_outside_lock<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) {
+    let retired = match pool.try_lock() {
+        Ok(mut pool) => pool.reclaim(tick, limit, true),
+        Err(_) => return,
+    };
+    // D3D12 Release may enter the driver for milliseconds. The allocator
+    // lock has gone, so other threads can allocate/return pieces meanwhile.
+    drop(retired);
 }
 
 /// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
@@ -480,10 +484,11 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, self.budget.load(Ordering::Relaxed), false);
+        drop(self.reclaim(now, self.budget.load(Ordering::Relaxed), false));
     }
 
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<B> {
+        let mut retired = Vec::new();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -508,11 +513,12 @@ impl<B: Clone> Pool<B> {
                         self.free_bytes -= empty.size;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(empty.size, Ordering::Relaxed);
-                        *block = None;
+                        if let Some(empty) = block.take() { retired.push(empty.memory); }
                     }
                 }
             }
         }
+        retired
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
@@ -1469,6 +1475,35 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_block_release_keeps_the_allocator_lock_available() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        struct Release {
+            entered: mpsc::Sender<()>,
+            finish: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.entered.send(()).unwrap();
+                self.finish.lock().unwrap().recv().unwrap();
+            }
+        }
+        let (entered, entered_rx) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel();
+        let pool = Arc::new(Mutex::new(Pool::new(0)));
+        pool.lock().unwrap().add(Arc::new(Release { entered, finish: Mutex::new(finish_rx) }), BLOCK, 0);
+        let working = pool.clone();
+        let thread = std::thread::spawn(move || reclaim_outside_lock(&working, REST, 0));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The simulated driver is still inside Release. Its block has
+        // already left the index, and an allocator can proceed meanwhile.
+        let observed = pool.try_lock().ok().map(|p| (p.blocks(), p.free_bytes));
+        finish.send(()).unwrap();
+        thread.join().unwrap();
+        assert_eq!(observed, Some((0, 0)));
+    }
 
     /// What size of buffer is cut from a block, and the piece it takes.
     #[test]
