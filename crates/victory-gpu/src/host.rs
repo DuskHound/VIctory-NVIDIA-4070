@@ -3899,6 +3899,12 @@ fn make_or_free_and_retry<T>(
 /// Upload buffers made on the second try ([`make_or_free_and_retry`]).
 static UPLOAD_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The largest buffer a snapshot refused whole is cut into
+/// ([`Host::snapshot_private_ranges`]): small enough to be cut from a pool block.
+const SNAPSHOT_PIECE: usize = 4 << 20;
+/// Snapshots that went in pieces ([`Host::snapshot_private_ranges`]).
+static SNAPSHOT_PIECEWISE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct CardShared {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -8292,8 +8298,7 @@ impl Host {
                                     list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                                 }
                             } else {
-                                let upload = self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges);
-                                fallback_uploads.push(upload);
+                                self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges, &mut fallback_uploads);
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -8689,22 +8694,67 @@ impl Host {
     /// # Safety
     /// The list is open, ranges are nonempty and within both buffers, and the
     /// caller keeps the destination and the returned upload alive through retirement.
+    ///
+    /// Refused one buffer of the whole sum for want of memory (a PC at its commit limit:
+    /// 94 MB refused after an 800 MB packed upload was, and the run ended here), the
+    /// snapshot goes in pieces of [`SNAPSHOT_PIECE`] at most: those are cut from the
+    /// pool's blocks, memory already committed, where one can be (each piece is also
+    /// asked again once the spares are freed, as every upload buffer is). A piece still
+    /// refused ends the run, as before. Nothing here waits for memory to come back:
+    /// the caller holds the submission lock (and with the relay `QUEUE_ORDER`, which
+    /// the landing thread needs before a flight's retired uploads can go), so a wait
+    /// would stall every submission and free nothing.
     unsafe fn snapshot_private_ranges(&self, list: &ID3D12GraphicsCommandList, destination: &ID3D12Resource,
-        source: *const u8, ranges: &[(usize, usize)]) -> ID3D12Resource {
+        source: *const u8, ranges: &[(usize, usize)], uploads: &mut Vec<ID3D12Resource>) {
         let bytes = ranges.iter().map(|&(a, b)| b - a).sum::<usize>();
-        let (upload, mapped) = self.upload_buffer(bytes as u64).unwrap_or_else(|| {
-            fail(format_args!("could not snapshot {bytes} dirty bytes from a private CPU mirror"))
-        });
-        let mut offset = 0;
-        for &(a, b) in ranges {
-            // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
-            unsafe {
-                std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
-                list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+        if let Some((upload, mapped)) = self.upload_buffer(bytes as u64) {
+            let mut offset = 0;
+            for &(a, b) in ranges {
+                // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
+                    list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+                }
+                offset += b - a;
             }
-            offset += b - a;
+            uploads.push(upload);
+            return;
         }
-        upload
+        SNAPSHOT_PIECEWISE.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(bytes, piece = SNAPSHOT_PIECE, "a snapshot refused whole for want of memory goes in pieces");
+        // Ranges cut to pieces, then packed into buffers of a piece at most.
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        for &(a, b) in ranges {
+            let mut at = a;
+            while at < b {
+                let end = b.min(at + SNAPSHOT_PIECE);
+                pieces.push((at, end));
+                at = end;
+            }
+        }
+        let mut i = 0;
+        while i < pieces.len() {
+            let mut j = i;
+            let mut size = 0;
+            while j < pieces.len() && size + (pieces[j].1 - pieces[j].0) <= SNAPSHOT_PIECE {
+                size += pieces[j].1 - pieces[j].0;
+                j += 1;
+            }
+            let (upload, mapped) = self.upload_buffer(size as u64).unwrap_or_else(|| {
+                fail(format_args!("could not snapshot {bytes} dirty bytes from a private CPU mirror (a piece of {size} refused)"))
+            });
+            let mut offset = 0;
+            for &(a, b) in &pieces[i..j] {
+                // SAFETY: the pieces are inside the mirror and the new mapping fits their sum.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
+                    list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+                }
+                offset += b - a;
+            }
+            uploads.push(upload);
+            i = j;
+        }
     }
 
     /// With [`relay`]: whether the compare's result area is half taken by
