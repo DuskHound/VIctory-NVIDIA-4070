@@ -730,9 +730,32 @@ pub(crate) fn texture_room() -> u64 {
 /// The widest free range of the texture blocks now (both pools): a texture no
 /// wider is placed without a new block. Unlike [`texture_room`], pieces that
 /// rest are not in it, nor is free space split into ranges too small to use.
+///
+/// The caller does not know which pool its texture goes to (small ones go to
+/// their own, [`pool_for`]), so this is what is sure to fit in either, after
+/// the start is moved up to the pool's alignment. Taking the wider of the two
+/// let small faces through on the large pool's room while their own pool grew
+/// a block for each burst: 2026-11-30, 1.25 million faces over the line in 20
+/// minutes with none refused at the whole card, and the card at 13.7 GB of a
+/// 10.6 GB budget.
 pub(crate) fn texture_widest_free() -> u64 {
     let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
-    widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
+    widest_either(
+        widest(&lock(&TEXTURES)),
+        small_apart().then(|| widest(&lock(&SMALL))),
+    )
+}
+
+/// [`texture_widest_free`] from the widest range of each pool (`small`: `None`
+/// when small textures share the large pool).
+fn widest_either(large: u64, small: Option<u64>) -> u64 {
+    const LARGE_ALIGN: u64 = 64 << 10;
+    const SMALL_ALIGN: u64 = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+    let large = large.saturating_sub(LARGE_ALIGN - 1);
+    match small {
+        Some(small) => large.min(small.saturating_sub(SMALL_ALIGN - 1)),
+        None => large,
+    }
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -1632,6 +1655,19 @@ mod tests {
         assert!(!small(4096, false));
         assert!(std::ptr::eq(pool_for(4096, true).0, &SMALL));
         assert!(std::ptr::eq(pool_for(64 << 10, true).0, &TEXTURES));
+    }
+
+    /// Room in the large pool is no room for a small face whose own pool is
+    /// full (the 2026-11-30 flood), and a range is only as wide as what is left
+    /// after its start is aligned.
+    #[test]
+    fn widest_free_is_what_fits_in_either_pool() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::widest_either(300 * MIB, Some(0)), 0);
+        assert_eq!(super::widest_either(300 * MIB, Some(8 * MIB)), 8 * MIB - 4095);
+        assert_eq!(super::widest_either(MIB, Some(300 * MIB)), MIB - (64 << 10) + 1);
+        assert_eq!(super::widest_either(MIB, None), MIB - (64 << 10) + 1);
+        assert_eq!(super::widest_either(1000, None), 0);
     }
 
     #[test]
