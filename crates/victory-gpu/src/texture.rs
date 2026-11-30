@@ -255,8 +255,8 @@ fn plane_same() -> bool {
 static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Frames a guarded texture is hashed at every check from its first check,
-/// and after the hash found a change the guard did not see.
+/// Frames a guarded texture is hashed at every check after the hash found a
+/// change the guard did not see.
 const HOT_FRAMES: u64 = 64;
 
 /// Every how many frames a partly mapped texture is read while the guards
@@ -288,10 +288,11 @@ fn partial_written() -> bool {
 /// to eight frames late and in turns: the boot logo video and the loading
 /// animation flickered between old and new pictures (fx-flicker run 1441:
 /// the presented picture cycled through three, a new one every eight
-/// frames). A texture also starts hot, for the ones written that way from
-/// the start (the six-star screen of the first seconds, which the hash
-/// never caught changing). `VICTORY_TEXTURE_HOT=0`: every eighth frame
-/// only, as before.
+/// frames). A new texture starts cold. With every new texture hot for its
+/// first 64 frames, the texture pass took 41 ms a frame in the 5 s after
+/// the world's load, cold 4.5 ms (RTX 5070 Ti, the first cutscene, runs
+/// big2 and hs0 of 2026-11-30); the six-star screen of the first seconds
+/// plays in both. `VICTORY_TEXTURE_HOT=0`: every eighth frame only.
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
@@ -2350,11 +2351,6 @@ impl Staging {
             let turn = frame
                 .wrapping_add(turn_phase(start))
                 .is_multiple_of(HASH_EVERY);
-            // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
-            if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
-            }
             let hot = hot_textures() && frame < last.hot_until;
             if !exact && unwritten && !turn && !hot {
                 return 0;
