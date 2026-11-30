@@ -1432,6 +1432,19 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// Other virtual block addresses (`PAGE`-sized) mapped to the same physical
+/// pages as `[at, at + len)`.
+pub(crate) fn elsewhere_blocks(at: usize, len: usize) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut aliases = Vec::new();
+    for (_, others) in elsewhere(at, len) {
+        aliases.extend(others);
+    }
+    aliases
+}
+
 /// The blocks of `[at, at + len)` whose pages the title shows at other
 /// addresses too, and there.
 fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
