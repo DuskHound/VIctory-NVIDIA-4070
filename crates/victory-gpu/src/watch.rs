@@ -2416,8 +2416,30 @@ pub(crate) fn unguarded(first: usize, last: usize) -> Vec<usize> {
         .collect()
 }
 
-/// The title is about to write block by block around `at`: as by a fault.
+/// The title is about to write block by block around `at`: as by a fault,
+/// and as a fault does, without the guards' lock ([`open_unlocked`];
+/// `VICTORY_COPY_OPEN_UNLOCKED=0`: under it, as before).
+///
+/// The title's copies (`crate::titlewrite`, `VICTORY_COPY_BESIDE=1`) come
+/// here for a block that has had its share of copies beside the guard. Under
+/// the lock, the title's threads waited for it here more than anywhere else:
+/// 346 ms in 764 calls over three frames of play, up to 17 ms at a time,
+/// behind refreshes guarding and behind each other, while the change of
+/// protection itself took 0.2 ms in all. Without it, the waits for the guards'
+/// lock went from 56 to 22 ms a frame over all threads.
 pub(crate) fn opened_for_writing(at: usize) {
+    let block = at / BLOCK;
+    if crate::toggled!("VICTORY_COPY_OPEN_UNLOCKED") && unlocked() {
+        // Not guarded now, or another thread is opening it, or it is to be
+        // opened with every view of its page: the copy's write is left to
+        // fault, and the handler does what it does for any write (waits for
+        // the other opening, or opens it under the lock). Nothing is lost:
+        // this only spares the lock where it can.
+        if PROTECTED.any(block, block + 1) {
+            open_unlocked(block);
+        }
+        return;
+    }
     let mut g = guards();
     if open(&mut g, at, at + 1) != 0 {
         g.opened(at / BLOCK);
