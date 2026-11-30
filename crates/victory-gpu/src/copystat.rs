@@ -1080,7 +1080,8 @@ fn census_for_line() -> Option<Census> {
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
-fn log_memory() {
+/// With `VICTORY_SWEEP_OFF_THREAD=1` on the sweep's thread ([`log`]).
+pub(crate) fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     crate::memprobe::start();
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
@@ -2097,7 +2098,13 @@ pub(crate) fn log(frames: f64) {
             .collect();
         tracing::info!("  list calls by method, all threads (VICTORY_CALL_STATS=1): {}", top.join(", "));
     }
-    log_memory();
+    // The census (45-60 ms every ~5 s, much of it under the table of
+    // textures' lock, walking, 5600X, 2026-11-30) was the submitting
+    // thread's, or the present's; with `VICTORY_SWEEP_OFF_THREAD=1` it is the
+    // sweep's thread's, its lines a moment after these.
+    if !crate::host::sweeper::ask_census() {
+        log_memory();
+    }
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));

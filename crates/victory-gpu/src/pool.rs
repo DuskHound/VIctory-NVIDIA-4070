@@ -60,6 +60,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
+    // (A pool passed by is counted on the sweep's thread's line,
+    // `crate::host::sweeper`.)
     for textures in [&TEXTURES, &SMALL] {
         reclaim_outside_lock(textures, tick, texture_limit);
     }
@@ -78,7 +80,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 fn reclaim_outside_lock<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) {
     let retired = match pool.try_lock() {
         Ok(mut pool) => pool.reclaim(tick, limit, true),
-        Err(_) => return,
+        Err(_) => {
+            // Passed by when busy: counted on the sweep's thread's line.
+            crate::host::sweeper::skipped();
+            return;
+        }
     };
     // D3D12 Release may enter the driver for milliseconds. The allocator
     // lock has gone, so other threads can allocate/return pieces meanwhile.
