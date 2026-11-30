@@ -3467,6 +3467,8 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    // Before the table's lock: the pools' own (see [`compact_sparse`]).
+    let sparse = if flush == 0 { compact_plan(memory) } else { None };
     let all = textures();
     // First, whatever the card's use: copies of placed textures the title
     // streamed out (their first page unmapped) that nothing holds and nothing
@@ -3674,6 +3676,9 @@ pub(crate) fn let_go_idle() {
             }
             crate::host::retire(host);
         }
+    }
+    if let Some(sparse) = sparse {
+        compact_sparse(&all, &sparse);
     }
     // The table of textures is let go first: `reclaim_dead_render_targets`
     // takes `TARGETS_AT` before `textures()` and queries descriptor heaps
@@ -3995,6 +4000,179 @@ fn record_frame_ring(frame: u64, now_ms: u64, idle_ms: u64) -> Option<u64> {
         ring.pop_front();
     }
     frame_at(&ring, now_ms.saturating_sub(idle_ms))
+}
+
+// --- Compaction of sparse texture blocks under the PC's commit ---------------
+//
+// On NVIDIA the card's memory the layer holds counts in the process's commit
+// one to one (#4288), and a 64 MiB block of textures counts whole however
+// little of it is taken. A run on an RTX 5070 (12 GB), 32 GB of RAM, a 20 GB
+// page file, Series X 1440p with frame generation (2026-11-30): 47 GB
+// committed, 1.5 GB of RAM free, 2.8 GB free in texture blocks, and then the
+// device was removed. The texture line's cut (`commit_cut_tick`) stood still
+// all the while, rightly: with that much free in blocks, letting textures go
+// by age leaves holes and gives no commit back.
+//
+// What does give it back is a block emptied whole. So while the PC is short
+// of commit and the blocks hold holes, the idle textures of the blocks that
+// are mostly empty go (under a fill line, not sorted by it), a bounded amount a look:
+// their blocks then empty and the pool lets them go. A texture let go is made
+// and uploaded again at its next use, as after any sweep.
+
+/// Blocks under this many thousandths full are compacted.
+#[cfg(windows)]
+const COMPACT_SPARSE_PER_MILLE: u64 = 350;
+/// The least idle time of a texture compaction lets go.
+#[cfg(windows)]
+const COMPACT_IDLE_MS: u64 = 3000;
+/// The most compaction lets go at one look, and its time.
+#[cfg(windows)]
+const COMPACT_MOST: u64 = 384 << 20;
+#[cfg(windows)]
+const COMPACT_MOST_US: u128 = 3000;
+/// Free bytes in texture blocks under which there is nothing to compact.
+#[cfg(windows)]
+const COMPACT_HOLES: u64 = 512 << 20;
+
+/// The PC's commit left under which compaction runs
+/// (`VICTORY_COMPACT_COMMIT_FLOOR_MB`, 4096 by default, where the layer's
+/// own pressure starts (`crate::residency`); `0`: only for the card).
+#[cfg(windows)]
+fn compact_commit_floor() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_COMPACT_COMMIT_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4096)
+            << 20
+    })
+}
+
+/// Since the start: looks that compacted, textures let go, their bytes.
+#[cfg(windows)]
+static COMPACTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `VICTORY_COMPACT_SPARSE=0` turns compaction off.
+#[cfg(windows)]
+fn compact_on() -> bool {
+    crate::toggled!("VICTORY_COMPACT_SPARSE")
+}
+
+/// The same while the card is over its budget.
+#[cfg(windows)]
+const COMPACT_SPARSE_PER_MILLE_CARD: u64 = 500;
+/// The least time between two compactions.
+#[cfg(windows)]
+const COMPACT_EVERY_MS: u64 = 5000;
+
+/// The sparse blocks to empty now, or `None`: compaction off, too little free
+/// in texture blocks, or neither the PC short of commit nor the card over its
+/// budget.
+///
+/// The card over its budget is the second reason (run of 2026-11-30, RTX 5070,
+/// Series X 1440p, frame generation 2x, 32 minutes): 12.0 GB in use of a
+/// budget of 10.7 from the tenth minute on, 1.8 GB of that free in texture
+/// blocks, 41 "out of VRAM" warnings of frame generation, frames of 900 ms
+/// and then the device removed. The queue's room takes the holes off the use,
+/// so nothing made it let them go; the card pays for them all the same. Over
+/// the budget the blocks under half full are compacted, a look in five
+/// seconds at most.
+#[cfg(windows)]
+fn compact_plan(memory: Option<[u64; 4]>) -> Option<std::collections::HashSet<(usize, usize)>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !compact_on() || !crate::pool::on() || crate::pool::texture_room() < COMPACT_HOLES {
+        return None;
+    }
+    let floor = compact_commit_floor();
+    let short_of_commit =
+        floor != 0 && crate::residency::memory_status().is_some_and(|status| status.ullAvailPageFile < floor);
+    let card_over = memory.is_some_and(|[budget, used, ..]| used > budget);
+    if !short_of_commit && !card_over {
+        return None;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < LAST.load(Relaxed) + COMPACT_EVERY_MS {
+        return None;
+    }
+    LAST.store(now, Relaxed);
+    let per_mille = if card_over { COMPACT_SPARSE_PER_MILLE_CARD } else { COMPACT_SPARSE_PER_MILLE };
+    let sparse = crate::pool::sparse_texture_blocks(per_mille);
+    (!sparse.is_empty()).then_some(sparse)
+}
+
+/// Lets the idle textures of `sparse` blocks go ([`compact_plan`]), as the
+/// sweep lets an idle texture go: held by its title texture alone, no list
+/// and no slot on it.
+#[cfg(windows)]
+fn compact_sparse(all: &std::collections::BTreeSet<usize>, sparse: &std::collections::HashSet<(usize, usize)>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let began = std::time::Instant::now();
+    let (mut went, mut bytes, mut looked) = (0u64, 0u64, 0usize);
+    // Where the last look stopped: a look bounded in time goes on from there,
+    // so the whole table is reached over a few looks (as the sweep's `FROM`).
+    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let from = FROM.load(Relaxed);
+    let mut stopped_at = None;
+    for &at in all.range(from..).chain(all.range(..from)) {
+        if bytes >= COMPACT_MOST || (looked & 255) == 255 && began.elapsed().as_micros() >= COMPACT_MOST_US {
+            stopped_at = Some(at);
+            break;
+        }
+        looked += 1;
+        // SAFETY: a texture leaves the table before it is freed, under the
+        // table's lock, which the caller holds (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, COMPACT_IDLE_MS, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let Ok(mut made) = r.host.made.try_lock() else { continue };
+        let take = made.as_ref().is_some_and(|(host, _)| {
+            crate::host::long_ago(r.host.used.load(Relaxed), COMPACT_IDLE_MS, IDLE_FRAMES)
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+                && crate::pool::block_of(&host.texture).is_some_and(|b| sparse.contains(&b))
+        });
+        if !take {
+            continue;
+        }
+        // As in `let_go_idle`: under the lock, the next use must not find the
+        // staging state of the texture let go, and it stamps `used` anew.
+        crate::texture::unstage(at as This);
+        r.host.wanted.store(u32::MAX, Relaxed);
+        r.host.used.store(0, Relaxed);
+        let gone = made.take();
+        drop(made);
+        if let Some((host, _)) = gone {
+            r.host.gone.store(true, Relaxed);
+            KINDS[2].fetch_add(1, Relaxed);
+            KINDS[3].fetch_add(host.bytes, Relaxed);
+            went += 1;
+            bytes += host.bytes;
+            crate::host::retire(host);
+        }
+    }
+    FROM.store(stopped_at.unwrap_or(0), Relaxed);
+    if went == 0 {
+        return;
+    }
+    let looks = COMPACTED[0].fetch_add(1, Relaxed) + 1;
+    COMPACTED[1].fetch_add(went, Relaxed);
+    COMPACTED[2].fetch_add(bytes, Relaxed);
+    if looks.is_power_of_two() || looks % 30 == 0 {
+        tracing::info!(
+            "texture compaction (VICTORY_COMPACT_SPARSE; the PC short of commit or the card over its budget): {went} idle \
+             textures ({} MB) let go from {} sparse blocks; since the start {} looks, {} textures, {} MB",
+            bytes >> 20,
+            sparse.len(),
+            looks,
+            COMPACTED[1].load(Relaxed),
+            COMPACTED[2].load(Relaxed) >> 20,
+        );
+    }
 }
 
 /// Every 5 s, reclaims idle render-target / UAV host copies whose title memory
