@@ -3,7 +3,9 @@
 //! Creating a committed `D3D12_HEAP_TYPE_DEFAULT` UAV buffer costs a synchronous
 //! `CreateCommittedResource` (64 KiB minimum alignment), `MakeResident`, and
 //! [`mapped`] copy-queue fence wait (`0.30-1.60 ms` per call). `HostList`
-//! recycles its per-recording `between` buffers at [`HostList::reset`] and its
+//! recycles its per-recording `between` buffers and the buffers of its placed
+//! constants (`HostList::place_constant`, those no descriptor slot still
+//! shows) at [`HostList::reset`] and its
 //! `card_budget`, `indirect_args`, and `batch_args` buffers when dropped
 //! (`IDLE_MOST` overflow or `VICTORY_ALLOCATOR_TRIM` idle-list trim) through
 //! [`UAV_SPARE`], keyed by exact `Width` in power-of-two multiples of 64 KiB.
@@ -173,6 +175,17 @@ pub(super) fn drain_retired_uavs(finished: u64) {
     for list in ready {
         give_uavs(list);
     }
+}
+
+/// Whether [`UAV_SPARE`] keeps the buffer `raw` (its interface pointer) of `size` bytes.
+#[cfg(test)]
+pub(super) fn spare_holds(raw: usize, size: u64) -> bool {
+    UAV_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .kept
+        .iter()
+        .any(|(b, s)| b.as_raw() as usize == raw && *s == size)
 }
 
 fn high_vram_usage() -> (bool, bool) {

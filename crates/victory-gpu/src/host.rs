@@ -4666,6 +4666,12 @@ struct Deferred {
     /// Current per-recording GPU buffer `(buffer, capacity, used)` for
     /// inline placed constant snapshots ([`place`]).
     placed_cbv: Option<(ID3D12Resource, u64, u64)>,
+    /// Every such buffer of this recording, with its bucket size, in
+    /// `GENERIC_READ` until [`HostList::placed_common`] at the close.
+    placed_uavs: Vec<(ID3D12Resource, u64)>,
+    /// Those moved back to `COMMON` at the close: back to the card's scratch
+    /// pool at the reset ([`place::placed_back`]).
+    placed_done: Vec<(ID3D12Resource, u64)>,
     /// Device-local buffers of `HostList::between` left in `COPY_SOURCE` until
     /// `HostList::close` returns them to `COMMON`.
     between_uavs: Vec<(ID3D12Resource, u64)>,
@@ -4729,6 +4735,11 @@ impl Deferred {
         self.placed_written.clear();
         self.placed_cbv = None;
         self.held.clear();
+        // Its placed constants' buffers: back to the card's scratch pool
+        // unless a slot still shows them; any the close did not move back to
+        // common go as before.
+        self.placed_uavs.clear();
+        place::placed_back(std::mem::take(&mut self.placed_done));
     }
 }
 
@@ -4739,6 +4750,9 @@ impl Drop for Deferred {
         let mut uavs = std::mem::take(&mut self.retired_uavs);
         uavs.append(&mut self.between_uavs);
         uav_pool::retire_uavs(uavs);
+        self.placed_cbv = None;
+        self.placed_uavs.clear();
+        place::placed_back(std::mem::take(&mut self.placed_done));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -11220,6 +11234,7 @@ impl HostList {
         }
         self.batches_common();
         self.between_common();
+        self.placed_common();
         self.card_budget_out();
         if !coming_at_submit() {
             self.take_coming();
