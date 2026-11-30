@@ -5173,6 +5173,13 @@ fn sweep_ahead() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_AHEAD").is_some_and(|v| v == "1"))
 }
 
+/// Whether a submission that finds nothing in the air sweeps whether the
+/// sweep is due or not (`VICTORY_SWEEP_AT_REST=1`; off by default: only when
+/// due, with the present sent ahead).
+fn sweep_at_rest() -> bool {
+    crate::asked_for!("VICTORY_SWEEP_AT_REST")
+}
+
 /// The relay's first stage (`VICTORY_RELAY=1`; the relay is on by default, at its second stage, [`relay_exact`]; it turns
 /// [`late`] on at stage 3 unless `VICTORY_LATE_WAIT` says another stage,
 /// and is off with it, in the timing run and with kept snapshots).
@@ -10765,13 +10772,23 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // With the present sent ahead, a moment with nothing in the air comes
+        // when the title was slow to give the next submission (the frame a
+        // sudden camera turn makes): a sweep there, on this thread and ahead
+        // of the frame's submissions, let idle textures go for 40-75 ms
+        // (`resource::let_go_idle`, asked for by the texture pass while the
+        // card is full) and made that frame 107-163 ms instead of 93-95
+        // (RTX 5070 Ti, turn benches of 2026-11-30). So it sweeps there only
+        // when the sweep is due by its interval as well, as behind flights
+        // (`VICTORY_SWEEP_AT_REST=1`: at every such moment, as before).
+        let due = now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms();
         if sweep_off_thread() {
             // Only a word to the sweep's thread, whatever is in the air, and
             // no settle for it: why that holds is said at [`sweeper`].
             let asked = std::time::Instant::now();
             sweep();
             sweeper::submit_side(asked.elapsed());
-        } else if !behind {
+        } else if !behind && (due || !late_free_present() || sweep_at_rest()) {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -18751,12 +18768,21 @@ impl Host {
     /// instead, ~150,000 slots were held back a 5 s line for a minute of the
     /// cutscene). Looked at twice a second.
     fn sweep_every_ms(&self) -> u64 {
-        const PRESSED_MS: u64 = 1500;
+        // The pressed interval, `VICTORY_SWEEP_PRESSED_MS` (1,500 by
+        // default): with the card always pressed in the world (a full
+        // texture budget, an RTX 5070 Ti, 2026-11-30), each sweep's settle
+        // and texture pass made a frame of 107-110 ms instead of ~42, about
+        // half the sweeps standing still; longer gaps trade that for idle
+        // textures let go later.
+        static PRESSED_EVERY: OnceLock<u64> = OnceLock::new();
+        let pressed_ms = *PRESSED_EVERY.get_or_init(|| {
+            std::env::var("VICTORY_SWEEP_PRESSED_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1500)
+        });
         static EVERY: OnceLock<u64> = OnceLock::new();
         let every = *EVERY.get_or_init(|| {
             std::env::var("VICTORY_SWEEP_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
         });
-        if every <= PRESSED_MS {
+        if every <= pressed_ms {
             return every;
         }
         static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -18786,10 +18812,10 @@ impl Host {
             };
             let pressed = crate::residency::pressured() || card;
             if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
-                tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
+                tracing::info!(pressed, every_ms = if pressed { pressed_ms } else { every }, "sweeps behind flights");
             }
         }
-        if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
+        if PRESSED.load(Ordering::Relaxed) { pressed_ms } else { every }
     }
 
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
