@@ -32,8 +32,9 @@
 //! (`crate::resource::commit_cut_tick`).
 //! The process heaps' retained free blocks can be asked for with
 //! `VICTORY_PROCESS_HEAPS=1` (it walks the process heaps, which takes their
-//! locks: off by default). The walk runs on a thread of its own, so a slow
-//! one holds up no frame; `VICTORY_PROCESS_MEMORY=0` leaves the line out.
+//! locks: off by default). The walk runs on a thread of its own, but it holds
+//! the address space's lock, which the submitting thread's own calls wait
+//! for: the line is made only with `VICTORY_PROCESS_MEMORY=1`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -301,9 +302,12 @@ fn heap_walk() -> Option<String> {
 }
 
 /// Whether the line is made (`VICTORY_PROCESS_MEMORY=0`: not).
+/// Off unless `VICTORY_PROCESS_MEMORY=1`: the walk holds the address space's
+/// lock (see [`walk_due`]), so in play it was a hitch of 0.3-1.1 s every five
+/// seconds for every player (#4315). It is for memory work, not for play.
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_some_and(|v| v == "1"))
 }
 
 /// Whether the walk is due: at most every `VICTORY_PROCESS_MEMORY_S`
