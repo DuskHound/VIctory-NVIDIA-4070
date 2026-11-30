@@ -96,3 +96,39 @@ fn random_pairs_agree_with_the_reference() {
         }
     }
 }
+
+/// Scan rates, scalar against vector, on the two shapes `changed_runs`
+/// meets: a 64 KiB page run that did not change (one `common_prefix` over
+/// all of it), and one rewritten throughout (one `differing_prefix`). The
+/// median of 15 rounds. Run with
+/// `cargo test --release -p victory-simd --test memory scan_rate -- --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark"]
+fn scan_rate_scalar_against_vector() {
+    let Some(vector) = vector_kernels() else { return };
+    const LEN: usize = 64 << 10;
+    const PASSES: usize = 2000;
+    let a = bytes(1, LEN);
+    let same = a.clone();
+    let other: Vec<u8> = a.iter().map(|&x| !x).collect();
+    let rate = |scan: fn(&[u8], &[u8]) -> usize, b: &[u8]| {
+        let mut rounds: Vec<f64> = (0..15)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                for _ in 0..PASSES {
+                    std::hint::black_box(scan(std::hint::black_box(&a), std::hint::black_box(b)));
+                }
+                (LEN * PASSES) as f64 / start.elapsed().as_secs_f64() / 1e9
+            })
+            .collect();
+        rounds.sort_by(f64::total_cmp);
+        rounds[rounds.len() / 2]
+    };
+    for (name, scalar, vector, b) in [
+        ("common_prefix, unchanged", SCALAR.common_prefix, vector.common_prefix, &same),
+        ("differing_prefix, rewritten", SCALAR.differing_prefix, vector.differing_prefix, &other),
+    ] {
+        let (before, after) = (rate(scalar, b), rate(vector, b));
+        println!("{name:<28}: scalar {before:6.2} GB/s, vector {after:6.2} GB/s ({:.1}x)", after / before);
+    }
+}

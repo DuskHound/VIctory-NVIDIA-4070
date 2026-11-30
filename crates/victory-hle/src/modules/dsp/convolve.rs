@@ -73,6 +73,7 @@ fn fft() -> &'static Fft {
 
 impl Fft {
     /// In place; `inverse` flips the sign of the exponent and does not scale.
+    #[cfg(test)]
     fn run(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
         self.run_with(re, im, inverse, victory_simd::float::float_kernels());
     }
@@ -302,5 +303,47 @@ mod tests {
             c.process(&[0.0; B], &mut out, 1.0);
         }
         assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    /// One block's time, scalar kernels against vector ones, for responses
+    /// of the sizes the title's were seen at. The median of 15 rounds of
+    /// 400 blocks each; noise input, so the silent-ring shortcut never fires.
+    /// Run with `cargo test --release -p victory-hle --lib block_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn block_time_scalar_against_vector() {
+        let Some(vector) = victory_simd::float::vector_kernels(false) else { return };
+        let scalar = victory_simd::float::SCALAR;
+        let mut seed = 0x2545_f491u32;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32 - 0.5
+        };
+        let input: Vec<f32> = (0..B * 16).map(|_| noise()).collect();
+        for samples in [B / 2, 45 * B, 186 * B] {
+            let ir: Vec<f32> = (0..samples).map(|_| noise() * 0.01).collect();
+            let time = |kernels: FloatKernels| {
+                let mut c = Convolver::new(&layout(&ir)).unwrap();
+                let mut out = vec![0f32; B];
+                let mut rounds: Vec<f64> = (0..15)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        for i in 0..400 {
+                            let at = (i % 16) * B;
+                            c.process_with(std::hint::black_box(&input[at..at + B]), &mut out, 0.75, kernels);
+                        }
+                        std::hint::black_box(&out);
+                        start.elapsed().as_secs_f64() * 1e6 / 400.0
+                    })
+                    .collect();
+                rounds.sort_by(f64::total_cmp);
+                (c.parts, rounds[rounds.len() / 2])
+            };
+            let (parts, before) = time(scalar);
+            let (_, after) = time(vector);
+            println!("{parts:>3} response blocks: scalar {before:6.1} us, vector {after:6.1} us a block ({:.2}x)", before / after);
+        }
     }
 }
