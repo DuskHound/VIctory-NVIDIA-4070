@@ -233,7 +233,16 @@ fn log() {
     // Ours, in the process's own commit. The texture staging and the upload
     // buffers are the card driver's (system memory it shares with the card).
     let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
-    let found = census.private[0] + census.mapped[0] + ours;
+    // (The title's mapped section pages are not in the private bytes, the
+    // system's `PagefileUsage`: counted here they hid 6.9 GB of what the
+    // layer and the driver hold behind "named" on a 16 GB PC.)
+    let found = census.private[0] + ours;
+    let lists = [
+        crate::host::ALIVE[0].load(Relaxed),
+        crate::host::PRELUDES_ALIVE.load(Relaxed),
+        crate::host::preludes_idle() as u64,
+        crate::list::TRIMMED_LISTS.load(Relaxed),
+    ];
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
     let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
         let (allocated, committed, n) = heaps();
@@ -260,7 +269,8 @@ fn log() {
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
+         {} MB, unnamed {} MB of the private bytes (the driver's own: host lists {}, preludes {} of them {} kept, \
+         idle lists trimmed {}); largest at host addresses: {}{heaps}",
         mb(private),
         mb(working),
         mb(seen),
@@ -291,6 +301,10 @@ fn log() {
         mb(lists_held_bytes),
         mb(found),
         mb(private.saturating_sub(found)),
+        lists[0],
+        lists[1],
+        lists[2],
+        lists[3],
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
     );
 }
