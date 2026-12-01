@@ -3389,6 +3389,24 @@ fn card_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
 }
 
+/// Whether a list gives the scratch buffer of its clamped indirect arguments
+/// back to the pool at each reset (`VICTORY_INDIRECT_GIVE_BACK=1`; off by
+/// default: each list keeps its own, at least 64 KiB, for its whole life).
+/// Every list alive held one: some 700 lists, 45 MB, in the card ledger's
+/// "indirect" (2026-11-30, RTX 5070, Series X 1440p). Nothing is read from
+/// it across recordings: the clamp writes every record before an execution
+/// reads it, and a reset list has run.
+fn indirect_give_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_INDIRECT_GIVE_BACK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("indirect argument scratch goes back to the pool at each list reset (VICTORY_INDIRECT_GIVE_BACK=1)");
+        }
+        on
+    })
+}
+
 // Indirect budgets packed: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
 // GPL-3.0), patch 23.
 
@@ -12087,6 +12105,14 @@ impl HostList {
             drop(spares);
             gone.into_iter().for_each(retire_resource);
         }
+        // Nor reads the scratch of its clamped indirect arguments, which a
+        // list otherwise keeps for its whole life (`VICTORY_INDIRECT_GIVE_BACK=1`):
+        // the next clamp of any list takes one from the pool again.
+        if indirect_give_back()
+            && let Some(args) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            uav_pool::retire_uavs(vec![args]);
+        }
         // Nor runs its prelude: the next submission to need one takes it.
         self.give_prelude();
         // Open and empty since it was made or last reset: the allocator holds
@@ -16817,6 +16843,61 @@ mod present_aside {
 /// engine frame.
 pub const BUFFERS: u32 = 8;
 
+/// The back buffers the swap chain has now ([`BUFFERS`] unless
+/// `VICTORY_SWAP_BUFFERS` took fewer): what Streamline is told.
+pub(crate) static SWAP_BUFFERS_NOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(BUFFERS);
+
+/// [`SWAP_BUFFERS_NOW`].
+pub(crate) fn swap_buffers_now() -> u32 {
+    SWAP_BUFFERS_NOW.load(Ordering::Relaxed)
+}
+
+/// `VICTORY_SWAP_BUFFERS=<2..8>`: the back buffers while no frame generation
+/// is asked for (unset, or out of range: always [`BUFFERS`]). At 1440p each
+/// is 14.7 MB of the card; 8 are for multi-frame generation, and before it
+/// (#1233) the chain had 2.
+fn swap_buffers_switch() -> Option<u32> {
+    static N: OnceLock<Option<u32>> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_SWAP_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=BUFFERS).contains(n));
+        if let Some(n) = n {
+            tracing::info!(buffers = n, "swap chain: {n} back buffers while frame generation is off, {BUFFERS} while it is on (VICTORY_SWAP_BUFFERS)");
+        }
+        n
+    })
+}
+
+/// The back buffers the swap chain should have: [`BUFFERS`] with FidelityFX's
+/// frame-generation chain, while frame generation is asked for, or without
+/// the switch; else the switch's count. The chain is made again for it at
+/// the next present, before Streamline is told its options (so frame
+/// generation switched on from the menu always finds [`BUFFERS`]).
+fn swap_buffers_for(switch: Option<u32>, fsr_chain: bool, framegen_asked: bool) -> u32 {
+    match switch {
+        Some(n) if !fsr_chain && !framegen_asked => n,
+        _ => BUFFERS,
+    }
+}
+
+#[cfg(test)]
+mod swap_buffers_tests {
+    use super::*;
+
+    #[test]
+    fn fewer_back_buffers_only_without_frame_generation() {
+        // Without the switch: always all of them.
+        assert_eq!(swap_buffers_for(None, false, false), BUFFERS);
+        assert_eq!(swap_buffers_for(None, false, true), BUFFERS);
+        // With it: its count while no frame generation is asked for.
+        assert_eq!(swap_buffers_for(Some(3), false, false), 3);
+        // Frame generation asked for (the menu switched it on): all again.
+        assert_eq!(swap_buffers_for(Some(3), false, true), BUFFERS);
+        // FidelityFX's frame-generation chain: always all.
+        assert_eq!(swap_buffers_for(Some(3), true, false), BUFFERS);
+        assert_eq!(SWAP_BUFFERS_NOW.load(Ordering::Relaxed), BUFFERS);
+    }
+}
+
 /// The swap chain and whether making or resizing it may be tried now: a
 /// desktop can become presentable again, and DXGI calls during an outage
 /// are throttled to one a second.
@@ -16853,6 +16934,8 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    /// Its back buffers ([`swap_buffers_for`]).
+    buffers: u32,
     copy: HostList,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -17964,7 +18047,8 @@ impl Host {
                 }
             }
         }
-        if (p.width, p.height, p.format) != (width, height, format) {
+        let buffers = swap_buffers_for(swap_buffers_switch(), crate::streamline::fsr::live_swap_chain(), crate::streamline::framegen_asked());
+        if (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::streamline::resizing();
@@ -17973,7 +18057,7 @@ impl Host {
                 // SAFETY: no back buffer is held; every submission was waited for.
                 unsafe {
                     p.swap_chain
-                        .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                        .ResizeBuffers(buffers, width, height, format, chain_flags(p.tearing))
                 }
             })?;
             match resized {
@@ -17981,8 +18065,9 @@ impl Host {
                     if p.format != format {
                         p.composer = None;
                     }
-                    (p.width, p.height, p.format) = (width, height, format);
-                    crate::cardledger::swap_chain(&self.device, width, height, format, BUFFERS);
+                    (p.width, p.height, p.format, p.buffers) = (width, height, format, buffers);
+                    SWAP_BUFFERS_NOW.store(buffers, Ordering::Relaxed);
+                    crate::cardledger::swap_chain(&self.device, width, height, format, buffers);
                     tracing::info!(
                         width,
                         height,
@@ -18530,6 +18615,7 @@ impl Host {
                 width,
                 height,
                 format,
+                buffers: BUFFERS,
                 copy,
                 ahead: Vec::new(),
                 hwnd,

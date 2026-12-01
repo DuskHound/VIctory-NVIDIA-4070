@@ -158,6 +158,35 @@ fn system_commit_free() -> Option<u64> {
     Some((info.CommitLimit.saturating_sub(info.CommitTotal) as u64).saturating_mul(info.PageSize as u64))
 }
 
+/// With `VICTORY_AHEAD_CARD_KEEP=<n>` (unset: as before, the store refills
+/// to [`kept`] and keeps what it has), once the first lot is made the store
+/// on the card is kept to what is taken: twice the most taken in one second
+/// of the last [`RATE_SECONDS`], at least `n`, at most [`kept`]; what is
+/// past that goes once a second. The card ledger's "ahead-store" held
+/// 57-256 MB of them, 900-4,000 buffers of 64 KiB, with the card over its
+/// budget (2026-11-30, RTX 5070, Series X 1440p). They were never handed
+/// out: nothing reads them.
+fn card_keep_floor() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_AHEAD_CARD_KEEP").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        if let Some(n) = n {
+            tracing::info!(floor = n, "buffers made ahead on the card are kept to what is taken (VICTORY_AHEAD_CARD_KEEP)");
+        }
+        n
+    })
+}
+
+/// The seconds [`card_keep`] looks back over.
+const RATE_SECONDS: usize = 8;
+
+/// How many buffers the card's store keeps: twice the most of `taken` (one
+/// count a second), at least `floor`, at most `most`.
+fn card_keep(floor: usize, taken: &[usize], most: usize) -> usize {
+    let busiest = taken.iter().copied().max().unwrap_or(0);
+    busiest.saturating_mul(2).max(floor).min(most.max(floor))
+}
+
 fn trim_idle<T>(pool: &Mutex<Vec<T>>, keep: usize) {
     let gone = {
         let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,7 +261,30 @@ fn fill() {
     let mut sampled = None::<std::time::Instant>;
     let mut shared_retry = RetryGate::default();
     let mut card_retry = RetryGate::default();
+    // (`VICTORY_AHEAD_CARD_KEEP`: what the card's store keeps, once the first
+    // lot is made; the takes of the last seconds; when they were last looked at.)
+    let mut card_want = want;
+    let mut taken_ring = std::collections::VecDeque::<usize>::with_capacity(RATE_SECONDS);
+    let mut taken_before = 0usize;
+    let mut looked = Instant::now();
     loop {
+        if said
+            && let Some(floor) = card_keep_floor()
+            && looked.elapsed() >= Duration::from_secs(1)
+        {
+            looked = Instant::now();
+            let taken = TAKEN[1].load(Ordering::Relaxed);
+            if taken_ring.len() == RATE_SECONDS {
+                taken_ring.pop_front();
+            }
+            taken_ring.push_back(taken.saturating_sub(taken_before));
+            taken_before = taken;
+            card_want = card_keep(floor, taken_ring.make_contiguous(), want);
+            trim_idle(&CARD, card_want);
+        } else if !said {
+            card_want = want;
+            taken_before = TAKEN[1].load(Ordering::Relaxed);
+        }
         if adaptive && sampled.is_none_or(|t| t.elapsed().as_secs() >= 1) {
             let physical = crate::host::available_physical_ram();
             let commit = system_commit_free();
@@ -265,7 +317,7 @@ fn fill() {
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * card_pct());
         let (more_shared, more_card) = (
             shared < want && !ram_high,
-            card < want && card_room && !ram_high && !card_high,
+            card < card_want && card_room && !ram_high && !card_high,
         );
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
@@ -282,6 +334,7 @@ fn fill() {
                     first().min(kept())
                 );
                 want = first().min(kept());
+                card_want = want;
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;
@@ -347,6 +400,19 @@ mod tests {
         assert!(card_pressure(true, 1000, 700));
         assert!(!card_pressure(true, 1000, 649));
         assert!(card_pressure(false, 0, 0));
+    }
+
+    #[test]
+    fn the_card_store_keeps_twice_the_busiest_second_between_its_floor_and_its_most() {
+        // Nothing taken: the floor.
+        assert_eq!(card_keep(64, &[], 1024), 64);
+        assert_eq!(card_keep(64, &[0, 0, 0], 1024), 64);
+        // Twice the busiest of the seconds looked at.
+        assert_eq!(card_keep(64, &[10, 200, 35], 1024), 400);
+        // Never past the most kept, unless the floor asks for more.
+        assert_eq!(card_keep(64, &[900], 1024), 1024);
+        assert_eq!(card_keep(2048, &[900], 1024), 2048);
+        assert_eq!(card_keep(0, &[usize::MAX], 1024), 1024);
     }
 
     #[test]

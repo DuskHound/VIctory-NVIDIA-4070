@@ -339,6 +339,186 @@ type SharedSamples = [[(u64, u64); USES]; ORIGINS];
 
 static LEDGER: Ledger = Ledger::new();
 
+/// The kinds whose largest objects [`report`] lists one by one: where the
+/// card's memory goes past what the console title itself would hold.
+const LISTED: [Kind; 9] = [
+    Kind::RenderTarget,
+    Kind::UavTexture,
+    Kind::DepthTarget,
+    Kind::TwinTexture,
+    Kind::Scratch,
+    Kind::SwapChain,
+    Kind::AheadStore,
+    Kind::Indirect,
+    Kind::BeforeTwin,
+];
+
+/// How many of the largest objects [`report`] lists.
+const LISTED_MOST: usize = 25;
+
+/// A texture's or a buffer's description, as the report tells it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Shape {
+    /// 1 buffer, 2 1D, 3 2D, 4 3D (D3D12's dimensions); 0 a heap.
+    pub(crate) dimension: u32,
+    pub(crate) width: u64,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) mips: u32,
+    pub(crate) format: u32,
+    pub(crate) samples: u32,
+    pub(crate) flags: u32,
+}
+
+impl Shape {
+    fn text(&self) -> String {
+        match self.dimension {
+            0 => "heap".to_owned(),
+            1 => format!("buffer {}", self.width),
+            d => format!(
+                "{} {}x{}x{} m{} s{} f{} fl{:#x}",
+                match d {
+                    2 => "1d",
+                    3 => "2d",
+                    _ => "3d",
+                },
+                self.width,
+                self.height,
+                self.depth,
+                self.mips,
+                self.samples,
+                self.format,
+                self.flags
+            ),
+        }
+    }
+}
+
+/// One counted object, for the list of the largest ([`report`]).
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    /// Tells apart two notices one object had one after the other.
+    serial: u64,
+    kind: Kind,
+    bytes: u64,
+    shape: Shape,
+    /// Where it was made, and where it last changed hands ([`retag`]).
+    made_at: &'static std::panic::Location<'static>,
+    tagged_at: Option<&'static std::panic::Location<'static>>,
+    /// The frame it was made in and the last frame it was used in (made,
+    /// changed hands, or asked for: [`touch`]).
+    made: u64,
+    used: u64,
+}
+
+/// Every object counted while the ledger is on, by the address of its
+/// interface as its maker had it. Written only when the ledger is on.
+static OBJECTS: std::sync::Mutex<Option<std::collections::HashMap<usize, Entry>>> = std::sync::Mutex::new(None);
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+
+fn objects() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<usize, Entry>>> {
+    OBJECTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Notes object `key`; returns the serial its notice keeps.
+fn enter(key: usize, kind: Kind, bytes: u64, shape: Shape, made_at: &'static std::panic::Location<'static>, frame: u64) -> u64 {
+    let serial = SERIAL.fetch_add(1, Relaxed);
+    objects().get_or_insert_with(Default::default).insert(
+        key,
+        Entry { serial, kind, bytes, shape, made_at, tagged_at: None, made: frame, used: frame },
+    );
+    serial
+}
+
+/// The object of `key` and `serial` is gone (a newer notice of the same
+/// object keeps its entry).
+fn leave(key: usize, serial: u64) {
+    if let Some(map) = objects().as_mut()
+        && map.get(&key).is_some_and(|e| e.serial == serial)
+    {
+        map.remove(&key);
+    }
+}
+
+fn entry_retagged(key: usize, serial: u64, kind: Kind, at: &'static std::panic::Location<'static>, frame: u64) {
+    if let Some(e) = objects().as_mut().and_then(|map| map.get_mut(&key)).filter(|e| e.serial == serial) {
+        e.kind = kind;
+        e.tagged_at = Some(at);
+        e.used = frame;
+    }
+}
+
+/// Says that the counted object `object` (a resource as its maker had it)
+/// was used in this frame: the list of the largest tells frames since. Only
+/// while the ledger is on; nothing for an object that was never counted.
+#[cfg(windows)]
+pub(crate) fn touch(object: &impl windows::core::Interface) {
+    if !on() {
+        return;
+    }
+    let frame = crate::frame::current();
+    if let Some(e) = objects().as_mut().and_then(|map| map.get_mut(&(object.as_raw() as usize))) {
+        e.used = frame;
+    }
+}
+
+/// The lines of the largest objects of the [`LISTED`] kinds, then for each
+/// such kind what of it was not used for 60 and for 600 frames.
+fn top_lines(frame: u64, entries: &[Entry]) -> Vec<String> {
+    let mut listed: Vec<&Entry> = entries.iter().filter(|e| LISTED.contains(&e.kind)).collect();
+    if listed.is_empty() {
+        return Vec::new();
+    }
+    listed.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.serial.cmp(&b.serial)));
+    let name = |kind: Kind| NAMES[kind as usize].1;
+    let short = |at: &std::panic::Location<'_>| {
+        let file = at.file().rsplit(['/', '\\']).next().unwrap_or(at.file());
+        format!("{file}:{}", at.line())
+    };
+    let mut out = Vec::new();
+    let most = listed.len().min(LISTED_MOST);
+    for (i, e) in listed.iter().take(most).enumerate() {
+        let mut line = format!(
+            "card ledger largest {}/{most}: {} {:.1} MB {}, made at {}",
+            i + 1,
+            name(e.kind),
+            e.bytes as f64 / (1 << 20) as f64,
+            e.shape.text(),
+            short(e.made_at)
+        );
+        if let Some(at) = e.tagged_at {
+            line.push_str(&format!(", taken at {}", short(at)));
+        }
+        line.push_str(&format!(
+            ", made {} frames ago, unused for {} frames",
+            frame.saturating_sub(e.made),
+            frame.saturating_sub(e.used)
+        ));
+        line.truncate(LINE - 1);
+        out.push(line);
+    }
+    let mut line = String::from("card ledger unused, MB of kind (count) unused 60+ / 600+ frames:");
+    for kind in LISTED {
+        let of: Vec<&&Entry> = listed.iter().filter(|e| e.kind == kind).collect();
+        if of.is_empty() {
+            continue;
+        }
+        let sum = |least: u64| {
+            let gone: Vec<_> = of.iter().filter(|e| frame.saturating_sub(e.used) >= least).collect();
+            (gone.iter().map(|e| e.bytes).sum::<u64>(), gone.len())
+        };
+        let (all, (b60, n60), (b600, n600)) = (of.iter().map(|e| e.bytes).sum::<u64>(), sum(60), sum(600));
+        let item = format!(" {} {} ({}) {} ({}) / {} ({}),", name(kind), mb(all), of.len(), mb(b60), n60, mb(b600), n600);
+        if line.len() + item.len() >= LINE {
+            break;
+        }
+        line.push_str(&item);
+    }
+    line.pop();
+    out.push(line);
+    out
+}
+
 /// Whether the ledger is kept (`VICTORY_CARD_LEDGER=1`).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -464,6 +644,9 @@ mod object {
         methods: &'static [*const (); 3],
         references: AtomicU32,
         held: Held,
+        /// Its entry in the list of objects ([`super::OBJECTS`]).
+        key: usize,
+        serial: u64,
     }
 
     struct Methods([*const (); 3]);
@@ -498,7 +681,9 @@ mod object {
         unsafe {
             let left = (*this.cast::<Notice>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
             if left == 0 {
-                drop(Box::from_raw(this.cast::<Notice>()));
+                let notice = Box::from_raw(this.cast::<Notice>());
+                super::leave(notice.key, notice.serial);
+                drop(notice);
             }
             left
         }
@@ -506,9 +691,15 @@ mod object {
 
     /// Counts `bytes` as `kind` until `object` goes. An object counted
     /// before is counted anew (the host releases the notice it held).
-    fn hang(object: &ID3D12Object, kind: Kind, bytes: u64, origin: Origin, usage: u8) {
-        let held = Held::new(kind, bytes, origin, usage);
-        let notice = Box::into_raw(Box::new(Notice { methods: &NOTICE.0, references: AtomicU32::new(1), held }));
+    fn hang(object: &ID3D12Object, kind: Kind, bytes: u64, origin: Origin, usage: u8, key: usize, shape: super::Shape, at: &'static std::panic::Location<'static>) {
+        let serial = super::enter(key, kind, bytes, shape, at, crate::frame::current());
+        let notice = Box::into_raw(Box::new(Notice {
+            methods: &NOTICE.0,
+            references: AtomicU32::new(1),
+            held: Held::new(kind, bytes, origin, usage),
+            key,
+            serial,
+        }));
         // SAFETY: a COM object of ours with one reference, which this drops
         // at the end; the object takes its own. Refused, the drop takes the
         // bytes out again.
@@ -559,14 +750,16 @@ mod object {
     /// A committed resource was made on `device`: it is counted as `kind`
     /// (or as its heap type says, [`kind_in`]) with the bytes the host says
     /// a resource of its description takes, until it goes.
+    #[track_caller]
     pub(crate) fn made(device: &ID3D12Device, resource: &ID3D12Resource, kind: Kind) {
         if !on() {
             return;
         }
+        let at = std::panic::Location::caller();
         let mut heap = D3D12_HEAP_PROPERTIES::default();
         // SAFETY: plain queries of a live resource and the device; the out
         // pointer is ours.
-        let (heap, bytes) = unsafe {
+        let (heap, bytes, shape) = unsafe {
             // (Refused for a reserved resource, which has no memory of its own.)
             if resource.GetHeapProperties(Some(&mut heap), None).is_err() {
                 return;
@@ -574,24 +767,26 @@ mod object {
             let desc = resource.GetDesc();
             let info = device.GetResourceAllocationInfo(0, &[desc]);
             let width = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { desc.Width } else { 0 };
-            (heap, if info.SizeInBytes == u64::MAX { width } else { info.SizeInBytes })
+            (heap, if info.SizeInBytes == u64::MAX { width } else { info.SizeInBytes }, shape_of(&desc))
         };
         let Ok(object) = resource.cast::<ID3D12Object>() else { return };
         let counted = kind_in(&heap, kind);
-        hang(&object, counted, bytes, origin_of(&heap, false), first_use(counted, kind));
+        hang(&object, counted, bytes, origin_of(&heap, false), first_use(counted, kind), resource.as_raw() as usize, shape, at);
     }
 
     /// A heap was made: it is counted whole as `kind` (or as its type says)
     /// until it goes.
+    #[track_caller]
     pub(crate) fn heap(heap: &ID3D12Heap, kind: Kind) {
         if !on() {
             return;
         }
+        let at = std::panic::Location::caller();
         // SAFETY: a plain query of a live heap.
         let desc = unsafe { heap.GetDesc() };
         let Ok(object) = heap.cast::<ID3D12Object>() else { return };
         let counted = kind_in(&desc.Properties, kind);
-        hang(&object, counted, desc.SizeInBytes, origin_of(&desc.Properties, true), first_use(counted, kind));
+        hang(&object, counted, desc.SizeInBytes, origin_of(&desc.Properties, true), first_use(counted, kind), heap.as_raw() as usize, super::Shape::default(), at);
     }
 
     /// A resource or heap counted before is of kind `kind` from now on.
@@ -599,16 +794,20 @@ mod object {
     /// mapped card memory (its heap type decided that). One counted as
     /// shared stays shared: `kind` becomes its use ([`shared_use`]), as a
     /// title buffer's copy the card had no room for.
+    #[track_caller]
     pub(crate) fn retag(object: &impl Interface, kind: Kind) {
         if !on() {
             return;
         }
-        with_held(object, |held| {
+        let at = std::panic::Location::caller();
+        with_held(object, |notice| {
+            let held = &notice.held;
             let now = held.kind();
             if now == Kind::Shared {
                 held.set_use(kind as u8);
             } else if mapped(now) == mapped(kind) {
                 held.retag(kind);
+                super::entry_retagged(notice.key, notice.serial, kind, at, crate::frame::current());
             }
         });
     }
@@ -620,11 +819,11 @@ mod object {
         if !on() {
             return;
         }
-        with_held(object, |held| held.set_use(usage as u8));
+        with_held(object, |notice| notice.held.set_use(usage as u8));
     }
 
-    /// Runs `f` with what `object` counts, if it counts anything.
-    fn with_held(object: &impl Interface, f: impl FnOnce(&Held)) {
+    /// Runs `f` with the notice `object` carries, if it counts anything.
+    fn with_held(object: &impl Interface, f: impl FnOnce(&Notice)) {
         let Ok(object) = object.cast::<ID3D12Object>() else { return };
         let mut size = std::mem::size_of::<*mut c_void>() as u32;
         let mut unknown: *mut c_void = std::ptr::null_mut();
@@ -636,7 +835,7 @@ mod object {
             if object.GetPrivateData(&KEY, &mut size, Some((&raw mut unknown).cast())).is_err() || unknown.is_null() {
                 return;
             }
-            f(&(*unknown.cast::<Notice>()).held);
+            f(&*unknown.cast::<Notice>());
             release(unknown);
         }
     }
@@ -644,10 +843,12 @@ mod object {
     /// The swap chain has `buffers` back buffers of this size and format:
     /// counted as what a render target of that description takes, each.
     /// (What a frame-generation proxy keeps beside them is not known here.)
+    #[track_caller]
     pub(crate) fn swap_chain(device: &ID3D12Device, width: u32, height: u32, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, buffers: u32) {
         if !on() {
             return;
         }
+        let at = std::panic::Location::caller();
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(width),
@@ -663,6 +864,27 @@ mod object {
         let info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
         if info.SizeInBytes != u64::MAX {
             super::set(Kind::SwapChain, info.SizeInBytes * u64::from(buffers), u64::from(buffers));
+            // One entry for all the back buffers (no object of ours to hang
+            // it on): told again, it replaces what was there.
+            let mut shape = shape_of(&desc);
+            shape.depth = buffers;
+            super::enter(SWAP_CHAIN_KEY, Kind::SwapChain, info.SizeInBytes * u64::from(buffers), shape, at, crate::frame::current());
+        }
+    }
+
+    /// The key of the swap chain's entry: no interface lies at address 1.
+    const SWAP_CHAIN_KEY: usize = 1;
+
+    fn shape_of(desc: &D3D12_RESOURCE_DESC) -> super::Shape {
+        super::Shape {
+            dimension: desc.Dimension.0 as u32,
+            width: desc.Width,
+            height: desc.Height,
+            depth: u32::from(desc.DepthOrArraySize),
+            mips: u32::from(desc.MipLevels),
+            format: desc.Format.0 as u32,
+            samples: desc.SampleDesc.Count,
+            flags: desc.Flags.0 as u32,
         }
     }
 }
@@ -701,6 +923,16 @@ pub(crate) fn report(frame: u64, memory: Option<[u64; 4]>) {
     #[cfg(windows)]
     split_spare(&mut samples, crate::pool::empty_texture_blocks());
     for line in lines(frame, &samples, &LEDGER.shared_samples(), memory) {
+        tracing::info!("{line}");
+    }
+    // The largest objects of the kinds past what the console holds, and how
+    // long each was not used; then what the title's targets are on the host.
+    let entries: Vec<Entry> = objects().as_ref().map(|map| map.values().copied().collect()).unwrap_or_default();
+    for line in top_lines(frame, &entries) {
+        tracing::info!("{line}");
+    }
+    #[cfg(windows)]
+    for line in crate::resource::card_ledger_targets(frame) {
         tracing::info!("{line}");
     }
 }
@@ -974,6 +1206,90 @@ mod tests {
         let named = out[1..].iter().map(|line| line.matches(" (1234567)").count()).sum::<usize>();
         let more: usize = last.rsplit(", and ").next().unwrap().split(' ').next().unwrap().parse().unwrap();
         assert_eq!(named + more, KINDS - 1);
+    }
+
+    #[track_caller]
+    fn entry(serial: u64, kind: Kind, bytes: u64, made: u64, used: u64) -> Entry {
+        Entry {
+            serial,
+            kind,
+            bytes,
+            shape: Shape { dimension: 3, width: 2560, height: 1440, depth: 1, mips: 1, format: 10, samples: 1, flags: 1 },
+            made_at: std::panic::Location::caller(),
+            tagged_at: None,
+            made,
+            used,
+        }
+    }
+
+    #[test]
+    fn the_largest_listed_objects_come_first_with_their_age() {
+        let entries = vec![
+            entry(1, Kind::RenderTarget, 30 * MIB, 100, 1100),
+            entry(2, Kind::TextureBlockUsed, 900 * MIB, 0, 0),
+            entry(3, Kind::Scratch, 4 * MIB, 500, 500),
+            entry(4, Kind::DepthTarget, 60 * MIB, 0, 1199),
+        ];
+        let out = top_lines(1200, &entries);
+        // Three listed (texture blocks are not), then the line of the unused.
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert!(out[0].starts_with("card ledger largest 1/3: depth-target 60.0 MB 2d 2560x1440x1 m1 s1 f10 fl0x1, made at cardledger.rs:"), "{}", out[0]);
+        assert!(out[0].ends_with(", made 1200 frames ago, unused for 1 frames"), "{}", out[0]);
+        assert!(out[1].contains("render-target 30.0 MB") && out[1].ends_with("unused for 100 frames"), "{}", out[1]);
+        assert!(out[2].contains("scratch 4.0 MB") && out[2].ends_with("unused for 700 frames"), "{}", out[2]);
+        assert_eq!(
+            out[3],
+            "card ledger unused, MB of kind (count) unused 60+ / 600+ frames: render-target 30 (1) 30 (1) / 0 (0), \
+             depth-target 60 (1) 0 (0) / 0 (0), scratch 4 (1) 4 (1) / 4 (1)"
+        );
+        assert!(top_lines(1200, &[entry(5, Kind::TextureBlockUsed, MIB, 0, 0)]).is_empty());
+    }
+
+    #[test]
+    fn at_most_25_largest_and_every_line_under_400_characters() {
+        let mut entries = Vec::new();
+        for i in 0..200u64 {
+            let kind = LISTED[(i % LISTED.len() as u64) as usize];
+            let mut e = entry(i + 1, kind, (i + 1) * 99_999 * MIB, 0, 0);
+            e.shape = Shape {
+                dimension: 4,
+                width: u64::MAX,
+                height: u32::MAX,
+                depth: u32::MAX,
+                mips: u32::MAX,
+                format: u32::MAX,
+                samples: u32::MAX,
+                flags: u32::MAX,
+            };
+            e.tagged_at = Some(std::panic::Location::caller());
+            entries.push(e);
+        }
+        let out = top_lines(u64::MAX, &entries);
+        assert_eq!(out.len(), LISTED_MOST + 1);
+        assert!(out[0].contains(" 1/25: "), "{}", out[0]);
+        for line in &out {
+            assert!(line.len() < LINE, "{} characters: {line}", line.len());
+        }
+    }
+
+    #[test]
+    fn a_newer_notice_of_one_object_keeps_its_entry() {
+        // (A key no interface has, in the process's list, which nothing else
+        // in tests writes: the switch is off.)
+        let key = 0x10;
+        let at = std::panic::Location::caller();
+        let old = enter(key, Kind::RenderTarget, MIB, Shape::default(), at, 1);
+        let new = enter(key, Kind::RenderTarget, 2 * MIB, Shape::default(), at, 2);
+        leave(key, old);
+        let bytes = |k| objects().as_ref().and_then(|m| m.get(&k).map(|e| e.bytes));
+        assert_eq!(bytes(key), Some(2 * MIB));
+        entry_retagged(key, old, Kind::Scratch, at, 3);
+        assert_eq!(objects().as_ref().unwrap()[&key].kind, Kind::RenderTarget);
+        entry_retagged(key, new, Kind::Scratch, at, 3);
+        assert_eq!(objects().as_ref().unwrap()[&key].kind, Kind::Scratch);
+        assert_eq!(objects().as_ref().unwrap()[&key].used, 3);
+        leave(key, new);
+        assert_eq!(bytes(key), None);
     }
 
     #[test]
