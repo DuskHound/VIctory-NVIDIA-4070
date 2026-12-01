@@ -950,20 +950,42 @@ pub(crate) fn park_on() -> bool {
     })
 }
 
+/// The card's budget as the last texture pass had it (DXGI's figure, the
+/// player's video memory limit applied); 0 before the first pass.
+static CARD_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// The park's card target for a card of `budget` bytes (0: not known yet)
+/// with the player's limit `limit_mb` and `VICTORY_TEX_PARK_CARD_MB` as
+/// `given_mb`: what is given; else nine tenths of the budget, and of the
+/// limit where that is lower; 9600 MB while the budget is not known.
+///
+/// It was 9600 MB whatever the card: a 16 GB card with a 14.6 GB budget
+/// stopped taking textures at 9.6 GB and parked the rest in the PC's memory
+/// until that ran out (discussion #4986, 2026-12-01).
+pub(crate) fn park_target_of(budget: u64, limit_mb: Option<u64>, given_mb: Option<u64>) -> u64 {
+    if let Some(mb) = given_mb {
+        return mb.max(1024) << 20;
+    }
+    let of_limit = limit_mb.map(|mb| (mb * 9 / 10) << 20);
+    let of_budget = (budget != 0).then(|| budget / 10 * 9);
+    match (of_budget, of_limit) {
+        (Some(b), Some(l)) => b.min(l),
+        (Some(b), None) => b,
+        (None, Some(l)) => l.min(9600 << 20),
+        (None, None) => 9600 << 20,
+    }
+    .max(1024 << 20)
+}
+
 /// The card's use (DXGI's figure) over which no texture block is made on it
-/// with [`park_on`] (`VICTORY_TEX_PARK_CARD_MB`, 9600).
+/// with [`park_on`] ([`park_target_of`]; `VICTORY_TEX_PARK_CARD_MB` sets it).
 pub(crate) fn park_card_target() -> u64 {
-    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MB.get_or_init(|| {
-        // Not given: 9600, or nine tenths of the player's video memory limit
-        // (`VICTORY_VRAM_BUDGET_MB`) where that is lower: with an 8 GB limit
-        // the texture blocks kept growing to 9600 (run c1-budget8: card
-        // 8.7 to 8.9 GB of an 8192 MB budget).
-        let limit = std::env::var("VICTORY_VRAM_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0);
-        let default = limit.map_or(9600, |mb| (mb * 9 / 10).min(9600));
-        std::env::var("VICTORY_TEX_PARK_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).max(1024)
-            << 20
-    })
+    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>)> = std::sync::OnceLock::new();
+    let &(limit, given) = SET.get_or_init(|| {
+        let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0);
+        (mb("VICTORY_VRAM_BUDGET_MB"), mb("VICTORY_TEX_PARK_CARD_MB"))
+    });
+    park_target_of(CARD_BUDGET.load(Ordering::Relaxed), limit, given)
 }
 
 /// Whether a card block may be made for a texture now ([`park_on`]): set by
@@ -1028,6 +1050,9 @@ pub(crate) fn card_may_grow(room: bool, memory: Option<[u64; 4]>, target: u64) -
 
 /// The texture pass's word on card blocks ([`card_may_grow`]).
 pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
+    if let Some([budget, ..]) = memory {
+        CARD_BUDGET.store(budget, Ordering::Relaxed);
+    }
     let target = park_card_target();
     CARD_ROOM.store(card_may_grow(room, memory, target), Ordering::Relaxed);
     CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
@@ -2417,6 +2442,21 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The park's card target follows the card: nine tenths of its budget
+    /// (it was 9600 MB whatever the card), of the player's limit where that
+    /// is lower, and what `VICTORY_TEX_PARK_CARD_MB` gives before either.
+    #[test]
+    fn the_parks_card_target_follows_the_cards_budget() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(park_target_of(0, None, None), 9600 * MB);
+        assert_eq!(park_target_of(14_600 * MB, None, None), 14_600 * MB / 10 * 9);
+        assert_eq!(park_target_of(5_000 * MB, None, None), 5_000 * MB / 10 * 9);
+        assert_eq!(park_target_of(14_600 * MB, Some(8192), None), (8192 * 9 / 10) * MB);
+        assert_eq!(park_target_of(0, Some(8192), None), (8192 * 9 / 10) * MB);
+        assert_eq!(park_target_of(14_600 * MB, Some(8192), Some(12_000)), 12_000 * MB);
+        assert_eq!(park_target_of(500 * MB, None, None), 1024 * MB);
+    }
 
     #[test]
     fn slow_block_release_keeps_the_allocator_lock_available() {
