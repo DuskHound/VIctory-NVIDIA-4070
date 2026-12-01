@@ -304,3 +304,139 @@ fn a_window_held_page_by_page_round_trip_in_mode_two() {
     // SAFETY: the test's pages; every list has run. (The mirror went with the copy.)
     unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
 }
+
+/// `VICTORY_PAGE_BUFFERS=3` through the real path of a submission, on the card `VICTORY_ADAPTER`
+/// names (not the RTX 5070): a window written straight into its tiles. Its mirror is only
+/// reserved; the refreshes write title memory into tiles in the PC's memory through the CPU's
+/// mapping of their heaps, and nothing of the window goes up by a send; zeros take no tile; a
+/// change in a tile with memory maps nothing; the title freeing memory unmaps nothing (the bytes
+/// are counted as kept). A shader write declared for it ends the direct way: the mirror gets its
+/// pages and title memory, and from then on it is a copy with two sides (the card's write lands
+/// in title memory, later changes are sent). After every step the card's side is title memory.
+/// Run with `VICTORY_PAGE_BUFFERS=3` (else skipped).
+#[test]
+#[ignore = "on the card VICTORY_ADAPTER names, with VICTORY_PAGE_BUFFERS=3: run it by name with --ignored --nocapture"]
+fn a_window_written_straight_into_its_tiles_round_trip_in_mode_three() {
+    use crate::pagebuf::STATS;
+    let Some(host) = crate::pagebuf::test_card() else {
+        return;
+    };
+    if !crate::pagebuf::three() || !super::cards() || !host.card_ready() || crate::pagebuf::tier(&host.device) < 2 {
+        eprintln!("not VICTORY_PAGE_BUFFERS=3 on an adapter of tiled resources tier 2, or no copies with two sides; skipped");
+        return;
+    }
+    // SAFETY: fresh zeroed pages of the test's own, freed at the end.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    // SAFETY: the test's pages; no list is in the air between the submissions.
+    let title = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, len) };
+    let (buffer, paged) = crate::pagebuf::make_direct_on(&host.device, BYTES as u64).expect("a reserved buffer written straight in");
+    let (staging, mirror) = super::CardCpu::lazy(BYTES as u64).expect("a mirror only reserved");
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, mirror, gpu, base as u64, BYTES as u64);
+    shadow.window = true;
+    shadow.card = Some(super::Card {
+        staging,
+        before: Default::default(),
+        before_lock: Default::default(),
+        dirty: Default::default(),
+        sent: Default::default(),
+        touched: Default::default(),
+        me: Default::default(),
+        nomirror: Default::default(),
+        size: BYTES as u64,
+        arena: super::Arena::No,
+        system: true,
+        paged: Some(paged.clone()),
+        seen: None,
+        onepass: Default::default(),
+    });
+    // (As `made_window` does for such a window.)
+    shadow.card.as_ref().unwrap().nomirror.off.store(true, Ordering::SeqCst);
+    let shadow = Arc::new(shadow);
+    super::carded(&shadow);
+    let readback = host.read_back_buffer(BYTES as u64).expect("readback");
+    let given = || paged.bytes().0 / TILE as u64;
+    let stat = |i: usize| STATS[i].load(Ordering::Relaxed);
+    let equal = |card: &[u8], step: &str| {
+        assert_eq!(first_difference(card, title(0, BYTES)), None, "{step}: the card's side is title memory");
+    };
+    let sent = stat(25);
+
+    // 1. All zeros: no tile has memory.
+    let card = submit(host, &shadow, &readback, |_| {}, "all zeros");
+    equal(&card, "all zeros");
+    assert_eq!(given(), 0);
+
+    // 2. The CPU writes tiles 1, 3 and 5: they get memory in the PC's memory, written straight in.
+    let straight = stat(21);
+    for tile in [1usize, 3, 5] {
+        title(tile * TILE + 64, 8).copy_from_slice(&[tile as u8, 1, 2, 3, 4, 5, 6, 7]);
+    }
+    let card = submit(host, &shadow, &readback, |_| {}, "tiles 1, 3 and 5");
+    equal(&card, "tiles 1, 3 and 5");
+    assert_eq!(given(), 3);
+    assert_eq!(paged.placed(), (0, 3), "in the PC's memory");
+    assert!(stat(21) > straight, "written straight in");
+
+    // 3. A change in tile 3, which has memory: nothing is mapped.
+    let mapped = stat(22);
+    title(3 * TILE + 5000, 3).copy_from_slice(&[9, 9, 9]);
+    let card = submit(host, &shadow, &readback, |_| {}, "a change in tile 3");
+    equal(&card, "a change in tile 3");
+    assert_eq!(stat(22), mapped, "nothing mapped for a tile that has memory");
+    assert_eq!(given(), 3);
+
+    // 4. The title frees tile 1's memory (said, not done: title memory stays readable): the tile
+    // keeps its memory and its mapping.
+    let kept = stat(24);
+    crate::inplace::title_memory_freeing(base + TILE, TILE);
+    assert_eq!(stat(24), kept + TILE as u64, "the bytes freed under a tile with memory are counted as kept");
+    assert_eq!(given(), 3);
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 1 freed");
+    equal(&card, "tile 1 freed");
+    assert_eq!(stat(25), sent, "nothing of the window went up by a send while it was written straight in");
+    assert!(paged.is_direct());
+
+    // 5. The card writes 256 bytes into tile 6 (declared): the window leaves the direct way; the
+    // write lands in title memory.
+    let left = stat(23);
+    let (upload, upload_data) = host.upload_buffer(256).expect("what the card writes");
+    // SAFETY: the mapping of 256 bytes.
+    unsafe { std::ptr::write_bytes(upload_data, 0x5a, 256) };
+    let in_six = 6 * TILE + 4096;
+    let card = submit(
+        host,
+        &shadow,
+        &readback,
+        |commands| {
+            shadow.gpu_writes(commands, (base + in_six) as u64, 256);
+            // SAFETY: an open list; the ranges lie in the buffers.
+            unsafe {
+                commands.list.ResourceBarrier(&[crate::host::transition(&shadow.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                commands.list.CopyBufferRegion(&shadow.buffer, in_six as u64, &upload, 0, 256);
+                commands.list.ResourceBarrier(&[crate::host::transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+        },
+        "the card writes tile 6",
+    );
+    assert!(!paged.is_direct(), "a declared shader write ends the direct way");
+    assert_eq!(stat(23), left + 1);
+    assert_eq!(title(in_six, 4), &[0x5a; 4], "landed in title memory");
+    equal(&card, "the card writes tile 6");
+
+    // 6. Now a copy with two sides: a change in tile 0 is sent and read.
+    let sent = stat(25);
+    title(100, 4).copy_from_slice(&[1, 2, 3, 4]);
+    let card = submit(host, &shadow, &readback, |_| {}, "two sides: a change in tile 0");
+    equal(&card, "two sides: a change in tile 0");
+    assert!(stat(25) > sent, "sent as a copy with two sides");
+
+    eprintln!("{}", crate::pagebuf::line());
+    eprintln!("{}", crate::pagebuf::frame_line(0));
+    eprintln!("{}", crate::pagebuf::class_line());
+    drop(shadow);
+    // SAFETY: the test's pages; every list has run.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}

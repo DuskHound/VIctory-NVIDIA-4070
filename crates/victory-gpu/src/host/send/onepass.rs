@@ -139,7 +139,9 @@ pub(super) fn take(
         // (As before: nothing to send, or no pass yet.)
         return if used_before == 0 { None } else { as_before(3) };
     }
-    if dirty.iter().any(|(shadow, _)| shadow.mirrorless()) {
+    // (A copy with nothing to send, `VICTORY_PAGE_BUFFERS=3`'s windows with only tiles to map,
+    // does not count.)
+    if dirty.iter().any(|(shadow, ranges)| shadow.mirrorless() && !ranges.is_empty()) {
         // `VICTORY_NO_MIRROR`: a copy without its mirror sends out of title
         // memory, which only the pass as before does (`Shadow::read_side`).
         give_back(memory);

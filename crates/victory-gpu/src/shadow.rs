@@ -195,6 +195,12 @@ enum CardCpu {
     Shared(ID3D12Resource),
     Private { address: usize, size: u64 },
     File { _storage: crate::fileback::MappedStorage, size: u64 },
+    /// `VICTORY_PAGE_BUFFERS=3`: the mirror of a window written straight into its tiles
+    /// (`crate::pagebuf::Paged::write_direct`), which needs none while no shader writes it: an
+    /// address range reserved, its pages committed only when the window leaves the direct way
+    /// ([`Shadow::end_direct`], [`CardCpu::commit`]). Until then nothing reads or writes it: the
+    /// window is "mirrorless" ([`NoMirror`]), which every reader of the mirror looks at.
+    Lazy { address: usize, size: u64, committed: std::sync::atomic::AtomicBool },
 }
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -246,7 +252,52 @@ impl CardCpu {
     }
 
     fn shared(&self) -> Option<&ID3D12Resource> {
-        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } | Self::File { .. } => None }
+        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } | Self::File { .. } | Self::Lazy { .. } => None }
+    }
+
+    /// `VICTORY_PAGE_BUFFERS=3`: the mirror of a window written straight into its tiles: a file's
+    /// view with the mirror files (pages never written cost nothing, and a stray read finds
+    /// zeros), else [`CardCpu::Lazy`]. Either is counted as a mirror not kept ([`NO_MIRROR_NOW`])
+    /// until the window leaves the direct way.
+    fn lazy(size: u64) -> Option<(Self, *mut u8)> {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if Self::private_enabled()
+            && let Some(folder) = CPU_MIRROR_FILES.get()
+            && let Ok(mut storage) = crate::fileback::MappedStorage::new(folder, usize::try_from(size).ok()?)
+        {
+            let data = storage.as_mut_ptr();
+            FILE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
+            NO_MIRROR_NOW.fetch_add(size, Ordering::Relaxed);
+            return Some((Self::File { _storage: storage, size }, data));
+        }
+        // SAFETY: a fresh reservation of ours, released when this mirror drops.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE, PAGE_READWRITE) };
+        if data.is_null() {
+            return None;
+        }
+        Some((Self::Lazy { address: data as usize, size, committed: std::sync::atomic::AtomicBool::new(false) }, data.cast()))
+    }
+
+    /// The pages of a [`CardCpu::Lazy`] mirror are committed (zeros); `false` if they could not
+    /// be. Other mirrors have theirs.
+    fn commit(&self) -> bool {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        let Self::Lazy { address, size, committed } = self else {
+            return true;
+        };
+        if committed.load(Ordering::Acquire) {
+            return true;
+        }
+        let Ok(bytes) = usize::try_from(*size) else {
+            return false;
+        };
+        // SAFETY: the whole of this mirror's own reservation.
+        if unsafe { VirtualAlloc(*address as *const _, bytes, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            return false;
+        }
+        committed.store(true, Ordering::Release);
+        PRIVATE_CPU_BYTES.fetch_add(*size, Ordering::Relaxed);
+        true
     }
 
     /// The mirror's bytes when it is process memory of ours (private or a
@@ -256,6 +307,8 @@ impl CardCpu {
         match self {
             Self::Shared(_) => None,
             Self::Private { size, .. } | Self::File { size, .. } => Some(*size),
+            // (Never counted as a mirror let go: its pages were never committed.)
+            Self::Lazy { .. } => Some(0),
         }
     }
 
@@ -288,7 +341,7 @@ impl CardCpu {
                 // says ERROR_NOT_LOCKED); the view and its bytes stay.
                 unsafe { VirtualUnlock(data.cast_const().cast(), size) };
             }
-            Self::Shared(_) => {}
+            Self::Shared(_) | Self::Lazy { .. } => {}
         }
     }
 }
@@ -437,6 +490,13 @@ impl Drop for CardCpu {
             PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
         } else if let Self::File { size, .. } = self {
             FILE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
+        } else if let Self::Lazy { address, size, committed } = self {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the base of this mirror's reservation, released once.
+            unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
+            if *committed.get_mut() {
+                PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -448,10 +508,41 @@ type CardSide = (ID3D12Resource, bool);
 /// Allocate the GPU side first only for the private-mirror experiment. The
 /// stock path keeps its allocation order and neither path allocates an unused mirror.
 /// `counted` is what a side in the card's memory from `make_card` was counted in.
-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<CardSide>, counted: &AtomicU64)
+///
+/// `direct` (windows, `VICTORY_PAGE_BUFFERS=3`): where `make_card` gives no side, the window gets
+/// a side for shaders written straight into its tiles (`crate::pagebuf::make_direct`) and a mirror
+/// that is only reserved ([`CardCpu::lazy`]), not one buffer in the PC's memory.
+fn buffer_sides(size: u64, make_card: fn(u64) -> Option<CardSide>, counted: &AtomicU64, direct: bool)
     -> Option<(ID3D12Resource, *mut u8, Option<(CardCpu, bool)>)>
 {
     let host = host()?;
+    if direct && crate::pagebuf::three() {
+        if let Some((gpu, on_card)) = make_card(size) {
+            let mirror = if CardCpu::private_enabled() {
+                CardCpu::allocate(size)
+            } else {
+                host.shared_buffer(size).map(|(buffer, data)| {
+                    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
+                    (CardCpu::Shared(buffer), data)
+                })
+            };
+            if let Some((cpu, data)) = mirror {
+                return Some((gpu, data, Some((cpu, on_card))));
+            }
+            (if on_card { counted } else { &CARD_SYSTEM_BYTES }).fetch_sub(size, Ordering::Relaxed);
+            crate::pagebuf::unmade(&gpu);
+            return None;
+        }
+        if let Some(gpu) = crate::pagebuf::make_direct(size) {
+            if let Some((cpu, data)) = CardCpu::lazy(size) {
+                return Some((gpu, data, Some((cpu, false))));
+            }
+            crate::pagebuf::unmade(&gpu);
+        }
+        let (buffer, data) = host.shared_buffer(size)?;
+        crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
+        return Some((buffer, data, None));
+    }
     if CardCpu::private_enabled() {
         if let Some((gpu, on_card)) = make_card(size) {
             if let Some((cpu, data)) = CardCpu::allocate(size) {
@@ -841,6 +932,27 @@ fn paged_noted(shadow: &Arc<Shadow>) {
 /// held page by page that lie wholly inside and that the card never wrote give their memory back
 /// at the next send ([`Shadow::pages_freed`]).
 pub(crate) fn paged_freed(at: u64, len: u64) {
+    // `VICTORY_PAGE_BUFFERS=3`: nothing is unmapped; the bytes under tiles that keep their memory
+    // are counted for the report.
+    if len != 0 && crate::pagebuf::three() {
+        let end = at.saturating_add(len);
+        let hit: Vec<Arc<Shadow>> = PAGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(start, stop, _)| *start < end && at < *stop)
+            .filter_map(|(_, _, weak)| weak.upgrade())
+            .collect();
+        for shadow in hit {
+            if let Some(paged) = shadow.card.as_ref().and_then(|c| c.paged.as_ref()) {
+                let from = at.max(shadow.start) - shadow.start;
+                let to = end.min(shadow.start + shadow.len) - shadow.start;
+                let kept = paged.freed_kept(from as usize, to as usize);
+                crate::pagebuf::STATS[24].fetch_add(kept, Ordering::Relaxed);
+            }
+        }
+        return;
+    }
     if len == 0 || !crate::pagebuf::two() {
         return;
     }
@@ -1018,7 +1130,7 @@ fn carded(shadow: &Arc<Shadow>) {
         crate::pagemap::card_copy(shadow.start, shadow.len, true);
     }
     let _ = card.me.set(Arc::downgrade(shadow));
-    if card.paged.is_some() && crate::pagebuf::two() {
+    if card.paged.is_some() && (crate::pagebuf::two() || crate::pagebuf::three()) {
         paged_noted(shadow);
     }
     // [`no_mirror`]: a new copy no shader wrote yet keeps no mirror.
@@ -1896,8 +2008,12 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<
                 }
                 if let Some(paged) = &c.paged {
                     // SAFETY: as above. (Under `dirty`'s lock: takes are in the order of the queue.)
-                    let (kept, plan) = unsafe { paged.admit(&ranges, shadow.data) };
+                    let (kept, mut plan) = unsafe { paged.admit(&ranges, shadow.data) };
                     ranges = kept;
+                    paged.sent(&ranges);
+                    // `VICTORY_PAGE_BUFFERS=3`: tiles a refresh wrote straight in, mapped ahead of
+                    // this send's list (with no bytes of theirs in it).
+                    plan.direct = paged.take_pending();
                     if !plan.is_empty() {
                         planned = true;
                         pages.push((shadow.clone(), plan));
@@ -2261,8 +2377,9 @@ pub(crate) fn page_report(frame: u64) {
     }
     if crate::pagebuf::on() {
         tracing::info!("{}", crate::pagebuf::line());
+        tracing::info!("{}", crate::pagebuf::frame_line(frame));
     }
-    if crate::pagebuf::two() {
+    if crate::pagebuf::two() || crate::pagebuf::three() {
         tracing::info!("{}", crate::pagebuf::class_line());
     }
 }
@@ -2287,7 +2404,8 @@ pub(crate) fn idle_cpu_mirrors(idle_ms: u64, idle_frames: u64, out: &mut Vec<(us
         let range = match &card.staging {
             CardCpu::Private { address, size } => (*address, *size as usize),
             CardCpu::File { _storage, size } => (_storage.address(), *size as usize),
-            CardCpu::Shared(_) => continue,
+            CardCpu::Lazy { address, size, committed } if committed.load(Ordering::Acquire) => (*address, *size as usize),
+            CardCpu::Shared(_) | CardCpu::Lazy { .. } => continue,
         };
         if range.1 == 0
             || card.touched.load(Ordering::Relaxed)
@@ -7994,6 +8112,8 @@ impl Shadow {
         if self.card.is_none() || self.place.is_some() {
             return;
         }
+        // (`VICTORY_PAGE_BUFFERS=3`: shaders wrote here; a window written straight in gets its mirror.)
+        self.end_direct();
         let Some(off) = self.offset_in(address as u64) else {
             return;
         };
@@ -8037,6 +8157,8 @@ impl Shadow {
         if self.card.is_none() || self.place.is_some() || !crate::safecopy::on() {
             return false;
         }
+        // (`VICTORY_PAGE_BUFFERS=3`: as [`Shadow::sync_from_gpu_owned`].)
+        self.end_direct();
         let Some(off) = self.offset_in(address as u64) else {
             return false;
         };
@@ -9792,6 +9914,11 @@ impl Shadow {
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         #[cfg(feature = "diagnostics")]
         crate::backing::refreshed(from, to.saturating_sub(from));
+        // `VICTORY_PAGE_BUFFERS=3`: a window written straight into its tiles has no mirror to
+        // compare with: [`Shadow::copy`] writes the tiles.
+        if self.direct_paged().is_some() {
+            return self.copy(from, to);
+        }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
@@ -9821,7 +9948,7 @@ impl Shadow {
     /// the CPU's side go up, so what shaders left beside them on the card
     /// stays.
     fn take_quiet(&self, from: usize, to: usize) -> usize {
-        if self.card.is_none() {
+        if self.card.is_none() || self.direct_paged().is_some() {
             return self.copy(from, to);
         }
         let [looked, _, sent, _] = self.take_into(from, to, false);
@@ -9913,6 +10040,14 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // `VICTORY_PAGE_BUFFERS=3`: straight into the tiles, nothing to send.
+        if from < to
+            && let Some(paged) = self.direct_paged()
+            && self.write_direct(paged, from - start, to - start)
+        {
+            self.changed(from - start, to - start);
+            return to - from;
+        }
         if from < to {
             self.watch_sent(from, to);
         }
@@ -10028,6 +10163,8 @@ impl Shadow {
         let Some(card) = &self.card else {
             return;
         };
+        // `VICTORY_PAGE_BUFFERS=3`: a window written straight in gets its mirror and two sides.
+        self.end_direct();
         if !no_mirror() {
             return;
         }
@@ -10161,6 +10298,8 @@ impl Shadow {
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
+        // (`VICTORY_PAGE_BUFFERS=3`: shaders store in it, so it compares with a mirror from here on.)
+        self.end_direct();
         self.changes_only.store(true, Ordering::Relaxed);
         // Its refreshes compare with the mirror from here on ([`no_mirror`]).
         if self.mirrorless() {
@@ -10194,6 +10333,20 @@ impl Shadow {
         if runs.peek().is_none() {
             return;
         }
+        // `VICTORY_PAGE_BUFFERS=3`: a window written straight into its tiles has no CPU side apart
+        // from title memory: the offsets go into the tiles from there.
+        if let Some(paged) = self.direct_paged() {
+            let left: Vec<(usize, usize)> = runs.filter(|&(a, b)| !self.write_direct(paged, a, b.min(self.len as usize))).collect();
+            if !left.is_empty() {
+                Self::card_dirty_runs(card, left.into_iter());
+            }
+            return;
+        }
+        Self::card_dirty_runs(card, runs);
+    }
+
+    /// [`Shadow::card_changed_runs`]: `runs` go into `card`'s changed offsets.
+    fn card_dirty_runs(card: &Card, runs: impl Iterator<Item = (usize, usize)>) {
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         push_dirty_runs(&mut dirty, runs);
         // (Under the lock: what takes the list sees it or finds it set.)
@@ -10317,6 +10470,71 @@ impl Shadow {
         }
     }
 
+    /// `VICTORY_PAGE_BUFFERS=3`: the window's tiles, while the CPU writes them straight in.
+    fn direct_paged(&self) -> Option<&Arc<crate::pagebuf::Paged>> {
+        self.card.as_ref().and_then(|c| c.paged.as_ref()).filter(|p| p.is_direct())
+    }
+
+    /// `VICTORY_PAGE_BUFFERS=3`: offsets `[from, to)` of the window go from title memory straight
+    /// into its tiles (`crate::pagebuf::Paged::write_direct`); tiles given memory have their
+    /// mapping put on the queue with the next submission's sends ([`card_dirty`]). `false` if
+    /// the window is not written so any more (the caller goes the way of a copy with two sides).
+    fn write_direct(&self, paged: &crate::pagebuf::Paged, from: usize, to: usize) -> bool {
+        let Some(host) = host() else {
+            return false;
+        };
+        match paged.write_direct(&host.device, from, to, self.start as usize) {
+            None => false,
+            Some(0) => true,
+            Some(_) => {
+                // On the list of copies the next send looks at, with nothing to send.
+                if let Some(card) = &self.card
+                    && !card.touched.swap(true, Ordering::AcqRel)
+                    && let Some(me) = card.me.get()
+                {
+                    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+                }
+                true
+            }
+        }
+    }
+
+    /// `VICTORY_PAGE_BUFFERS=3`: a shader write is declared for a window written straight into its
+    /// tiles: it leaves that way for good. Its mirror gets its pages and title memory, all of it
+    /// goes up with the next send (which is ahead of the list that writes it on the queue), and
+    /// from then on it is a copy with two sides as any other: the landing compares with the mirror.
+    /// The tiles keep their memory and their mappings.
+    pub(crate) fn end_direct(&self) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let Some(paged) = card.paged.as_ref().filter(|p| p.is_direct()) else {
+            return;
+        };
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !paged.is_direct() {
+            return;
+        }
+        if !card.staging.commit() {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::error!(len = self.len, "page buffers: no memory for the mirror of a window a shader writes; it stays written straight in");
+            }
+            return;
+        }
+        if !paged.end_direct() {
+            return;
+        }
+        let len = self.len as usize;
+        // (Pages that are not there read as zeros.)
+        crate::host::copy_mapped(self.data, self.start as *const u8, len, false);
+        self.forget_taken();
+        NO_MIRROR_NOW.fetch_sub(card.staging.droppable().unwrap_or(0), Ordering::Relaxed);
+        card.nomirror.off.store(false, Ordering::SeqCst);
+        self.changed(0, len);
+        self.card_changed(0, len);
+    }
+
     /// Whether a refresh fills this copy's CPU side with [`sparse_copy`]: held page by page in
     /// mode 2 ([`sparse_mirrors`]), its mirror process memory of ours that started as zeros (a
     /// file's view or private memory; a shared buffer may come from a pool), and kept.
@@ -10375,6 +10593,9 @@ impl Shadow {
         let Some(card) = &self.card else {
             return;
         };
+        // `VICTORY_PAGE_BUFFERS=3`: a window written straight in gets its mirror and two sides
+        // before the list that writes it runs ([`Shadow::end_direct`]).
+        self.end_direct();
         if card.paged.is_none() && card.seen.is_none() {
             return;
         }
@@ -11744,7 +11965,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
-        let Some((buffer, data, cpu)) = buffer_sides(size, card_for, &CARD_BYTES[0]) else {
+        let Some((buffer, data, cpu)) = buffer_sides(size, card_for, &CARD_BYTES[0], false) else {
             return BufferHit::Found(None);
         };
         let card = cpu.map(|(staging, on_card)| {
@@ -12348,7 +12569,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     let card_side: fn(u64) -> Option<CardSide> =
         |len| if card_late() > 0 && !windows_own() && !crate::pagebuf::two() { None } else { window_card_for(len) };
-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
+    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES, true)?;
     let card = cpu.map(|(staging, on_card)| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
@@ -12368,7 +12589,8 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             system: !on_card,
             paged: {
                 let paged = if on_card { None } else { crate::pagebuf::claim(&buffer) };
-                if paged.is_some() {
+                // (`VICTORY_PAGE_BUFFERS=3`'s windows written straight in were never counted so.)
+                if paged.as_ref().is_some_and(|p| !p.is_direct()) {
                     // Not a second side in the PC's memory after all ([`window_card_for`] counted it so).
                     CARD_SYSTEM_BYTES.fetch_sub(len, Ordering::Relaxed);
                 }
@@ -12378,6 +12600,13 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             onepass: Default::default(),
         }
     });
+    // `VICTORY_PAGE_BUFFERS=3`: a window written straight into its tiles keeps no mirror (it is
+    // only reserved, [`CardCpu::lazy`]) until a shader write is declared ([`Shadow::end_direct`]).
+    if let Some(card) = &card
+        && card.paged.as_ref().is_some_and(|p| p.is_direct())
+    {
+        card.nomirror.off.store(true, Ordering::SeqCst);
+    }
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
