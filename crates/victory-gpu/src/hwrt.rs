@@ -2585,6 +2585,9 @@ impl HwRtManager {
         num_descs: u32,
         force_new: bool,
     ) -> Option<Arc<HostAs>> {
+        if crate::pagemap::on() {
+            crate::pagemap::declare(console_va, size, crate::pagemap::ACCEL);
+        }
         let need = size.max(256).next_multiple_of(256);
         if !force_new {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
@@ -4623,6 +4626,9 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     let Some(mgr) = manager() else { return };
     let lo = at as u64;
     let hi = lo.saturating_add(len as u64);
+    if crate::pagemap::on() {
+        crate::pagemap::undeclare(lo, len as u64);
+    }
     let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
     let before = map.len();
     map.retain(|&va, _| !(lo <= va && va < hi));

@@ -1666,6 +1666,9 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        if crate::pagemap::on() {
+            pagemap_host(r, false);
+        }
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1874,6 +1877,9 @@ pub(crate) fn grow_small(most: u64) -> usize {
                 crate::texture::unstage(at as This);
                 r.host.grown.store(true, Relaxed);
                 if let Some(old) = made.take() {
+                    if crate::pagemap::on() {
+                        pagemap_host(r, false);
+                    }
                     REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
                 }
                 drop(made);
@@ -2387,6 +2393,9 @@ fn hosted_with(
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
+        if crate::pagemap::on() {
+            pagemap_host(r, true);
+        }
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -3684,6 +3693,9 @@ pub(crate) fn let_go_idle() {
                 });
                 if free {
                     let Some(copy) = r.take_unmapped_host(&mut made) else { continue };
+                    if crate::pagemap::on() {
+                        pagemap_host(r, false);
+                    }
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
                     r.host.used.store(0, Relaxed);
@@ -3840,6 +3852,9 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            if crate::pagemap::on() {
+                pagemap_host(r, false);
+            }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -4328,6 +4343,9 @@ fn compact_sparse(all: &std::collections::BTreeSet<usize>, sparse: &std::collect
         let gone = made.take();
         drop(made);
         if let Some((host, _)) = gone {
+            if crate::pagemap::on() {
+                pagemap_host(r, false);
+            }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -4442,6 +4460,9 @@ fn reclaim_dead_render_targets_with(
                     // not its first page alone.
                     let copy = if is_superseded { made.take() } else { r.take_unmapped_host(&mut made) };
                     if copy.is_some() {
+                        if crate::pagemap::on() {
+                            pagemap_host(r, false);
+                        }
                         r.host.used.store(0, Relaxed);
                         r.host.twin_tried.store(false, Relaxed);
                     }
@@ -4507,6 +4528,10 @@ fn reclaim_dead_render_targets_with(
                         if idle {
                             r.host.used.store(0, Relaxed);
                             r.host.twin_tried.store(false, Relaxed);
+                            // (Idle: there is a copy to take.)
+                            if crate::pagemap::on() {
+                                pagemap_host(r, false);
+                            }
                             (made.take(), true)
                         } else {
                             (None, true)
@@ -4953,6 +4978,9 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                 };
                 if gone.is_some() {
                     r.host.gone.store(true, Relaxed);
+                    if crate::pagemap::on() {
+                        pagemap_host(r, false);
+                    }
                 }
                 Some(gone)
             }
@@ -5815,6 +5843,24 @@ fn resource<'a>(this: This) -> &'a Resource {
     unsafe { &*this.cast::<Resource>() }
 }
 
+/// What the page map (`crate::pagemap`) knows a resource by: where its
+/// memory starts and its bytes (a buffer's width, a texture's footprint).
+/// None without an address or without bytes.
+fn pagemap_range(r: &Resource) -> Option<(u64, u64)> {
+    let at = r.data() as u64;
+    let len = if r.desc.dimension == BUFFER { r.desc.width } else { footprint(&r.desc).map_or(0, |f| f.size) };
+    (at != 0 && len != 0).then_some((at, len))
+}
+
+/// Tells the page map the host texture of `r` was made (`alive`) or let go:
+/// the same range both times.
+#[cfg(windows)]
+fn pagemap_host(r: &Resource, alive: bool) {
+    if let Some((at, len)) = pagemap_range(r) {
+        crate::pagemap::host_texture(at, len, alive);
+    }
+}
+
 // The creation methods' own arguments, passed on.
 #[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
@@ -5877,6 +5923,22 @@ fn hand_out_resource(
         let allow_uav = (desc.flags & 0x4) != 0;
         crate::shadow::register_with_flags(at, resource.data() as u64, desc.width, allow_uav);
     }
+    // The page map: what the title's memory at the resource is.
+    if crate::pagemap::on()
+        && let Some((at, len)) = pagemap_range(&resource)
+    {
+        let mut kinds = if desc.dimension == BUFFER { crate::pagemap::BUFFER } else { crate::pagemap::TEXTURE };
+        if desc.flags & 0x1 != 0 {
+            kinds |= crate::pagemap::RENDER_TARGET;
+        }
+        if desc.flags & 0x2 != 0 {
+            kinds |= crate::pagemap::DEPTH;
+        }
+        if desc.flags & 0x4 != 0 {
+            kinds |= crate::pagemap::UAV;
+        }
+        crate::pagemap::declare(at, len, kinds);
+    }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
@@ -5919,6 +5981,15 @@ impl Drop for Resource {
                     desc = ?self.desc,
                     "a title texture was released while a list not yet reset names its host copy"
                 );
+            }
+        }
+        // The page map: the host copy and the resource are gone.
+        if crate::pagemap::on() {
+            if made.is_some() {
+                pagemap_host(self, false);
+            }
+            if let Some((at, len)) = pagemap_range(self) {
+                crate::pagemap::undeclare(at, len);
             }
         }
         // A running submission may still read the host copy (and a depth

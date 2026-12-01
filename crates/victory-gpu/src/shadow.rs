@@ -627,6 +627,11 @@ fn carded(shadow: &Arc<Shadow>) {
     let Some(card) = &shadow.card else {
         return;
     };
+    // Only a side in the card's own memory; `Drop` takes it away again under the same condition
+    // (`me` set here says it was noted).
+    if crate::pagemap::on() && !card.system && card.arena != Arena::Spilled && card.me.get().is_none() {
+        crate::pagemap::card_copy(shadow.start, shadow.len, true);
+    }
     let _ = card.me.set(Arc::downgrade(shadow));
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.push(Arc::downgrade(shadow));
@@ -6051,6 +6056,10 @@ impl Drop for Shadow {
             // Only a device-local side is charged to the windows' budget: a window whose
             // second side is system memory is in the placement ledger, and [`CARD_SYSTEM_BYTES`].
             card_count(card.arena, card.system, window).fetch_sub(card.size, Ordering::Relaxed);
+            // As [`carded`] noted it: only a side in the card's own memory, and only one it saw.
+            if crate::pagemap::on() && !card.system && card.arena != Arena::Spilled && card.me.get().is_some() {
+                crate::pagemap::card_copy(self.start, self.len, false);
+            }
             if card.before.get_mut().is_some() {
                 CARD_BYTES[1].fetch_sub(card_before_bytes(card.size), Ordering::Relaxed);
             }
@@ -6977,6 +6986,9 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        if crate::pagemap::on() {
+            crate::pagemap::gpu_read(address, len, crate::frame::current());
+        }
         #[cfg(feature = "diagnostics")]
         crate::facewatch::asked(self.face_side(), address, len);
         list.defer_refresh(self, address as usize, len as usize);
@@ -10785,6 +10797,9 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::pagemap::on() {
+        crate::pagemap::declare(start, len, crate::pagemap::RT_ARENA);
+    }
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;

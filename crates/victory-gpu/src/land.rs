@@ -746,6 +746,9 @@ unsafe fn piece_at(
     count(stat::MISSING, missing);
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    if dwords > 0 && crate::pagemap::on() {
+        crate::pagemap::gpu_wrote(title as u64, end as u64, crate::frame::current());
+    }
     dwords * 4
 }
 

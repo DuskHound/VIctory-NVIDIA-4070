@@ -17066,6 +17066,9 @@ impl Meter {
         });
         self.frames += 1;
         crate::cardmeter::collect();
+        if crate::pagemap::on() {
+            crate::pagemap::report(crate::frame::current());
+        }
         self.table_slot_frames += 1;
         #[cfg(feature = "diagnostics")]
         {

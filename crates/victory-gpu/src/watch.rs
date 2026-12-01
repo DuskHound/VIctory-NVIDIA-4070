@@ -1412,6 +1412,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         (asked, written)
     };
     note_hot(&written);
+    map_title_writes(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = merged(asked);
@@ -1510,6 +1511,19 @@ fn note_hot(written: &[(usize, u16)]) {
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("victory-ask-early".into()).spawn(move || ask_early(every));
     });
+}
+
+/// For the page map (diagnostics, [`crate::pagemap`]): an asking found
+/// that the title wrote the pages `written`. Called before the journal is
+/// taken; nothing when the map is off.
+fn map_title_writes(written: &[(usize, u16)]) {
+    if !crate::pagemap::on() {
+        return;
+    }
+    let frame = crate::frame::current();
+    for &(page, _) in written {
+        crate::pagemap::cpu_wrote((page * PAGE) as u64, PAGE as u64, frame);
+    }
 }
 
 fn ask_early(every: std::time::Duration) {
@@ -1648,6 +1662,7 @@ pub(crate) fn ask_once_direct(ranges: &[(usize, usize)]) {
         (merged(asked), written)
     };
     note_hot(&written);
+    map_title_writes(&written);
     let mut j = journal_mut();
     let now = next_asking();
     j.ahead_asked = now;
@@ -1727,6 +1742,7 @@ pub(crate) fn ask_once_delta_reask_direct(uncovered: &[(usize, usize)], reask: &
         ask_run_all(&pieces[i..k], &mut asked, &mut written);
     }
     note_hot(&written);
+    map_title_writes(&written);
     let mut j = journal_mut();
     let now = next_asking();
     j.ahead_asked = now;
@@ -1930,6 +1946,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         ahead = merged(ahead);
     }
     note_hot(&written);
+    map_title_writes(&written);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -2228,6 +2245,7 @@ fn writes_with<T>(
         let j = journal();
         return Some((next_asking(), of(&j)));
     }
+    map_title_writes(&pages);
     let answer = {
         let mut j = journal_mut();
         let now = next_asking();

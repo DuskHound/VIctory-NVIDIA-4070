@@ -1232,6 +1232,13 @@ impl Drop for Heap {
             heaps.retain(|&(_, _, h)| h != at);
         }
         crate::heap_hooks::let_go(self.start);
+        // The page map: a placed heap's memory is the title's again.
+        if self.memory.is_none()
+            && crate::pagemap::on()
+            && let Some(step) = increment(self.desc.kind)
+        {
+            crate::pagemap::undeclare(self.start, u64::from(step) * u64::from(self.desc.count.max(1)));
+        }
         if let Some(Some(host)) = self.host.get() {
             crate::memory::release_heap(std::ptr::from_ref(host) as usize);
         }
@@ -3042,6 +3049,10 @@ pub(crate) extern "system" fn create_heap(
     }
     #[cfg(not(windows))]
     let _ = visible;
+    // The page map: the title's own memory the heap's descriptors are in.
+    if placed && crate::pagemap::on() {
+        crate::pagemap::declare(placement.address, size, crate::pagemap::HEAP);
+    }
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
 

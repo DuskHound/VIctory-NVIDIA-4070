@@ -155,6 +155,7 @@ mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
 pub(crate) mod gpu_owned;
+pub(crate) mod pagemap;
 #[cfg(windows)]
 mod port;
 
