@@ -9498,9 +9498,10 @@ impl Shadow {
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
-    /// taken whole (0: none is known), as what the two slots say and what
-    /// the memo's slot of `[from, to)` says (0 where it holds another range,
-    /// or none). The caller holds `copy_lock`.
+    /// taken whole (0: none is known), in two parts whose greater it is: what
+    /// the two slots say, and what the memo's slot of `[from, to)` says (0
+    /// where it holds another range, or none). The caller holds `copy_lock`,
+    /// or reads under `ranged_seq` ([`Shadow::ranged_lockfree_parts`]).
     fn ranged_parts(&self, from: usize, to: usize) -> (u64, u64) {
         let held = |slot: &(AtomicUsize, AtomicUsize, AtomicU64)| {
             let a = slot.0.load(Ordering::Relaxed);
