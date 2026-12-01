@@ -9,6 +9,11 @@
 //! - `half`: every one of 256 or more loses its top level (half the
 //!   resolution on each side).
 //!
+//! The sizes are of the level the copy would otherwise begin at: the title
+//! streams levels through its views, and a copy already begins at the first
+//! level its views show (held levels, `super::hosted_with`); the setting
+//! drops one or two more after that one, where a smaller level exists.
+//!
 //! The cut is the level-offset mechanism the copies made from their small
 //! levels use (`super::make_small`, `HostTexture::base`): the copy begins at
 //! a later title level, views are remapped onto it
@@ -17,22 +22,25 @@
 //! its own (`super::host_target`). Unlike those copies, a cut one is never
 //! marked small, never waits to grow, and is not replaced by one with the
 //! levels a view asks for: `super::want_level`, `super::make_small` and
-//! `super::grow_small_ranked` weigh the levels it has against
-//! [`kept_from`], not against 0.
+//! `super::grow_small_ranked` weigh the levels it has against [`target`] of
+//! the level its views ask for, not against that level.
 //!
-//! Which textures: those whose copy begins at a level the host can have as
-//! level 0 (`super::base_level`: a single 2D texture, not an array or a cube,
-//! of one plane, one sample, several levels, no XOR layout, whole blocks),
-//! placed by the title in its memory and filled by it (no target, depth or
-//! unordered access; no clear value), one the texture pool takes
-//! (`super::parkable`, the pool on), with held levels on
-//! (`super::held_only`), not an alias of a target, and not one the host GPU
-//! wrote. Textures of one level (most interface art and fonts), render
-//! targets, video planes and levels-on-demand textures are left whole.
+//! Which textures: those whose copy can begin at a later level the host can
+//! have as level 0 (`super::base_level`: a single 2D texture, of one plane,
+//! one sample, several levels, no XOR layout, whole blocks), placed by the
+//! title in its memory and filled by it (no target, depth or unordered
+//! access; no clear value), one the texture pool takes (`super::parkable`,
+//! the pool on), with held levels on (`super::held_only`), not an alias of a
+//! target, and not one the host GPU wrote. Textures of one level (most
+//! interface art and fonts), render targets, video planes and
+//! levels-on-demand textures are left whole. Arrays and cubes too: the
+//! held-levels reading of title memory (`super::read_from`) and its uploads
+//! handle one slice only, and a cube's view is not remapped (`from_base`
+//! knows 2D and 2D-array views): a cut there would show other texels.
 //!
-//! Decided when the texture's first copy is made, and kept for the run
-//! ([`super::Hosted::cut`]): every later copy of it (park moves, residency,
-//! growing after a small copy) is cut the same.
+//! Whether a texture is cut is decided at its first copy and kept for the
+//! run ([`super::Hosted::cut`]); every copy of it (a view asking for more
+//! levels, park moves, residency) is made cut, the first one included.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -98,83 +106,178 @@ pub(crate) fn mode() -> Quality {
 }
 
 /// The level a host copy of a texture described by `desc` begins at with
-/// quality `q`, by its description alone: 0 (whole) if it loses no level,
-/// or cannot begin later ([`base_level`]: may give fewer levels than asked,
-/// never more, and always leaves at least one).
-pub(super) fn cut_of(desc: &ResourceDesc, q: Quality) -> u32 {
-    let dropped = q.dropped(desc.width, desc.height);
-    if dropped == 0 || u32::from(desc.mip_levels) <= dropped {
-        return 0;
-    }
-    base_level(desc, dropped)
+/// quality `q`, where without the setting it would begin at `from` (the
+/// first level its views show, `super::hosted_with`): `from` if it loses no
+/// level. The thresholds are of the level `from` (the copy's own top level,
+/// not the resource's: the title streams levels through its views), and
+/// the copy begins at a level the host can have as level 0 ([`base_level`];
+/// at least one level is always left).
+pub(super) fn target_of(desc: &ResourceDesc, q: Quality, from: u32) -> u32 {
+    why_not_desc(desc, q, from).unwrap_or(from)
 }
 
-/// Whether a texture of description `desc` is of the kind the cut is for,
-/// by what is known without taking a lock: placed by the title, one the
-/// texture pool takes, held levels on.
-fn kind_fits(r: &Resource) -> bool {
-    r.host.placed.load(Relaxed)
-        && held_only()
-        && crate::pool::on()
-        && parkable(&r.desc, r.host.clear.is_some(), crate::tiles::wanted())
+/// [`target_of`], with why not: the level to begin at (later than `from`),
+/// or the reason it stays at `from`.
+pub(super) fn why_not_desc(desc: &ResourceDesc, q: Quality, from: u32) -> Result<u32, Why> {
+    const TEXTURE_2D: u32 = 3;
+    if q == Quality::Full {
+        return Err(Why::Other);
+    }
+    if desc.dimension != TEXTURE_2D || desc.depth_or_array_size != 1 {
+        return Err(Why::ArrayCube3d);
+    }
+    if desc.sample_count > 1 {
+        return Err(Why::ClearOrSamples);
+    }
+    let levels = u32::from(desc.mip_levels);
+    if levels <= 1 {
+        return Err(Why::OneLevel);
+    }
+    let Some(t) = super::texture_layout(desc) else {
+        return Err(Why::Other);
+    };
+    if t.planes.len() != 1 {
+        return Err(Why::Other);
+    }
+    if t.planes[0].layout.desc.swizzle.xor() {
+        return Err(Why::Xor);
+    }
+    let dropped = q.dropped((desc.width >> from.min(63)).max(1), (desc.height >> from.min(31)).max(1));
+    if dropped == 0 {
+        return Err(Why::UnderThreshold);
+    }
+    let want = from.saturating_add(dropped);
+    if want >= levels {
+        return Err(Why::OneLevel);
+    }
+    let cut = base_level(desc, want);
+    if cut <= from {
+        return Err(Why::CannotBeginLower);
+    }
+    Ok(cut)
 }
 
-/// The level texture `this`'s host copy begins at for the setting (0:
-/// whole), decided at its first copy and kept for the run. Called where the
-/// copy is made (`super::hosted_with`, under the copy's lock, for a placed
-/// single 2D texture with held levels, not an alias).
-pub(super) fn cut(this: This, r: &Resource) -> u32 {
-    let kept = r.host.cut.load(Relaxed);
-    if kept != 0 {
-        return kept;
-    }
-    let q = mode();
-    if q == Quality::Full || !kind_fits(r) || crate::texture::host_wrote(this as usize) {
-        return 0;
-    }
-    let cut = cut_of(&r.desc, q);
-    if cut != 0 {
-        r.host.cut.store(cut, Relaxed);
-    }
-    cut
+/// Why a host copy of a texture the title fills was not made smaller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Made smaller.
+    Reduced = 0,
+    /// The level it begins at is under the setting's size.
+    UnderThreshold = 1,
+    /// An array, a cube or a 3D texture.
+    ArrayCube3d = 2,
+    /// One level, or no smaller level after the one it begins at.
+    OneLevel = 3,
+    /// An XOR layout.
+    Xor = 4,
+    /// A clear value or several samples.
+    ClearOrSamples = 5,
+    /// Levels on demand (`crate::tiles`).
+    LevelsOnDemand = 6,
+    /// Not placed by the title, or the texture pool off.
+    NotPoolPlaceable = 7,
+    /// An alias of a target, or one the host GPU wrote.
+    AliasOrWritten = 8,
+    /// Its levels from the next one on cannot be the host's level 0 (they
+    /// share the layout's tail with the larger ones, or are not whole
+    /// blocks).
+    CannotBeginLower = 9,
+    /// Held levels off, or anything else.
+    Other = 10,
 }
 
-/// The level texture `r`'s copy begins at at least for the setting, as
-/// decided at its first copy (0 before that, and for every texture with the
-/// setting full).
-pub(super) fn kept_from(r: &Resource) -> u32 {
-    r.host.cut.load(Relaxed)
+const WHYS: usize = 11;
+
+/// The decision kept in [`super::Hosted::cut`]: not taken yet (0), the
+/// texture is cut, it is not.
+const CUT: u32 = 1;
+const NOT_CUT: u32 = 2;
+
+/// Whether texture `r` is of the kind the cut is for, by what is known
+/// without the alias table: placed by the title, one the texture pool
+/// takes, held levels on, no levels on demand; else why not.
+fn kind_why(r: &Resource) -> Result<(), Why> {
+    if !held_only() {
+        return Err(Why::Other);
+    }
+    if crate::tiles::wanted() {
+        return Err(Why::LevelsOnDemand);
+    }
+    if !r.host.placed.load(Relaxed) || !crate::pool::on() {
+        return Err(Why::NotPoolPlaceable);
+    }
+    if r.host.clear.is_some() {
+        return Err(Why::ClearOrSamples);
+    }
+    if !parkable(&r.desc, false, false) {
+        return Err(Why::NotPoolPlaceable);
+    }
+    Ok(())
 }
 
-/// The level `r`'s copy will begin at for the setting: as decided, or as
-/// [`cut`] would decide it if no copy did yet (an alias of a target aside).
-pub(super) fn expected_cut(r: &Resource) -> u32 {
-    match kept_from(r) {
-        0 if mode() != Quality::Full
-            && kind_fits(r)
-            && !crate::texture::host_wrote(std::ptr::from_ref(r) as usize) =>
-        {
-            cut_of(&r.desc, mode())
+/// Whether texture `r` takes the setting's cut: as decided at its first
+/// copy, else by what is known now (the alias table aside).
+fn eligible(r: &Resource) -> bool {
+    match r.host.cut.load(Relaxed) {
+        CUT => true,
+        NOT_CUT => false,
+        _ => {
+            mode() != Quality::Full && kind_why(r).is_ok() && !crate::texture::host_wrote(std::ptr::from_ref(r) as usize)
         }
-        kept => kept,
     }
 }
 
-/// The console-layout bytes of a copy of `r` with all its levels the
-/// setting keeps: its whole size, less the top levels it loses.
+/// The level texture `this`'s host copy begins at for the setting where it
+/// would begin at `from` without it, or why it stays at `from`. Called where
+/// a copy is made (`super::hosted_with`, under the copy's lock); `aliased`:
+/// it is an alias of a target. Whether the texture is cut at all is decided
+/// at its first copy and kept for the run.
+pub(super) fn cut(this: This, r: &Resource, from: u32, aliased: bool) -> Result<u32, Why> {
+    let q = mode();
+    if q == Quality::Full {
+        return Err(Why::Other);
+    }
+    if r.host.cut.load(Relaxed) == NOT_CUT {
+        // (Asked again for the reason alone.)
+        kind_why(r)?;
+        why_not_desc(&r.desc, q, from)?;
+        return Err(Why::AliasOrWritten);
+    }
+    if r.host.cut.load(Relaxed) != CUT {
+        let decided = kind_why(r).and_then(|()| {
+            if aliased || crate::texture::host_wrote(this as usize) { Err(Why::AliasOrWritten) } else { Ok(()) }
+        });
+        r.host.cut.store(if decided.is_ok() { CUT } else { NOT_CUT }, Relaxed);
+        decided?;
+    }
+    why_not_desc(&r.desc, q, from)
+}
+
+/// The level a copy of `r` that would begin at `from` begins at for the
+/// setting (`from` if it is not cut).
+pub(super) fn target(r: &Resource, from: u32) -> u32 {
+    if mode() == Quality::Full || !eligible(r) {
+        return from;
+    }
+    target_of(&r.desc, mode(), from)
+}
+
+/// The console-layout bytes of a copy of `r` with its levels from 0 on, as
+/// the setting keeps them.
 pub(super) fn whole_bytes(r: &Resource) -> Option<u64> {
-    let cut = expected_cut(r);
+    let cut = target(r, 0);
     footprint(&if cut == 0 { r.desc } else { r.desc.levels_from(cut) }).map(|f| f.size)
 }
 
 /// `len` bytes of texture `this` (as the texture pass weighs it), scaled to
-/// what of them the setting keeps.
+/// what of them the setting keeps (by its levels from 0: about the same
+/// share from any level).
 pub(crate) fn scaled_len(this: This, len: u64) -> u64 {
     if this.is_null() || mode() == Quality::Full {
         return len;
     }
     let r = super::resource(this);
-    let cut = expected_cut(r);
+    let cut = target(r, 0);
     if cut == 0 {
         return len;
     }
@@ -204,15 +307,29 @@ pub(super) fn saved(desc: &ResourceDesc, from: u32, cut: u32) -> u64 {
 }
 
 /// Host copies alive made without their top level(s), and the bytes they
-/// save; since the start: such copies made, and their bytes saved.
-pub(crate) static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// save; since the start: such copies made, and their bytes saved; of them,
+/// those whose views began past the resource's level 0.
+pub(crate) static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// A cut copy saving `bytes` is made.
-pub(super) fn made(bytes: u64) {
+/// Since the start, host copies of textures the title fills made with the
+/// setting not full, by [`Why`]: copies, and their bytes on the card.
+static CENSUS: [[AtomicU64; 2]; WHYS] = [const { [const { AtomicU64::new(0) }; 2] }; WHYS];
+
+/// A copy of a texture the title fills was made, `bytes` on the card, for
+/// `why`.
+pub(super) fn census(why: Why, bytes: u64) {
+    CENSUS[why as usize][0].fetch_add(1, Relaxed);
+    CENSUS[why as usize][1].fetch_add(bytes, Relaxed);
+}
+
+/// A cut copy saving `bytes` is made; `from_views`: without the setting it
+/// would have begun past level 0 for its views.
+pub(super) fn made(bytes: u64, from_views: bool) {
     COUNTS[0].fetch_add(1, Relaxed);
     COUNTS[1].fetch_add(bytes, Relaxed);
     COUNTS[2].fetch_add(1, Relaxed);
     COUNTS[3].fetch_add(bytes, Relaxed);
+    COUNTS[4].fetch_add(u64::from(from_views), Relaxed);
 }
 
 /// A cut copy kept alive under another texture object (a move): counted
@@ -243,13 +360,29 @@ pub(crate) fn report(frame: u64) {
     if frame < last.saturating_add(EVERY) || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let [alive, saved, made, made_saved] = COUNTS.each_ref().map(|n| n.load(Relaxed));
+    let [alive, saved, made, made_saved, from_views] = COUNTS.each_ref().map(|n| n.load(Relaxed));
+    let c = CENSUS.each_ref().map(|w| (w[0].load(Relaxed), w[1].load(Relaxed) >> 20));
     tracing::info!(
         "texture quality {} (VICTORY_TEXTURE_QUALITY), frame {frame}: textures reduced now {alive}, {} MB saved versus full; \
-         since the start {made} reduced copies made, {} MB saved at their making",
+         since the start {made} reduced copies made ({from_views} of them begun past level 0 by their views), {} MB saved at \
+         their making; copies made since the start (copies, MB on the card): reduced {:?}; not reduced: the level it begins \
+         at under the size {:?}, array/cube/3D {:?}, one level or no smaller one {:?}, XOR layout {:?}, clear value or \
+         samples {:?}, levels on demand {:?}, not placed or no pool {:?}, alias or host-written {:?}, cannot begin a level \
+         lower (layout tail, blocks) {:?}, other {:?}",
         q.name(),
         saved >> 20,
         made_saved >> 20,
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        c[5],
+        c[6],
+        c[7],
+        c[8],
+        c[9],
+        c[10],
     );
 }
 
@@ -257,6 +390,11 @@ pub(crate) fn report(frame: u64) {
 mod tests {
     use super::super::tests::texture;
     use super::*;
+
+    /// The cut of a copy of all the levels.
+    fn cut_of(desc: &ResourceDesc, q: Quality) -> u32 {
+        target_of(desc, q, 0)
+    }
 
     const BC7: u32 = 98;
     const RGBA8: u32 = 28;
@@ -318,6 +456,46 @@ mod tests {
         assert_eq!(cut_of(&texture(128, 128, RGBA8, 8), Quality::Half), 0);
         // Half: one level whatever the size.
         assert_eq!(cut_of(&big, Quality::Half), 1);
+    }
+
+    #[test]
+    fn the_cut_follows_the_level_the_views_begin_at() {
+        // 4096 BC7 viewed from level 2 (1024): half and medium drop one
+        // more, high none (1024 is under 2048).
+        let desc = texture(4096, 4096, BC7, 13);
+        assert_eq!(target_of(&desc, Quality::Half, 2), 3);
+        assert_eq!(target_of(&desc, Quality::Medium, 2), 3);
+        assert_eq!(target_of(&desc, Quality::High, 2), 2);
+        assert_eq!(why_not_desc(&desc, Quality::High, 2), Err(Why::UnderThreshold));
+        assert_eq!(target_of(&desc, Quality::Full, 2), 2);
+        // Viewed from 512 (level 3): half still halves it.
+        assert_eq!(target_of(&desc, Quality::Half, 3), 4);
+        // Viewed from 128 (level 5): under half's 256.
+        assert_eq!(why_not_desc(&desc, Quality::Half, 5), Err(Why::UnderThreshold));
+        // The last level: nothing smaller.
+        let small = texture(256, 256, RGBA8, 2);
+        assert_eq!(target_of(&small, Quality::Half, 0), 1);
+        assert_eq!(why_not_desc(&small, Quality::Half, 1), Err(Why::UnderThreshold));
+        let two = texture(512, 512, RGBA8, 2);
+        assert_eq!(why_not_desc(&two, Quality::Half, 1), Err(Why::OneLevel));
+        // Always a level the host can begin at, and later than the views'.
+        for from in 0..12 {
+            let cut = target_of(&desc, Quality::Half, from);
+            assert!(cut >= from && cut < 13, "{from} -> {cut}");
+            assert_eq!(cut, base_level(&desc, cut).max(from), "{from} -> {cut}");
+        }
+    }
+
+    #[test]
+    fn reasons_by_shape() {
+        let array = ResourceDesc { depth_or_array_size: 6, ..texture(2048, 2048, BC7, 12) };
+        assert_eq!(why_not_desc(&array, Quality::Half, 0), Err(Why::ArrayCube3d));
+        assert_eq!(why_not_desc(&texture(2048, 2048, BC7, 1), Quality::Half, 0), Err(Why::OneLevel));
+        let msaa = ResourceDesc { sample_count: 4, ..texture(2048, 2048, RGBA8, 12) };
+        assert_eq!(why_not_desc(&msaa, Quality::Half, 0), Err(Why::ClearOrSamples));
+        let xor = ResourceDesc { layout: 0x11b, ..texture(2048, 2048, RGBA8, 12) };
+        assert_eq!(why_not_desc(&xor, Quality::Half, 0), Err(Why::Xor));
+        assert_eq!(why_not_desc(&texture(2048, 2048, BC7, 12), Quality::Half, 0), Ok(1));
     }
 
     #[test]
