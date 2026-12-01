@@ -1398,6 +1398,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             }
             submit(&host);
         }
+        // Mode 2: activations of aliased textures after the batch's own
+        // transitions (`crate::alias_rt::strict`).
+        list.flush_activations();
     }
     0
 }
@@ -1412,6 +1415,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         // SAFETY: an open list and a live texture.
         unsafe { crate::barstat::rb(&list.list, &[barrier]) };
     }
+    list.flush_activations();
 }
 
 #[cfg(windows)]
@@ -2379,6 +2383,7 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
+            list.flush_activations();
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }

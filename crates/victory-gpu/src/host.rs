@@ -2495,6 +2495,10 @@ pub(crate) struct HostList {
     /// Physical-page ownership tracker for aliased transient RTs (`crate::alias_rt`),
     /// so aliasing barriers are emitted only on cross-resource write handoffs.
     alias_tracker: Mutex<crate::alias_rt::ListAliasTracker>,
+    /// Mode 2 (`crate::alias_rt::strict`): aliased textures whose
+    /// activation waits for the barriers of the batch that asked for it
+    /// ([`HostList::flush_activations`]).
+    activations: Mutex<Vec<std::sync::Arc<crate::resource::HostTexture>>>,
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
@@ -2800,6 +2804,9 @@ struct PreludePlan {
     uploads: Vec<(crate::texture::PreludeUpload, bool)>,
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
     _aliased: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    /// Mode 2: the textures the prelude activates and the state each is in
+    /// once the prelude's barriers ran (`crate::alias_rt::record_activation`).
+    activations: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
     submission: u64,
 }
 
@@ -8404,7 +8411,8 @@ impl Host {
                 shared_scratch: Mutex::new(Scratch::shared()),
                 states: Mutex::default(),
                 twins: Mutex::default(),
-                alias_tracker: Mutex::default(),
+                alias_tracker: Mutex::new(crate::alias_rt::ListAliasTracker::new(crate::alias_rt::strict())),
+                activations: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
                 prelude,
@@ -11793,6 +11801,7 @@ impl HostList {
         if crate::query::enabled() {
             self.queries.lock().unwrap_or_else(|e| e.into_inner()).close(&self.list);
         }
+        self.flush_activations();
         self.twins_to_depth(false);
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -12031,6 +12040,7 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).trim();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).trim();
         self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.activations.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12254,17 +12264,62 @@ impl HostList {
         // pages previously touched by a different aliased resource in this list.
         if let Some(copy) = aliased
             && let Some(ref fp) = copy.aliased_rt
-            && self
-                .alias_tracker
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_touch(copy.serial, &copy, fp, wanted)
         {
-            let barrier = crate::alias_rt::aliasing_barrier(texture);
-            // SAFETY: open command list and live aliased reserved texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            let mut tracker = self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            // `VICTORY_ALIAS_CHECK`: before a read is recorded, whether
+            // another texture's writes hold its tiles (a write starts the
+            // texture over: it is activated, in the list or its prelude).
+            let other = (wanted & crate::alias_rt::WRITE_STATES == 0 && crate::alias_rt::checked(copy.serial))
+                .then(|| crate::alias_rt::conflict(&tracker, copy.serial, fp))
+                .flatten();
+            let activate = tracker.record_touch(copy.serial, &copy, fp, wanted);
+            drop(tracker);
+            if let Some(other) = other {
+                crate::alias_rt::warn_conflict("a read", copy.serial, other);
+            }
+            if activate {
+                if crate::alias_rt::strict() {
+                    // Recorded once the caller's barriers are: a texture the
+                    // same batch moves out of a write state may still be
+                    // resolved into these tiles by them.
+                    self.activations.lock().unwrap_or_else(|e| e.into_inner()).push(copy.clone());
+                } else {
+                    let barrier = crate::alias_rt::aliasing_barrier(texture);
+                    // SAFETY: open command list and live aliased reserved texture.
+                    unsafe { self.list.ResourceBarrier(&[barrier]) };
+                }
+            }
         }
         out
+    }
+
+    /// Mode 2 (`crate::alias_rt::strict`): records the activations
+    /// [`HostList::transition`] left for after the caller's barriers: an
+    /// aliasing barrier and a discard, each texture in the state the list
+    /// has it in now. Called after every batch of barriers that may hold
+    /// a write transition, and as the list closes.
+    pub(crate) fn flush_activations(&self) {
+        let pending = {
+            let mut pending = self.activations.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *pending)
+        };
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let now: Vec<u32> = pending
+            .iter()
+            .map(|copy| {
+                states
+                    .get(&(std::sync::Arc::as_ptr(copy) as usize))
+                    .map_or_else(|| copy.state.load(Ordering::Relaxed), |s| s.1)
+            })
+            .collect();
+        drop(states);
+        for (copy, state) in pending.iter().zip(now) {
+            // SAFETY: an open direct list; the list's states hold the texture.
+            unsafe { crate::alias_rt::record_activation(&self.list, &copy.texture, copy.flags(), state, false) };
+        }
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -12486,6 +12541,26 @@ impl HostList {
             if !target.fresh() || !target.can_land() {
                 continue;
             }
+            // An aliased texture read back as the list closes: after every
+            // pass of the list, also those that wrote its tiles as another
+            // texture after its own last write (the console read it back
+            // where the title asked, the layer reads it at the end).
+            if let Some(fp) = &target.copy.aliased_rt {
+                let other = self
+                    .alias_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .written_by_other(target.copy.serial, fp);
+                if let Some(other) = other {
+                    if crate::alias_rt::check() != 0 {
+                        crate::alias_rt::warn_conflict("a read-back at the list's close", target.copy.serial, other);
+                    }
+                    if crate::alias_rt::strict() {
+                        crate::alias_rt::late_read_skipped();
+                        continue;
+                    }
+                }
+            }
             self.settle(&target.copy, COPY_SOURCE);
             if let Some(back) = crate::texback::record(&self.list, target) {
                 self.deferred().texture_backs.push(back);
@@ -12652,10 +12727,27 @@ impl HostList {
                     .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
             }));
         }
-        for copy in &aliased_prelude {
-            aliasing.push(crate::alias_rt::aliasing_barrier(&copy.texture));
+        let mut activations = Vec::new();
+        if crate::alias_rt::strict() {
+            // After the prelude's own barriers, each in the state the list
+            // starts with (`record_prelude`).
+            for copy in &aliased_prelude {
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                let first = states.get(&key).map_or_else(|| copy.state.load(Ordering::Relaxed), |s| s.0);
+                activations.push((copy.clone(), first));
+            }
+        } else {
+            for copy in &aliased_prelude {
+                aliasing.push(crate::alias_rt::aliasing_barrier(&copy.texture));
+            }
         }
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() && aliasing.is_empty() {
+        if barriers.is_empty()
+            && syncs.is_empty()
+            && uploads.is_empty()
+            && detiles.is_empty()
+            && aliasing.is_empty()
+            && activations.is_empty()
+        {
             return None;
         }
         Some(PreludePlan {
@@ -12666,6 +12758,7 @@ impl HostList {
             uploads,
             detiles,
             _aliased: aliased_prelude,
+            activations,
             submission,
         })
     }
@@ -12709,6 +12802,9 @@ impl HostList {
                 }
                 if !plan.barriers.is_empty() {
                     crate::barstat::rb(list, &plan.barriers);
+                }
+                for (copy, state) in &plan.activations {
+                    crate::alias_rt::record_activation(list, &copy.texture, copy.flags(), *state, true);
                 }
                 // Buffers only: the textures' states above are not touched.
                 for staging in &plan.detiles {
@@ -17170,6 +17266,9 @@ impl Meter {
         crate::cardmeter::collect();
         if crate::pagemap::on() {
             crate::pagemap::report(crate::frame::current());
+        }
+        if crate::alias_rt::on() {
+            crate::alias_rt::report(crate::frame::current());
         }
         if crate::cardledger::on() && crate::cardledger::due(crate::frame::current()) {
             crate::cardledger::report(crate::frame::current(), host().and_then(|h| h.video_memory()));
