@@ -1763,3 +1763,77 @@ fn refused_programs_fold_exactly() {
     }
     eprintln!("{seen} of {} programs found", REFUSED.len());
 }
+
+/// The host forms of `emit::cost::Rewrite::LegacyMulForms` against this model's
+/// `v_mul_legacy_f32` ([`legacy_mul`]), bit for bit: the square of every float, and the
+/// product of every float with the finite constants of size over 1 the title's hottest
+/// programs multiply by (`emit::card_cost_tests`; a few on every float, all on every float
+/// of the three lowest exponents, both signs, which is where a product could round to 0,
+/// and on a spread of the rest). The constant's form is checked twice: as written (a
+/// product, then `+0`) and as a driver may fuse it (one FMA of the product and `+0`), where
+/// only NaN payloads may differ (a host's FMA picks its own).
+#[test]
+fn legacy_mul_forms_are_exact() {
+    use crate::emit::cost::{LegacyForm, legacy_mul_form};
+    let form = |k: f32| legacy_mul_form(true, false, Some(k));
+    let check = |k: f32, x: f32| {
+        let want = legacy_mul(k, x);
+        assert_eq!(want.to_bits(), legacy_mul(x, k).to_bits());
+        let written = k * x + 0.0;
+        assert_eq!(written.to_bits(), want.to_bits(), "k {:#010x} x {:#010x}", k.to_bits(), x.to_bits());
+        let fused = k.mul_add(x, 0.0);
+        assert!(
+            fused.to_bits() == want.to_bits() || fused.is_nan() && want.is_nan(),
+            "fused: k {:#010x} x {:#010x}",
+            k.to_bits(),
+            x.to_bits()
+        );
+    };
+    // every square
+    assert_eq!(legacy_mul_form(true, true, None), LegacyForm::Plain);
+    for bits in 0..=u32::MAX {
+        let x = f(bits);
+        assert_eq!((x * x).to_bits(), legacy_mul(x, x).to_bits(), "{bits:#010x}");
+    }
+    const CONSTANTS: [u32; 88] = [
+        0x3F8020C5, 0x3F814AFD, 0x3F82FC67, 0x3F8B2164, 0x3F8E38E4, 0x3F908000, 0x3F93CD3A, 0x3F969696, 0x3FA00000,
+        0x3FA2F983, 0x3FAAAAAB, 0x3FB72474, 0x3FB8AA3B, 0x3FC00000, 0x3FC4EC4F, 0x3FC90FDB, 0x3FCCCCCD, 0x3FE66666,
+        0x3FF47645, 0x40008102, 0x40056042, 0x40060A92, 0x4019999A, 0x40200000, 0x402CF915, 0x403758B4, 0x40384A12,
+        0x40400000, 0x40490FDB, 0x404BC226, 0x40555555, 0x40800000, 0x40818618, 0x40A00000, 0x40A00001, 0x40B2D2D8,
+        0x40D55555, 0x40E00000, 0x41000000, 0x41039CE7, 0x41200000, 0x413F6CF1, 0x41480000, 0x414EB852, 0x41555555,
+        0x41600000, 0x41700000, 0x41800000, 0x41840000, 0x419FFFFE, 0x41A00000, 0x41AC3006, 0x41C7FFFF, 0x41C80000,
+        0x41C8000D, 0x41F80000, 0x42000000, 0x42055556, 0x42200000, 0x4253EE82, 0x427C0000, 0x42800000, 0x42880000,
+        0x42C80000, 0x42C8000D, 0x42FE0000, 0x4348000D, 0x437A0000, 0x437EFFFF, 0x437F0000, 0x43A6AAAB, 0x43FA0000,
+        0x4479FFFF, 0x447A0000, 0x44800000, 0x44FFE000, 0x45F09009, 0x46875104, 0x4F7FFFFE, 0x4F800000,
+        0xBFB8AA3B, 0xBFBACD9F, 0xC0000000, 0xC038AA3B, 0xC1200000, 0xC4B4563E, 0xC61C4000, 0xC8F42400,
+    ];
+    // (and the ends of the range: just over 1 either side, the largest finite)
+    let ends = [0x3F80_0001u32, 0xBF80_0001, 0x7F7F_FFFF, 0xFF7F_FFFF];
+    for k in CONSTANTS.iter().chain(&ends).map(|&b| f(b)) {
+        assert_eq!(form(k), LegacyForm::PlusZero, "{:#010x}", k.to_bits());
+        for e in 0..3u32 {
+            for m in 0..(1u32 << 23) {
+                let bits = e << 23 | m;
+                check(k, f(bits));
+                check(k, f(bits | 0x8000_0000));
+            }
+        }
+        for i in 0..(1u32 << 20) {
+            check(k, f((i as u64 * 0x9E37_79B9 % (1u64 << 32)) as u32));
+        }
+        for bits in [0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0001, 0x7F80_0001, 0x7F7F_FFFF, 0xFF7F_FFFF] {
+            check(k, f(bits));
+        }
+    }
+    for k in [0x3F80_0001u32, 0xBF80_0001, 0x3F8020C5, 0x437F0000, 0x4F800000, 0x7F7F_FFFF].map(f) {
+        for bits in 0..=u32::MAX {
+            check(k, f(bits));
+        }
+    }
+    // and where it would not be exact, the form is not taken: a half times the smallest
+    // denormal rounds to 0 with its sign, which the legacy product keeps
+    assert_eq!(form(-0.5), LegacyForm::Tested);
+    assert_eq!(form(1.0), LegacyForm::Tested);
+    assert_eq!(legacy_mul(-0.5, f(1)).to_bits(), 0x8000_0000);
+    assert_ne!((-0.5 * f(1) + 0.0).to_bits(), 0x8000_0000);
+}
