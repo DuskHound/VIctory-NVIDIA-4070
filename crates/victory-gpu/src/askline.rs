@@ -371,6 +371,13 @@ pub(crate) fn kernel(pages: u64, found: Option<u64>, ns: u64) {
     }
 }
 
+/// Whose asking this thread's kernel calls are counted for (0 none, 1 the
+/// submitting thread's, 2 the line's helper's, 3 the resetter's of
+/// [`crate::askfast`]).
+pub(crate) fn metered() -> u8 {
+    METERED.with(std::cell::Cell::get)
+}
+
 /// Adds `n` to counter `i` if this thread's asking is the submission's.
 pub(crate) fn add(i: usize, n: u64) {
     if METERED.with(std::cell::Cell::get) == 1 {
@@ -457,6 +464,7 @@ fn print(frames: f64) {
         per(s[ADD_SKIPPED]),
         ms(s[ADD_NS]),
     );
+    tracing::info!("the submitting thread's write-watch asking per frame, over {frames:.0} frames, continued: {}", crate::askfast::line_part(frames));
 }
 
 #[cfg(test)]

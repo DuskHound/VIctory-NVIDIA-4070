@@ -992,61 +992,90 @@ static KERNEL_WATCH_LOCK: Mutex<()> = Mutex::new(());
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
-    use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     if keep_refusals() && refusals(|r| r.contains(&(first, last))) {
         crate::askline::kernel((last - first) as u64, None, 0);
         return None;
     }
     let metering = std::time::Instant::now();
+    let how = crate::askfast::how();
+    let whose = crate::askline::metered();
+    let cycles = crate::askfast::cycles();
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
-        let mut count = (last - first) * PAGE / KERNEL_PAGE;
-        if found.len() < count {
-            found.resize(count, 0);
+        let room = (last - first) * PAGE / KERNEL_PAGE;
+        if found.len() < room {
+            found.resize(room, 0);
         }
-        let mut granularity = 0;
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        let failed = if crate::host::watch_pipe::on() {
-            let _kernel_guard = KERNEL_WATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the answer buffer holds `count` entries; `KERNEL_WATCH_LOCK`
-            // keeps `GetWriteWatch(RESET)` single-source across threads.
-            let rc = unsafe {
-                GetWriteWatch(
-                    WRITE_WATCH_FLAG_RESET,
-                    (first * PAGE) as *const _,
-                    (last - first) * PAGE,
-                    found.as_mut_ptr().cast(),
-                    &mut count,
-                    &mut granularity,
-                )
+        let mut count = room;
+        // One call: `flags` 1 resets what it finds, 0 only finds.
+        let ask = |flags: u32, found: &mut Vec<usize>, count: &mut usize| -> bool {
+            use windows_sys::Win32::System::Memory::GetWriteWatch;
+            let mut granularity = 0;
+            let mut call = |found: &mut Vec<usize>, count: &mut usize| {
+                // SAFETY: the answer buffer holds `count` entries.
+                unsafe {
+                    GetWriteWatch(
+                        flags,
+                        (first * PAGE) as *const _,
+                        (last - first) * PAGE,
+                        found.as_mut_ptr().cast(),
+                        count,
+                        &mut granularity,
+                    )
+                }
             };
-            rc != 0
-        } else {
-            // SAFETY: the answer buffer holds `count` entries.
-            let rc = unsafe {
-                GetWriteWatch(
-                    WRITE_WATCH_FLAG_RESET,
-                    (first * PAGE) as *const _,
-                    (last - first) * PAGE,
-                    found.as_mut_ptr().cast(),
-                    &mut count,
-                    &mut granularity,
-                )
+            let rc = if crate::host::watch_pipe::on() {
+                // `KERNEL_WATCH_LOCK` keeps `GetWriteWatch(RESET)` single-source across threads.
+                let _kernel_guard = KERNEL_WATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                call(found, count)
+            } else {
+                call(found, count)
             };
             rc != 0
         };
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let failed = match how {
+            crate::askfast::How::Reset => ask(WRITE_WATCH_FLAG_RESET, &mut found, &mut count),
+            crate::askfast::How::FindOnly => ask(0, &mut found, &mut count),
+            crate::askfast::How::Both => {
+                // The fast way, then the old one: the old answer is the one
+                // used (it reset what it found), the two compared.
+                let failed = ask(0, &mut found, &mut count);
+                let find_ns = metering.elapsed().as_nanos() as u64;
+                if failed {
+                    true
+                } else {
+                    let named: Vec<usize> = found[..count].to_vec();
+                    count = room;
+                    let resetting = std::time::Instant::now();
+                    let failed = ask(WRITE_WATCH_FLAG_RESET, &mut found, &mut count);
+                    if !failed {
+                        crate::askfast::checked(find_ns, resetting.elapsed().as_nanos() as u64, &named, &found[..count]);
+                    }
+                    failed
+                }
+            }
+        };
+        let ns = metering.elapsed().as_nanos() as u64;
+        crate::askfast::call(
+            whose,
+            how != crate::askfast::How::FindOnly,
+            (!failed).then_some(count as u64),
+            ns,
+            if cycles > 0 { crate::askfast::cycles().saturating_sub(cycles) } else { 0 },
+        );
+        if !failed && count > 0 && how == crate::askfast::How::FindOnly {
+            // (The answer is in address order.)
+            crate::askfast::found_at(found[0] / PAGE, found[count - 1] / PAGE + 1);
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
             tally(11, started.elapsed().as_nanos() as u64);
         }
-        crate::askline::kernel(
-            (last - first) as u64,
-            (!failed).then_some(count as u64),
-            metering.elapsed().as_nanos() as u64,
-        );
+        crate::askline::kernel((last - first) as u64, (!failed).then_some(count as u64), ns);
         if failed {
             if keep_refusals() {
                 near_bits(first * PAGE, last * PAGE, |word, bit| {
@@ -1745,6 +1774,8 @@ fn ask_once_body(ranges: &[(usize, usize)]) {
             held_ahead = held;
         }
     }
+    // (`VICTORY_ASK_FAST`: found without the reset, reset behind on a helper.)
+    let fast = crate::askfast::Scope::begin();
     let (ahead, written, held) = match (pieces.is_empty(), held_ahead.is_empty()) {
         (true, true) => return,
         (true, false) => (Vec::new(), Vec::new(), None),
@@ -1776,7 +1807,9 @@ fn ask_once_body(ranges: &[(usize, usize)]) {
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
     bump_ahead_gen();
+    drop(j);
     drop(held);
+    reset_behind(fast.found());
 }
 
 /// An asking made ahead for submissions waiting in the line
@@ -1794,6 +1827,7 @@ pub(crate) fn pre_ask(ranges: &[(usize, usize)]) -> Option<(Vec<(usize, usize)>,
     if pieces.is_empty() {
         return None;
     }
+    let fast = crate::askfast::Scope::begin();
     let (asked, written, held) = ask_pieces(&pieces)?;
     note_hot(&written);
     map_title_writes(&written);
@@ -1805,7 +1839,77 @@ pub(crate) fn pre_ask(ranges: &[(usize, usize)]) -> Option<(Vec<(usize, usize)>,
         }
     }
     drop(held);
+    reset_behind(fast.found());
     (!asked.is_empty()).then_some((asked, epoch))
+}
+
+/// The ranges (64 KiB pages) where a fast asking found pages without
+/// resetting them ([`crate::askfast`]), once its answer is in the journal:
+/// handed to the helper that resets them, or reset here if its queue is full.
+fn reset_behind(found: Vec<(usize, usize)>) {
+    if found.is_empty() {
+        return;
+    }
+    if let Err(found) = crate::askfast::queue(found, reset_now) {
+        crate::askfast::STATS[crate::askfast::INLINE].fetch_add(found.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        reset_now(found);
+    }
+}
+
+/// Asks the kernel about `ranges` WITH the reset (joined per reservation,
+/// [`crate::askfast::group`]) and notes every page it finds under a number of
+/// its own, each call's range held until its answer is in the journal (the
+/// second half of the argument in [`crate::askfast`]).
+fn reset_now(ranges: Vec<(usize, usize)>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let res_of = |page: usize| {
+        let cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .range(..=page)
+            .next_back()
+            .filter(|(_, s)| s.end > page && s.watchable && s.res_id != 0)
+            .map(|(_, s)| s.res_id)
+    };
+    for (first, last, parts) in crate::askfast::group(ranges, res_of, crate::askfast::gap()) {
+        let holding = std::time::Instant::now();
+        let held = Askings::hold_or_all(vec![(first, last)]);
+        crate::askfast::STATS[crate::askfast::HELPER_HOLD_NS].fetch_add(holding.elapsed().as_nanos() as u64, Relaxed);
+        let mut written = Vec::new();
+        match kernel_written(first, last) {
+            Some(pages) => written = pages,
+            // (Joined across what is not one reservation after all: each
+            // range alone, as its own find-only call asked it.)
+            None if parts.len() > 1 => {
+                for (a, b) in parts {
+                    if let Some(pages) = kernel_written(a, b) {
+                        written.extend(pages);
+                    }
+                }
+                written.sort_unstable_by_key(|&(page, _)| page);
+                written.dedup_by(|b, a| {
+                    if a.0 == b.0 {
+                        a.1 |= b.1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            // Memory that changed hands since: nothing to reset; an asking
+            // of it now is refused, and the guards answer.
+            None => {}
+        }
+        if !written.is_empty() {
+            note_hot(&written);
+            map_title_writes(&written);
+            let mut j = journal_mut();
+            let now = next_asking();
+            for (page, parts) in written {
+                j.note(page, parts, now);
+            }
+        }
+        drop(held);
+    }
 }
 
 /// Incrementally asks `uncovered` and re-asks `reask` (carving overlapping
@@ -8648,5 +8752,236 @@ mod watch_pipe_epoch_tests {
         ask_once_end();
         // SAFETY: our allocation.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// The fast asking's bookkeeping ([`crate::askfast`]) against a model of the
+/// kernel's dirty bits: no write is missed by the first refresh prepared
+/// after it, whoever reset the page.
+#[cfg(test)]
+mod fast_tests {
+    use super::*;
+    use std::collections::{BTreeSet, HashMap};
+
+    /// The kernel's dirty bits (4 KiB pages), title memory's versions, the
+    /// journal, the askings' numbers, the helper's queue, and one copy.
+    struct World {
+        dirty: BTreeSet<usize>,
+        mem: HashMap<usize, u64>,
+        j: Journal,
+        n: u64,
+        pending: Vec<(usize, usize)>,
+        /// 4 KiB page -> (version copied, asking it was taken under).
+        copy: HashMap<usize, (u64, u64)>,
+        most: usize,
+    }
+
+    impl World {
+        fn new(most: usize) -> World {
+            World {
+                dirty: BTreeSet::new(),
+                mem: HashMap::new(),
+                j: Journal {
+                    written: BTreeMap::new(),
+                    parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+                    ahead: Vec::new(),
+                    ahead_asked: 0,
+                    kept: false,
+                    sync_epochs: false,
+                },
+                n: 0,
+                pending: Vec::new(),
+                copy: HashMap::new(),
+                most,
+            }
+        }
+
+        fn write(&mut self, k: usize) {
+            *self.mem.entry(k).or_default() += 1;
+            self.dirty.insert(k);
+        }
+
+        /// The kernel call: the 4 KiB pages of 64 KiB pages `[first, last)`
+        /// dirty, cleared if `reset`; as `kernel_written` gives them.
+        fn kernel(&mut self, first: usize, last: usize, reset: bool) -> Vec<(usize, u16)> {
+            let found: Vec<usize> = self.dirty.range(first * PARTS..last * PARTS).copied().collect();
+            if reset {
+                for k in &found {
+                    self.dirty.remove(k);
+                }
+            }
+            let mut pages: Vec<(usize, u16)> = Vec::new();
+            for k in found {
+                let (page, part) = (k / PARTS, 1u16 << (k % PARTS));
+                match pages.last_mut() {
+                    Some((p, parts)) if *p == page => *parts |= part,
+                    _ => pages.push((page, part)),
+                }
+            }
+            pages
+        }
+
+        fn note(&mut self, pages: &[(usize, u16)]) -> u64 {
+            self.n += 1;
+            for &(page, parts) in pages {
+                self.j.note(page, parts, self.n);
+            }
+            self.n
+        }
+
+        /// A resetting asking of another thread's (`writes`), or the old way.
+        fn ask_resetting(&mut self, first: usize, last: usize) -> u64 {
+            let pages = self.kernel(first, last, true);
+            self.note(&pages)
+        }
+
+        /// The submitting thread's fast asking: found only, noted, the range
+        /// where it found pages queued (or reset at once if the queue is
+        /// full, as `reset_behind` does).
+        fn ask_fast(&mut self, first: usize, last: usize) -> u64 {
+            let pages = self.kernel(first, last, false);
+            let now = self.note(&pages);
+            if let (Some(a), Some(b)) = (pages.first(), pages.last()) {
+                let range = (a.0, b.0 + 1);
+                if self.pending.len() < self.most {
+                    self.pending.push(range);
+                } else {
+                    self.reset_round(vec![range]);
+                }
+            }
+            now
+        }
+
+        fn reset_round(&mut self, ranges: Vec<(usize, usize)>) {
+            for (first, last, _) in crate::askfast::group(ranges, |_| Some(1), 4) {
+                let pages = self.kernel(first, last, true);
+                if !pages.is_empty() {
+                    self.note(&pages);
+                }
+            }
+        }
+
+        fn helper(&mut self) {
+            let batch = std::mem::take(&mut self.pending);
+            self.reset_round(batch);
+        }
+
+        /// A refresh of the copy of `[first, last)` (64 KiB pages) under
+        /// asking `now`: every 4 KiB page the journal says was written after
+        /// the copy took it is taken again. Then the copy must hold every
+        /// version written before the asking (`seen`).
+        fn refresh(&mut self, first: usize, last: usize, now: u64, seen: &HashMap<usize, u64>) {
+            for k in first * PARTS..last * PARTS {
+                let taken = self.copy.get(&k).map_or(0, |c| c.1);
+                let (page, part) = (k / PARTS, k % PARTS);
+                let due = !self.copy.contains_key(&k) || self.j.parts_since(page, taken) >> part & 1 != 0;
+                if due {
+                    self.copy.insert(k, (self.mem.get(&k).copied().unwrap_or(0), now));
+                }
+                let had = seen.get(&k).copied().unwrap_or(0);
+                let got = self.copy[&k].0;
+                assert!(got >= had, "4 KiB page {k:#x}: the copy holds version {got}, the title wrote {had} before the asking");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_reset_for_piece_a_is_still_reported_to_piece_b() {
+        let mut w = World::new(64);
+        // B's copy of page 3 is taken.
+        let now = w.ask_fast(3, 4);
+        w.refresh(3, 4, now, &w.mem.clone());
+        w.helper();
+        // The title writes it; an asking for piece A (pages 0-8, another
+        // thread's, resetting) finds it and resets it.
+        w.write(3 * PARTS + 2);
+        w.ask_resetting(0, 8);
+        assert!(w.dirty.is_empty());
+        // B's fast asking finds nothing dirty, but the journal has it.
+        let seen = w.mem.clone();
+        let now = w.ask_fast(3, 4);
+        w.refresh(3, 4, now, &seen);
+        assert_eq!(w.copy[&(3 * PARTS + 2)].0, 1);
+    }
+
+    #[test]
+    fn the_helpers_reset_between_two_submissions_loses_nothing() {
+        let mut w = World::new(64);
+        let now = w.ask_fast(0, 2);
+        w.refresh(0, 2, now, &w.mem.clone());
+        // Submission 1: page 1 written, found dirty (not reset), copied.
+        w.write(PARTS + 1);
+        let seen = w.mem.clone();
+        let n1 = w.ask_fast(0, 2);
+        w.refresh(0, 2, n1, &seen);
+        assert_eq!(w.pending, vec![(1, 2)]);
+        // Written again before the helper's round: the round captures it.
+        w.write(PARTS + 1);
+        w.helper();
+        assert!(w.dirty.is_empty());
+        // Submission 2 finds nothing dirty; the journal sends it back.
+        let seen = w.mem.clone();
+        let n2 = w.ask_fast(0, 2);
+        assert!(n2 > n1);
+        w.refresh(0, 2, n2, &seen);
+        assert_eq!(w.copy[&(PARTS + 1)].0, 2);
+        // A page still dirty when the next asking comes is named again: one
+        // copy more, never one less.
+        w.write(PARTS + 3);
+        let seen = w.mem.clone();
+        let n3 = w.ask_fast(0, 2);
+        w.refresh(0, 2, n3, &seen);
+        let n4 = w.ask_fast(0, 2);
+        w.refresh(0, 2, n4, &w.mem.clone());
+        assert_eq!(w.copy[&(PARTS + 3)], (1, n4));
+    }
+
+    #[test]
+    fn a_full_queue_resets_at_once_and_loses_nothing() {
+        let mut w = World::new(0);
+        w.write(5);
+        let seen = w.mem.clone();
+        let now = w.ask_fast(0, 1);
+        w.refresh(0, 1, now, &seen);
+        assert!(w.pending.is_empty() && w.dirty.is_empty());
+        w.write(5);
+        let seen = w.mem.clone();
+        let now = w.ask_fast(0, 1);
+        w.refresh(0, 1, now, &seen);
+        assert_eq!(w.copy[&5].0, 2);
+    }
+
+    /// Writes, fast askings of random pieces, other threads' resetting
+    /// askings and helper rounds in random order: every refresh holds every
+    /// write made before its asking.
+    #[test]
+    fn random_orders_never_miss_a_write() {
+        for seed in 1..200u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = |m: usize| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng % m as u64) as usize
+            };
+            let mut w = World::new(1 + next(4));
+            for _ in 0..400 {
+                match next(10) {
+                    0..=3 => w.write(next(16 * PARTS)),
+                    4..=6 => {
+                        let first = next(16);
+                        let last = (first + 1 + next(4)).min(16);
+                        let seen = w.mem.clone();
+                        let now = w.ask_fast(first, last);
+                        w.refresh(first, last, now, &seen);
+                    }
+                    7 => {
+                        let first = next(16);
+                        w.ask_resetting(first, (first + 1 + next(6)).min(16));
+                    }
+                    _ => w.helper(),
+                }
+            }
+        }
     }
 }

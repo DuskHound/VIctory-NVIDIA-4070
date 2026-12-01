@@ -262,6 +262,8 @@ mod facewatch;
 mod watch;
 mod askcost;
 #[cfg(windows)]
+mod askfast;
+#[cfg(windows)]
 mod askline;
 #[cfg(windows)]
 mod texback;
