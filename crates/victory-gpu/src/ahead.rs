@@ -308,6 +308,7 @@ fn fill() {
             let made = host.uav_buffer_now(SIZE);
             card_retry.completed(Instant::now(), made.is_some());
             if let Some(buffer) = made {
+                crate::cardledger::retag(&buffer, crate::cardledger::Kind::AheadStore);
                 CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
             }
         }

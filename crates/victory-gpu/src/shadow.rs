@@ -812,8 +812,11 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
     let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
     let buffer = ahead.or_else(|| host.uav_buffer(size));
-    if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    match &buffer {
+        Some(buffer) => crate::cardledger::retag(buffer, crate::cardledger::Kind::BufferCopy),
+        None => {
+            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        }
     }
     buffer
 }
@@ -1120,8 +1123,11 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let made = host.mapped_card_buffer(size, true);
-    if made.is_none() {
-        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    match &made {
+        Some((buffer, _)) => crate::cardledger::retag(buffer, crate::cardledger::Kind::WindowMapped),
+        None => {
+            WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        }
     }
     made
 }
@@ -1170,8 +1176,11 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    match &buffer {
+        Some(buffer) => crate::cardledger::retag(buffer, crate::cardledger::Kind::Window),
+        None => {
+            WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        }
     }
     buffer
 }
@@ -5315,8 +5324,11 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let made = host.mapped_card_buffer(size, true);
-    if made.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    match &made {
+        Some((buffer, _)) => crate::cardledger::retag(buffer, crate::cardledger::Kind::BufferCopyMapped),
+        None => {
+            CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        }
     }
     made
 }
@@ -10810,8 +10822,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let (staging, data) = CardCpu::allocate(len)?;
     let on_card = if room && take_under(&ARENA_CARD_BYTES, len, arena_card_most()) {
         let made = host.uav_buffer(len);
-        if made.is_none() {
-            ARENA_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+        match &made {
+            Some(buffer) => crate::cardledger::retag(buffer, crate::cardledger::Kind::RtArena),
+            None => {
+                ARENA_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+            }
         }
         made
     } else {

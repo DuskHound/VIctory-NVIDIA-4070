@@ -777,6 +777,19 @@ fn widest_for(bytes: u64, large: u64, small: Option<u64>) -> u64 {
 }
 
 
+/// The texture blocks (both pools) that hold nothing: how many, and their
+/// bytes. For the card ledger's report.
+pub(crate) fn empty_texture_blocks() -> [u64; 2] {
+    let mut empty = [0; 2];
+    for pool in [&TEXTURES, &SMALL] {
+        for block in lock(pool).blocks.iter().flatten().filter(|b| b.held == 0) {
+            empty[0] += 1;
+            empty[1] += block.size;
+        }
+    }
+    empty
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {
@@ -1036,6 +1049,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             if std::ptr::eq(gone.to, &TEXTURES) || std::ptr::eq(gone.to, &SMALL) {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                crate::cardledger::unplace(crate::cardledger::Kind::TextureBlockSpare, crate::cardledger::Kind::TextureBlockUsed, gone.piece.len);
                 counted(gone.piece, gone.small, false);
             }
             lock(gone.to).give(gone.piece, now());
@@ -1354,6 +1368,10 @@ pub(crate) unsafe fn texture(
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "no block of texture memory");
         }
+        if let Some(h) = &heap {
+            // (Whole and spare until textures are placed in it.)
+            crate::cardledger::heap(h, crate::cardledger::Kind::TextureBlockSpare);
+        }
         if let Some(h) = &heap
             && let Err(e) = crate::host::resident_soon(device, h, true)
         {
@@ -1369,6 +1387,7 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
+            crate::cardledger::place(crate::cardledger::Kind::TextureBlockSpare, crate::cardledger::Kind::TextureBlockUsed, piece.len);
             counted(piece, small, true);
             give_back_to(&made, piece, small, pool);
             made_now(&made);
@@ -1498,6 +1517,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             return None;
         }
         let heap = heap?;
+        crate::cardledger::heap(&heap, crate::cardledger::Kind::Shared);
         let waited = crate::host::buffer_resident(device, &heap).and_then(|()| match kind {
             CpuBuffer::Upload => Ok(()),
             CpuBuffer::Shared => crate::host::buffer_mapped(device),

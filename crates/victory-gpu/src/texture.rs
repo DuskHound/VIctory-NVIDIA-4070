@@ -150,6 +150,15 @@ pub(crate) fn trim_spare_linear() {
 /// state, and its pool size (0: not pooled). Its contents are whatever the
 /// last texture left: the card writes every row's own bytes anew.
 fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
+    let taken = linear_buffer_from(host, total);
+    if let Some((buffer, _)) = &taken {
+        crate::cardledger::retag(buffer, crate::cardledger::Kind::Scratch);
+    }
+    taken
+}
+
+/// [`linear_buffer`], before the card ledger is told whose the buffer is now.
+fn linear_buffer_from(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
     let size = total.max(64 << 10).next_power_of_two();
     if size > LINEAR_ITEM_MOST {
         return host.uav_buffer(total).map(|b| (b, 0));
@@ -581,6 +590,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     let Some(buffer) = host.uav_buffer(bytes[0]) else {
                         return false;
                     };
+                    crate::cardledger::retag(&buffer, crate::cardledger::Kind::Scratch);
                     crate::host::name(&buffer, || {
                         format!(
                             "alias copy {}x{} f{} to f{}",
@@ -857,6 +867,7 @@ impl Drop for Staging {
             let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
             if all.1 + gpu.pooled <= LINEAR_POOL_MOST {
                 all.1 += gpu.pooled;
+                crate::cardledger::retag(&gpu.linear, crate::cardledger::Kind::UavPool);
                 all.0.entry(gpu.pooled).or_default().push(SpareLinear(gpu.linear.clone()));
             }
         }
@@ -1331,6 +1342,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         }
     }
     let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
+    crate::cardledger::retag(&buffer, crate::cardledger::Kind::Scratch);
     list.keep(&buffer);
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, view, COPY_DEST);

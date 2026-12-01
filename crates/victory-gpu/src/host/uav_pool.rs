@@ -93,6 +93,15 @@ pub(super) fn uav_bucket_size(size: u64) -> u64 {
 /// [`UAV_SPARE`], falling back to [`Host::uav_buffer`] (`ahead::card_if_ready`
 /// for 64 KiB, then fresh creation).
 pub(super) fn take_uav(host: &Host, size: u64) -> Option<ID3D12Resource> {
+    let taken = take_uav_from(host, size);
+    if let Some(buffer) = &taken {
+        crate::cardledger::retag(buffer, crate::cardledger::Kind::Scratch);
+    }
+    taken
+}
+
+/// [`take_uav`], before the card ledger is told whose the buffer is now.
+fn take_uav_from(host: &Host, size: u64) -> Option<ID3D12Resource> {
     if uav_pool()
         && size <= UAV_SPARE_MAX_ITEM
         && let Some(buffer) = UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
@@ -130,6 +139,7 @@ pub(super) fn give_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
         let mut spare = UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (buffer, size) in buffers {
             let rejected = if pool_on && size <= UAV_SPARE_MAX_ITEM {
+                crate::cardledger::retag(&buffer, crate::cardledger::Kind::UavPool);
                 spare.give(buffer, size, limit)
             } else {
                 Some(buffer)

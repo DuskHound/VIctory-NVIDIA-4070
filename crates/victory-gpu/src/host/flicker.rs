@@ -591,6 +591,9 @@ fn buffer(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FL
             )
             .ok()?;
     }
+    if let Some(made) = &made {
+        crate::cardledger::made(device, made, crate::cardledger::Kind::OtherLocal);
+    }
     made
 }
 

@@ -8684,6 +8684,7 @@ impl Host {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
+                crate::cardledger::retag(&before, crate::cardledger::Kind::BeforeTwin);
                 Some(before)
             }) {
                 whole.push(shadow.clone());
@@ -13283,6 +13284,7 @@ impl HostList {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = uav_pool::take_uav(host()?, uav_pool::CARD_BUDGET_BYTES)?;
         name(&buffer, || "indirect budget".to_owned());
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::Indirect);
         Some(buffer)
     }
 
@@ -13372,6 +13374,7 @@ impl HostList {
         let alloc = uav_pool::uav_bucket_size(prev.saturating_mul(2).max(needed));
         let buffer = uav_pool::take_uav(host()?, alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::Indirect);
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
         if let Some((old_buf, old_cap)) = old {
@@ -13400,6 +13403,7 @@ impl HostList {
                     let size = uav_pool::BATCH_ARGS_BYTES;
                     let made = uav_pool::take_uav(host()?, size)?;
                     name(&made, || format!("indirect batches {size:#x}"));
+                    crate::cardledger::retag(&made, crate::cardledger::Kind::Indirect);
                     made
                 }
             };
@@ -15960,6 +15964,7 @@ impl Host {
             Ok(()) => {
                 if let Some(buffer) = &buffer {
                     crate::residency::placed(buffer, size);
+                    crate::cardledger::made(&self.device, buffer, crate::cardledger::Kind::Shared);
                 }
                 if pooled && let Some(buffer) = &buffer {
                     let full = |pool: &Vec<(u64, ID3D12Resource)>| {
@@ -16072,6 +16077,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::book::made(&buffer, || "an upload buffer".into());
         crate::residency::placed(&buffer, size);
+        crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::Shared);
         Ok((buffer, data.cast()))
     }
 
@@ -16155,6 +16161,9 @@ impl Host {
             Ok(()) => {
                 MADE[0].fetch_add(1, Ordering::Relaxed);
                 MADE[1].fetch_add(size, Ordering::Relaxed);
+                if let Some(b) = &buffer {
+                    crate::cardledger::made(&self.device, b, crate::cardledger::Kind::Shared);
+                }
                 Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
             }
             Err(e) => {
@@ -16726,7 +16735,10 @@ mod present_aside {
                         )
                     };
                     match (done, made) {
-                        (Ok(()), Some(texture)) => self.stand_ins.push(texture),
+                        (Ok(()), Some(texture)) => {
+                            crate::cardledger::made(device, &texture, crate::cardledger::Kind::RenderTarget);
+                            self.stand_ins.push(texture)
+                        }
                         (e, _) => {
                             tracing::warn!(error = ?e.err(), width, height, format = format.0, "no stand-in for the back buffer");
                             self.stand_ins.clear();
@@ -17158,6 +17170,9 @@ impl Meter {
         crate::cardmeter::collect();
         if crate::pagemap::on() {
             crate::pagemap::report(crate::frame::current());
+        }
+        if crate::cardledger::on() && crate::cardledger::due(crate::frame::current()) {
+            crate::cardledger::report(crate::frame::current(), host().and_then(|h| h.video_memory()));
         }
         self.table_slot_frames += 1;
         #[cfg(feature = "diagnostics")]
@@ -17929,6 +17944,7 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    crate::cardledger::swap_chain(&self.device, width, height, format, BUFFERS);
                     tracing::info!(
                         width,
                         height,
@@ -18466,6 +18482,7 @@ impl Host {
                 }
             } };
             no_alt_enter(&swap_chain, hwnd);
+            crate::cardledger::swap_chain(&self.device, width, height, format, BUFFERS);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -19176,6 +19193,7 @@ impl Host {
             Ok(()) => {
                 let buffer = buffer?;
                 crate::residency::placed(&buffer, size);
+                crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::OtherMapped);
                 Some((buffer, data.cast()))
             }
             Err(e) => {
@@ -19264,6 +19282,7 @@ impl Host {
             Ok(()) => {
                 let buffer = buffer?;
                 crate::residency::placed(&buffer, size);
+                crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::OtherMapped);
                 Some((buffer, data.cast()))
             }
             Err(e) => {
@@ -19290,6 +19309,7 @@ impl Host {
         if size == crate::ahead::SIZE
             && let Some(made) = crate::ahead::card_if_ready()
         {
+            crate::cardledger::retag(&made, crate::cardledger::Kind::OtherLocal);
             return Some(made);
         }
         self.uav_buffer_now(size)
@@ -19346,6 +19366,7 @@ impl Host {
             Ok(()) => {
                 if let Some(buffer) = &buffer {
                     crate::residency::placed(buffer, size);
+                    crate::cardledger::made(&self.device, buffer, crate::cardledger::Kind::OtherLocal);
                 }
                 buffer
             }

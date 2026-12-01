@@ -796,6 +796,7 @@ unsafe impl Send for Lease {}
 impl Drop for Lease {
     fn drop(&mut self) {
         let Some(buffer) = self.buffer.take() else { return };
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::RtLeaseSpare);
         let over = match manager() {
             Some(mgr) => mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer),
             None => Some(buffer),
@@ -2110,7 +2111,10 @@ fn create_default_buffer(
             &mut res,
         )?;
     }
-    res.ok_or_else(windows::core::Error::empty)
+    let res = res.ok_or_else(windows::core::Error::empty)?;
+    // (Its caller says what it is for: [`crate::cardledger::retag`].)
+    crate::cardledger::made(device, &res, crate::cardledger::Kind::OtherLocal);
+    Ok(res)
 }
 
 impl HwRtManager {
@@ -2296,12 +2300,14 @@ impl HwRtManager {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         )?;
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
         let scratch = create_default_buffer(
             device,
             info.ScratchDataSizeInBytes.max(256),
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )?;
+        crate::cardledger::retag(&scratch, crate::cardledger::Kind::RtScratch);
         // SAFETY: one-shot build of empty TLAS on a temporary direct queue.
         let gpu_va = unsafe {
             let gpu_va = buffer.GetGPUVirtualAddress();
@@ -2370,6 +2376,7 @@ impl HwRtManager {
                 made
             }
         };
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::RtScratch);
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         list.hold(Box::new(Lease { buffer: Some(buffer.clone()), bucket }));
@@ -2621,6 +2628,7 @@ impl HwRtManager {
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         )
         .ok()?;
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         STATS[14].fetch_add(alloc_size, Ordering::Relaxed);
@@ -2817,6 +2825,7 @@ impl HwRtManager {
                 )
                 .ok()?;
             let buffer = res?;
+            crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::Shared);
             let mut ptr = std::ptr::null_mut();
             buffer.Map(0, None, Some(&mut ptr)).ok()?;
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());

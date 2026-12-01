@@ -1202,7 +1202,9 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
+        let card = card?;
+        crate::cardledger::made(&host.device, &card, crate::cardledger::Kind::OtherLocal);
+        Some(Buffers { format, scale, pitch, uploads, card, turn: 0, fresh: false, used: false })
     }
 
     fn write(&mut self, lines: &[String]) {

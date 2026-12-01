@@ -461,6 +461,7 @@ fn create_tier2_heap(device: &ID3D12Device, size: u64) -> Option<ID3D12Heap> {
         return None;
     }
     let heap = heap?;
+    crate::cardledger::heap(&heap, crate::cardledger::Kind::AliasHeap);
     // Render targets only: kept on the card before textures when it is full.
     crate::host::prioritise_target_heap(device, &heap);
     if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped(device)) {

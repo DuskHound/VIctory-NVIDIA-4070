@@ -1,0 +1,790 @@
+//! Diagnostics: how many bytes of the card's memory this process has
+//! allocated, by what they are for. It only counts and logs; nothing is
+//! decided from it. It is for finding what holds the card's own memory when
+//! the process is over the budget DXGI gives it, so that what is moved off
+//! the card is the right thing.
+//!
+//! Every resource and heap made on the host device is told here where it is
+//! made ([`made`], [`heap`]), with a kind. The ledger hangs an object of its
+//! own on the resource (private data, as `crate::pool` and `crate::book`
+//! do), which the resource releases when it really goes: after the last
+//! reference, also one a queue of retired resources held. So what is added
+//! is taken away once, whoever lets the resource go. A resource that changes
+//! hands (a buffer made ahead that becomes a title buffer's copy, a scratch
+//! piece that goes back to its pool) is told again with [`retag`].
+//!
+//! A committed resource counts with the size the host says it takes
+//! (`GetResourceAllocationInfo`: a buffer of 256 bytes is 64 KiB). A heap
+//! counts whole; the textures placed in a texture block move its bytes from
+//! spare to used ([`place`], [`unplace`]). Memory the CPU maps that is not
+//! the card's own (upload, read-back, shared buffers) is counted as
+//! [`Kind::Shared`], beside the sum, for comparison with DXGI's other figure.
+//!
+//! Not counted, and so in "unaccounted": what the driver holds for itself
+//! (pipelines, shaders, descriptor heaps, command allocators, page tables),
+//! what DLSS and Streamline make inside their own libraries, and resources
+//! of creation sites that are not told here.
+//!
+//! Off by default; `VICTORY_CARD_LEDGER=1` turns it on. Every call returns
+//! at once when it is off. [`report`], called once a frame, logs the kinds
+//! every 600 frames.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+
+/// What bytes of the card are for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Kind {
+    /// A title buffer's copy on the card (`crate::shadow`'s `card_room_for`).
+    BufferCopy,
+    /// The hashes of a copy's pieces from before shaders wrote it.
+    BeforeTwin,
+    /// A window outside buffers, in the card's own memory.
+    Window,
+    /// A window in card memory the CPU maps (`GPU_UPLOAD`).
+    WindowMapped,
+    /// A title buffer's copy in card memory the CPU maps.
+    BufferCopyMapped,
+    /// A ray-tracing arena named by address.
+    RtArena,
+    /// Buffers made ahead and not yet taken (`crate::ahead`, `host::reserve`).
+    AheadStore,
+    /// The pieces of texture blocks that textures hold.
+    TextureBlockUsed,
+    /// Texture blocks with nothing in them, kept. (Between reports it holds
+    /// every byte of the blocks that no texture holds; [`report`] takes the
+    /// slack of the other blocks out of it.)
+    TextureBlockSpare,
+    /// What no texture holds in texture blocks that are not empty: free
+    /// ranges and pieces that rest. Told by [`report`] only.
+    TextureBlockSlack,
+    /// A title-filled texture with memory of its own.
+    TextureCommitted,
+    RenderTarget,
+    DepthTarget,
+    /// A texture shaders write that is no target.
+    UavTexture,
+    /// The colour twin of a depth texture, and the buffer it is copied through.
+    TwinTexture,
+    /// The heaps reserved textures get their tiles from (`crate::tiles`).
+    TiledTexture,
+    /// The heaps aliased targets get their tiles from (`crate::alias_rt`).
+    AliasHeap,
+    /// Acceleration structures of hardware ray tracing.
+    AccelStructure,
+    /// Scratch, instance and sanitised-copy pieces that a list holds.
+    RtScratch,
+    /// Such pieces given back and kept (`hwrt::LeasePool`).
+    RtLeaseSpare,
+    /// Scratch buffers shaders write that a list or a pass holds.
+    Scratch,
+    /// Such buffers given back and kept (`host::uav_pool`, the linear spares).
+    UavPool,
+    /// Buffers of indirect arguments.
+    Indirect,
+    /// The swap chain's back buffers and their stand-ins.
+    SwapChain,
+    /// What another library made on the device, where it says how much.
+    External,
+    /// Card memory the CPU maps that no caller named.
+    OtherMapped,
+    /// The card's own memory that no caller named.
+    OtherLocal,
+    /// Not the card's own: memory of the PC the card shares.
+    Shared,
+}
+
+const KINDS: usize = 28;
+
+const NAMES: [(Kind, &str); KINDS] = [
+    (Kind::BufferCopy, "buffer-copy"),
+    (Kind::BeforeTwin, "before-twin"),
+    (Kind::Window, "window"),
+    (Kind::WindowMapped, "window-mapped"),
+    (Kind::BufferCopyMapped, "copy-mapped"),
+    (Kind::RtArena, "rt-arena"),
+    (Kind::AheadStore, "ahead-store"),
+    (Kind::TextureBlockUsed, "tex-block-used"),
+    (Kind::TextureBlockSpare, "tex-block-spare"),
+    (Kind::TextureBlockSlack, "tex-block-slack"),
+    (Kind::TextureCommitted, "tex-committed"),
+    (Kind::RenderTarget, "render-target"),
+    (Kind::DepthTarget, "depth-target"),
+    (Kind::UavTexture, "uav-texture"),
+    (Kind::TwinTexture, "twin-texture"),
+    (Kind::TiledTexture, "tiled-heaps"),
+    (Kind::AliasHeap, "alias-heaps"),
+    (Kind::AccelStructure, "accel"),
+    (Kind::RtScratch, "rt-scratch"),
+    (Kind::RtLeaseSpare, "rt-lease-spare"),
+    (Kind::Scratch, "scratch"),
+    (Kind::UavPool, "uav-pool"),
+    (Kind::Indirect, "indirect"),
+    (Kind::SwapChain, "swap-chain"),
+    (Kind::External, "external"),
+    (Kind::OtherMapped, "other-mapped"),
+    (Kind::OtherLocal, "other-local"),
+    (Kind::Shared, "shared"),
+];
+
+/// Frames between two reports.
+const EVERY: u64 = 600;
+/// A log line stays under this many characters.
+const LINE: usize = 400;
+
+/// One kind's figures.
+struct Row {
+    /// Bytes and resources alive now.
+    live: AtomicU64,
+    count: AtomicU64,
+    /// Bytes ever made and ever freed.
+    made: AtomicU64,
+    freed: AtomicU64,
+}
+
+struct Ledger {
+    rows: [Row; KINDS],
+    /// The frame of the last report (`u64::MAX`: none yet).
+    reported: AtomicU64,
+}
+
+/// A kind's figures at one moment: live bytes, live count, made, freed.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Sample {
+    pub(crate) live: u64,
+    pub(crate) count: u64,
+    pub(crate) made: u64,
+    pub(crate) freed: u64,
+}
+
+/// Takes `n` from a figure, not below zero should something be taken that
+/// was never added.
+fn take(from: &AtomicU64, n: u64) {
+    let _ = from.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
+}
+
+impl Ledger {
+    const fn new() -> Ledger {
+        Ledger {
+            rows: [const { Row { live: AtomicU64::new(0), count: AtomicU64::new(0), made: AtomicU64::new(0), freed: AtomicU64::new(0) } };
+                KINDS],
+            reported: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn add(&self, kind: Kind, bytes: u64) {
+        let row = &self.rows[kind as usize];
+        row.live.fetch_add(bytes, Relaxed);
+        row.count.fetch_add(1, Relaxed);
+        row.made.fetch_add(bytes, Relaxed);
+    }
+
+    fn sub(&self, kind: Kind, bytes: u64) {
+        let row = &self.rows[kind as usize];
+        take(&row.live, bytes);
+        take(&row.count, 1);
+        row.freed.fetch_add(bytes, Relaxed);
+    }
+
+    /// One resource of `bytes` is of kind `to` from now on.
+    fn moved(&self, from: Kind, to: Kind, bytes: u64) {
+        if from != to {
+            self.sub(from, bytes);
+            self.add(to, bytes);
+        }
+    }
+
+    /// `bytes` of a block counted as `spare` are held by one more resource
+    /// of kind `used`. The block stays one resource of `spare`.
+    fn place(&self, spare: Kind, used: Kind, bytes: u64) {
+        take(&self.rows[spare as usize].live, bytes);
+        let row = &self.rows[used as usize];
+        row.live.fetch_add(bytes, Relaxed);
+        row.count.fetch_add(1, Relaxed);
+        row.made.fetch_add(bytes, Relaxed);
+    }
+
+    /// The other way: the resource is gone, its bytes are the block's again.
+    fn unplace(&self, spare: Kind, used: Kind, bytes: u64) {
+        let row = &self.rows[used as usize];
+        take(&row.live, bytes);
+        take(&row.count, 1);
+        row.freed.fetch_add(bytes, Relaxed);
+        self.rows[spare as usize].live.fetch_add(bytes, Relaxed);
+    }
+
+    /// A kind that is one figure, told whole each time it changes.
+    fn set(&self, kind: Kind, bytes: u64, count: u64) {
+        let row = &self.rows[kind as usize];
+        let before = row.live.swap(bytes, Relaxed);
+        row.count.store(count, Relaxed);
+        row.made.fetch_add(bytes.saturating_sub(before), Relaxed);
+        row.freed.fetch_add(before.saturating_sub(bytes), Relaxed);
+    }
+
+    fn samples(&self) -> [Sample; KINDS] {
+        std::array::from_fn(|i| {
+            let row = &self.rows[i];
+            Sample { live: row.live.load(Relaxed), count: row.count.load(Relaxed), made: row.made.load(Relaxed), freed: row.freed.load(Relaxed) }
+        })
+    }
+}
+
+static LEDGER: Ledger = Ledger::new();
+
+/// Whether the ledger is kept (`VICTORY_CARD_LEDGER=1`).
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_CARD_LEDGER").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("card ledger: the card's memory this process allocates is counted by kind, a report every 600 frames (VICTORY_CARD_LEDGER=1)");
+        }
+        on
+    })
+}
+
+/// One resource of `bytes` of kind `kind` was made. (For what has no object of
+/// the host to hang the count on; nothing needs it yet.)
+#[allow(dead_code)]
+pub(crate) fn add(kind: Kind, bytes: u64) {
+    if on() {
+        LEDGER.add(kind, bytes);
+    }
+}
+
+/// One resource of `bytes` of kind `kind` is gone. (For what has no object of
+/// the host to hang the count on; nothing needs it yet.)
+#[allow(dead_code)]
+pub(crate) fn sub(kind: Kind, bytes: u64) {
+    if on() {
+        LEDGER.sub(kind, bytes);
+    }
+}
+
+/// A resource cut from a pooled block took `bytes` of it: they move from
+/// the block's kind `spare` to `used`.
+pub(crate) fn place(spare: Kind, used: Kind, bytes: u64) {
+    if on() {
+        LEDGER.place(spare, used, bytes);
+    }
+}
+
+/// The resource is gone and its `bytes` are the block's again.
+pub(crate) fn unplace(spare: Kind, used: Kind, bytes: u64) {
+    if on() {
+        LEDGER.unplace(spare, used, bytes);
+    }
+}
+
+/// A kind that is one figure (the swap chain): `count` resources of `bytes`
+/// in all, replacing what was told before.
+pub(crate) fn set(kind: Kind, bytes: u64, count: u64) {
+    if on() {
+        LEDGER.set(kind, bytes, count);
+    }
+}
+
+/// Bytes counted while it lives: they are taken from its kind when it is
+/// dropped. The kind may change meanwhile ([`Held::retag`]).
+pub(crate) struct Held {
+    kind: AtomicU8,
+    bytes: u64,
+}
+
+impl Held {
+    /// Counts `bytes` as `kind` in the process's ledger, on or off: callers
+    /// ask [`on`] first.
+    fn new(kind: Kind, bytes: u64) -> Held {
+        LEDGER.add(kind, bytes);
+        Held { kind: AtomicU8::new(kind as u8), bytes }
+    }
+
+    fn kind(&self) -> Kind {
+        NAMES[usize::from(self.kind.load(Relaxed)).min(KINDS - 1)].0
+    }
+
+    fn retag(&self, to: Kind) {
+        let from = NAMES[usize::from(self.kind.swap(to as u8, Relaxed)).min(KINDS - 1)].0;
+        LEDGER.moved(from, to, self.bytes);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        LEDGER.sub(self.kind(), self.bytes);
+    }
+}
+
+#[cfg(windows)]
+mod object {
+    use super::{Held, Kind, on};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::{GUID, HRESULT, IUnknown, Interface};
+
+    /// The private data a counted resource or heap holds ([`Notice`]).
+    const KEY: GUID = GUID::from_u128(0x8a3e51c7_2d94_4f0b_b6a1_3c5d9e7f1042);
+
+    /// An object the resource holds and releases when it goes: its bytes
+    /// leave the ledger then.
+    #[repr(C)]
+    struct Notice {
+        methods: &'static [*const (); 3],
+        references: AtomicU32,
+        held: Held,
+    }
+
+    struct Methods([*const (); 3]);
+    // SAFETY: function addresses only.
+    unsafe impl Sync for Methods {}
+    static NOTICE: Methods = Methods([query as *const (), add_ref as *const (), release as *const ()]);
+
+    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        // SAFETY: COM's arguments.
+        unsafe {
+            if out.is_null() {
+                return HRESULT(0x8000_4003_u32 as i32);
+            }
+            if iid.as_ref().is_some_and(|iid| *iid == IUnknown::IID) {
+                add_ref(this);
+                *out = this;
+                return HRESULT(0);
+            }
+            *out = std::ptr::null_mut();
+        }
+        HRESULT(0x8000_4002_u32 as i32)
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: one of ours, alive while a reference to it is.
+        unsafe { (*this.cast::<Notice>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        // SAFETY: as above; the last reference frees the box it was made as,
+        // and with it the bytes it held in the ledger.
+        unsafe {
+            let left = (*this.cast::<Notice>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
+            if left == 0 {
+                drop(Box::from_raw(this.cast::<Notice>()));
+            }
+            left
+        }
+    }
+
+    /// Counts `bytes` as `kind` until `object` goes. An object counted
+    /// before is counted anew (the host releases the notice it held).
+    fn hang(object: &ID3D12Object, kind: Kind, bytes: u64) {
+        let notice = Box::into_raw(Box::new(Notice { methods: &NOTICE.0, references: AtomicU32::new(1), held: Held::new(kind, bytes) }));
+        // SAFETY: a COM object of ours with one reference, which this drops
+        // at the end; the object takes its own. Refused, the drop takes the
+        // bytes out again.
+        unsafe {
+            let notice = IUnknown::from_raw(notice.cast());
+            let _ = object.SetPrivateDataInterface(&KEY, &notice);
+        }
+    }
+
+    /// The kinds of card memory the CPU maps.
+    fn mapped(kind: Kind) -> bool {
+        matches!(kind, Kind::WindowMapped | Kind::BufferCopyMapped | Kind::OtherMapped)
+    }
+
+    /// Where a resource of heap properties `heap` is counted when its caller
+    /// says `kind`: memory of the PC is [`Kind::Shared`] whatever the caller
+    /// says, and card memory the CPU maps is never one of the card-only kinds.
+    pub(super) fn kind_in(heap: &D3D12_HEAP_PROPERTIES, kind: Kind) -> Kind {
+        match heap.Type {
+            D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK => Kind::Shared,
+            D3D12_HEAP_TYPE_CUSTOM if heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 => Kind::Shared,
+            D3D12_HEAP_TYPE_GPU_UPLOAD if !mapped(kind) => Kind::OtherMapped,
+            _ => kind,
+        }
+    }
+
+    /// A committed resource was made on `device`: it is counted as `kind`
+    /// (or as its heap type says, [`kind_in`]) with the bytes the host says
+    /// a resource of its description takes, until it goes.
+    pub(crate) fn made(device: &ID3D12Device, resource: &ID3D12Resource, kind: Kind) {
+        if !on() {
+            return;
+        }
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: plain queries of a live resource and the device; the out
+        // pointer is ours.
+        let (heap, bytes) = unsafe {
+            // (Refused for a reserved resource, which has no memory of its own.)
+            if resource.GetHeapProperties(Some(&mut heap), None).is_err() {
+                return;
+            }
+            let desc = resource.GetDesc();
+            let info = device.GetResourceAllocationInfo(0, &[desc]);
+            let width = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { desc.Width } else { 0 };
+            (heap, if info.SizeInBytes == u64::MAX { width } else { info.SizeInBytes })
+        };
+        let Ok(object) = resource.cast::<ID3D12Object>() else { return };
+        hang(&object, kind_in(&heap, kind), bytes);
+    }
+
+    /// A heap was made: it is counted whole as `kind` (or as its type says)
+    /// until it goes.
+    pub(crate) fn heap(heap: &ID3D12Heap, kind: Kind) {
+        if !on() {
+            return;
+        }
+        // SAFETY: a plain query of a live heap.
+        let desc = unsafe { heap.GetDesc() };
+        let Ok(object) = heap.cast::<ID3D12Object>() else { return };
+        hang(&object, kind_in(&desc.Properties, kind), desc.SizeInBytes);
+    }
+
+    /// A resource or heap counted before is of kind `kind` from now on.
+    /// Nothing happens to one that was never counted, or that is counted as
+    /// shared or as mapped card memory (its heap type decided that).
+    pub(crate) fn retag(object: &impl Interface, kind: Kind) {
+        if !on() {
+            return;
+        }
+        let Ok(object) = object.cast::<ID3D12Object>() else { return };
+        let mut size = std::mem::size_of::<*mut c_void>() as u32;
+        let mut unknown: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the private data under `KEY` is only ever a `Notice` of
+        // ours ([`hang`]); the host hands the interface back with a
+        // reference added, which `release` takes away again. The object
+        // keeps its own reference throughout.
+        unsafe {
+            if object.GetPrivateData(&KEY, &mut size, Some((&raw mut unknown).cast())).is_err() || unknown.is_null() {
+                return;
+            }
+            let held = &(*unknown.cast::<Notice>()).held;
+            let now = held.kind();
+            if now != Kind::Shared && mapped(now) == mapped(kind) {
+                held.retag(kind);
+            }
+            release(unknown);
+        }
+    }
+
+    /// The swap chain has `buffers` back buffers of this size and format:
+    /// counted as what a render target of that description takes, each.
+    /// (What a frame-generation proxy keeps beside them is not known here.)
+    pub(crate) fn swap_chain(device: &ID3D12Device, width: u32, height: u32, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, buffers: u32) {
+        if !on() {
+            return;
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        // SAFETY: a plain query.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+        if info.SizeInBytes != u64::MAX {
+            super::set(Kind::SwapChain, info.SizeInBytes * u64::from(buffers), u64::from(buffers));
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use object::{heap, made, retag, swap_chain};
+
+/// Whether [`report`] would log in frame `frame`: asked before the caller
+/// asks DXGI for the memory figures.
+pub(crate) fn due(frame: u64) -> bool {
+    if !on() {
+        return false;
+    }
+    let last = LEDGER.reported.load(Relaxed);
+    last == u64::MAX || frame >= last.saturating_add(EVERY)
+}
+
+/// Once a frame: every 600 frames the kinds go to the log, largest first,
+/// with their sum and, beside it, what DXGI says the process uses.
+/// `memory`: the local budget, local use, shared budget and shared use, as
+/// `Host::video_memory` returns them.
+pub(crate) fn report(frame: u64, memory: Option<[u64; 4]>) {
+    if !on() {
+        return;
+    }
+    let last = LEDGER.reported.load(Relaxed);
+    if last == u64::MAX {
+        // The first call only notes where the count of frames starts.
+        let _ = LEDGER.reported.compare_exchange(u64::MAX, frame, Relaxed, Relaxed);
+        return;
+    }
+    if frame < last.saturating_add(EVERY) || LEDGER.reported.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let mut samples = LEDGER.samples();
+    #[cfg(windows)]
+    split_spare(&mut samples, crate::pool::empty_texture_blocks());
+    for line in lines(frame, &samples, memory) {
+        tracing::info!("{line}");
+    }
+}
+
+/// Takes the slack out of the spare texture blocks' figure: of the bytes no
+/// texture holds, those of `empty` (blocks, bytes) stay spare, the rest is
+/// slack of blocks that hold something.
+fn split_spare(samples: &mut [Sample; KINDS], empty: [u64; 2]) {
+    let spare = samples[Kind::TextureBlockSpare as usize];
+    let kept = empty[1].min(spare.live);
+    samples[Kind::TextureBlockSlack as usize] =
+        Sample { live: spare.live - kept, count: spare.count.saturating_sub(empty[0]), made: 0, freed: 0 };
+    samples[Kind::TextureBlockSpare as usize] = Sample { live: kept, count: empty[0].min(spare.count), ..spare };
+}
+
+/// The sum of the card's own kinds (every kind but [`Kind::Shared`]).
+fn local(samples: &[Sample; KINDS]) -> u64 {
+    NAMES.iter().filter(|(kind, _)| *kind != Kind::Shared).map(|(kind, _)| samples[*kind as usize].live).sum()
+}
+
+fn mb(bytes: u64) -> u64 {
+    (bytes + (1 << 19)) >> 20
+}
+
+/// The report: the sums beside DXGI's figures, then the kinds that hold
+/// something as "name MB (count)", largest first. Each line is under
+/// [`LINE`] characters; kinds that do not fit in two lines are told as how
+/// many more there are and what they hold together.
+fn lines(frame: u64, samples: &[Sample; KINDS], memory: Option<[u64; 4]>) -> Vec<String> {
+    let sum = local(samples);
+    let shared = samples[Kind::Shared as usize];
+    let (made, freed) = samples.iter().fold((0, 0), |(m, f), s| (m + s.made, f + s.freed));
+    let dxgi = match memory {
+        Some([budget, used, _, shared_used]) => {
+            let unaccounted = i128::from(used) - i128::from(sum);
+            let sign = if unaccounted < 0 { "-" } else { "" };
+            format!(
+                "DXGI local used {} of budget {} MB, unaccounted = used - sum = {sign}{} MB; shared: ours {} MB ({}), DXGI used {} MB",
+                mb(used),
+                mb(budget),
+                mb(unaccounted.unsigned_abs() as u64),
+                mb(shared.live),
+                shared.count,
+                mb(shared_used)
+            )
+        }
+        None => format!("DXGI gave no figures; shared: ours {} MB ({})", mb(shared.live), shared.count),
+    };
+    let mut out = vec![format!(
+        "card ledger, frame {frame}: sum {} MB on the card; {dxgi}; made {} MB, freed {} MB since the start",
+        mb(sum),
+        mb(made),
+        mb(freed)
+    )];
+    let mut kinds: Vec<(&str, Sample)> =
+        NAMES.iter().filter(|(kind, _)| *kind != Kind::Shared).map(|&(kind, name)| (name, samples[kind as usize])).filter(|(_, s)| s.live > 0 || s.count > 0).collect();
+    kinds.sort_by(|a, b| b.1.live.cmp(&a.1.live).then(a.0.cmp(b.0)));
+    // (Room is left at the end of a line for the words that say what did not fit.)
+    const TAIL: usize = 40;
+    let mut at = 0;
+    for head in ["card ledger kinds, MB (count):", "card ledger kinds, the rest:"] {
+        if at == kinds.len() {
+            break;
+        }
+        let mut line = String::from(head);
+        while let Some((name, s)) = kinds.get(at) {
+            let item = format!(" {name} {} ({}),", mb(s.live), s.count);
+            if line.len() + item.len() + TAIL >= LINE {
+                break;
+            }
+            line.push_str(&item);
+            at += 1;
+        }
+        line.pop();
+        out.push(line);
+    }
+    if at < kinds.len() {
+        let rest: u64 = kinds[at..].iter().map(|(_, s)| s.live).sum();
+        let line = out.last_mut().expect("a line of kinds");
+        line.push_str(&format!(", and {} more with {} MB", kinds.len() - at, mb(rest)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn names_are_in_the_order_of_the_kinds() {
+        for (i, (kind, name)) in NAMES.iter().enumerate() {
+            assert_eq!(*kind as usize, i, "{name}");
+        }
+    }
+
+    #[test]
+    fn bytes_made_and_freed_add_up() {
+        let l = Ledger::new();
+        l.add(Kind::BufferCopy, 3 * MIB);
+        l.add(Kind::BufferCopy, 5 * MIB);
+        l.sub(Kind::BufferCopy, 3 * MIB);
+        assert_eq!(l.samples()[Kind::BufferCopy as usize], Sample { live: 5 * MIB, count: 1, made: 8 * MIB, freed: 3 * MIB });
+        // Taken without being added: nothing goes below zero.
+        l.sub(Kind::Window, MIB);
+        assert_eq!(l.samples()[Kind::Window as usize], Sample { live: 0, count: 0, made: 0, freed: MIB });
+    }
+
+    #[test]
+    fn a_resource_that_changes_hands_is_counted_once() {
+        let l = Ledger::new();
+        l.add(Kind::AheadStore, 65536);
+        l.moved(Kind::AheadStore, Kind::BufferCopy, 65536);
+        l.moved(Kind::BufferCopy, Kind::BufferCopy, 65536);
+        let s = l.samples();
+        assert_eq!((s[Kind::AheadStore as usize].live, s[Kind::AheadStore as usize].count), (0, 0));
+        assert_eq!(s[Kind::BufferCopy as usize], Sample { live: 65536, count: 1, made: 65536, freed: 0 });
+        assert_eq!(local(&s), 65536);
+    }
+
+    #[test]
+    fn pieces_move_between_spare_and_used_and_the_block_stays_whole() {
+        let l = Ledger::new();
+        let (spare, used) = (Kind::TextureBlockSpare, Kind::TextureBlockUsed);
+        l.add(spare, 64 * MIB);
+        l.place(spare, used, 4 * MIB);
+        l.place(spare, used, 8 * MIB);
+        let s = l.samples();
+        assert_eq!((s[spare as usize].live, s[spare as usize].count), (52 * MIB, 1));
+        assert_eq!((s[used as usize].live, s[used as usize].count), (12 * MIB, 2));
+        assert_eq!(local(&s), 64 * MIB);
+        l.unplace(spare, used, 4 * MIB);
+        l.unplace(spare, used, 8 * MIB);
+        l.sub(spare, 64 * MIB);
+        let s = l.samples();
+        assert_eq!(local(&s), 0);
+        assert_eq!(s[used as usize], Sample { live: 0, count: 0, made: 12 * MIB, freed: 12 * MIB });
+    }
+
+    #[test]
+    fn the_report_tells_empty_blocks_from_slack() {
+        let l = Ledger::new();
+        let (spare, used) = (Kind::TextureBlockSpare, Kind::TextureBlockUsed);
+        for _ in 0..3 {
+            l.add(spare, 64 * MIB);
+        }
+        l.place(spare, used, 40 * MIB);
+        let mut s = l.samples();
+        // One block holds the texture; two are empty.
+        split_spare(&mut s, [2, 128 * MIB]);
+        assert_eq!((s[spare as usize].live, s[spare as usize].count), (128 * MIB, 2));
+        assert_eq!((s[Kind::TextureBlockSlack as usize].live, s[Kind::TextureBlockSlack as usize].count), (24 * MIB, 1));
+        assert_eq!(local(&s), 192 * MIB);
+        // The pools said more than the ledger holds (a block made between
+        // the two looks): the sum is still the ledger's.
+        let mut s = l.samples();
+        split_spare(&mut s, [9, 900 * MIB]);
+        assert_eq!(local(&s), 192 * MIB);
+        assert_eq!(s[Kind::TextureBlockSlack as usize].live, 0);
+    }
+
+    #[test]
+    fn a_kind_told_whole_replaces_what_it_was() {
+        let l = Ledger::new();
+        l.set(Kind::SwapChain, 90 * MIB, 3);
+        l.set(Kind::SwapChain, 40 * MIB, 3);
+        assert_eq!(l.samples()[Kind::SwapChain as usize], Sample { live: 40 * MIB, count: 3, made: 90 * MIB, freed: 50 * MIB });
+    }
+
+    #[test]
+    fn held_bytes_leave_with_their_holder_under_the_kind_they_have_then() {
+        // (The process's ledger, which nothing else writes in tests: the
+        // switch is off. This test alone uses these two kinds.)
+        let before = LEDGER.samples();
+        let held = Held::new(Kind::External, 7 * MIB);
+        held.retag(Kind::Indirect);
+        let now = LEDGER.samples();
+        assert_eq!(now[Kind::External as usize].live, before[Kind::External as usize].live);
+        assert_eq!(now[Kind::Indirect as usize].live, before[Kind::Indirect as usize].live + 7 * MIB);
+        drop(held);
+        let now = LEDGER.samples();
+        assert_eq!(now[Kind::Indirect as usize].live, before[Kind::Indirect as usize].live);
+        assert_eq!(now[Kind::Indirect as usize].count, before[Kind::Indirect as usize].count);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_heap_type_decides_between_card_and_shared() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let of = |kind: D3D12_HEAP_TYPE| D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+        assert_eq!(object::kind_in(&of(D3D12_HEAP_TYPE_DEFAULT), Kind::BufferCopy), Kind::BufferCopy);
+        assert_eq!(object::kind_in(&of(D3D12_HEAP_TYPE_UPLOAD), Kind::BufferCopy), Kind::Shared);
+        assert_eq!(object::kind_in(&of(D3D12_HEAP_TYPE_READBACK), Kind::OtherLocal), Kind::Shared);
+        assert_eq!(object::kind_in(&of(D3D12_HEAP_TYPE_GPU_UPLOAD), Kind::OtherLocal), Kind::OtherMapped);
+        assert_eq!(object::kind_in(&of(D3D12_HEAP_TYPE_GPU_UPLOAD), Kind::WindowMapped), Kind::WindowMapped);
+        assert_eq!(object::kind_in(&of(D3D12_HEAP_TYPE_GPU_UPLOAD), Kind::BufferCopyMapped), Kind::BufferCopyMapped);
+        let l0 = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        assert_eq!(object::kind_in(&l0, Kind::RtArena), Kind::Shared);
+    }
+
+    #[test]
+    fn the_lines_give_the_sum_dxgi_and_the_difference() {
+        let l = Ledger::new();
+        l.add(Kind::TextureBlockUsed, 3000 * MIB);
+        l.add(Kind::BufferCopy, 1000 * MIB);
+        l.add(Kind::BufferCopy, 24 * MIB);
+        l.add(Kind::AccelStructure, 400 * MIB);
+        l.add(Kind::Shared, 2000 * MIB);
+        let out = lines(1200, &l.samples(), Some([11_200 * MIB, 12_800 * MIB, 16_000 * MIB, 2_500 * MIB]));
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0],
+            "card ledger, frame 1200: sum 4424 MB on the card; DXGI local used 12800 of budget 11200 MB, unaccounted = used - sum = 8376 MB; \
+             shared: ours 2000 MB (1), DXGI used 2500 MB; made 6424 MB, freed 0 MB since the start"
+        );
+        // Largest first, shared not among them, kinds with nothing left out.
+        assert_eq!(out[1], "card ledger kinds, MB (count): tex-block-used 3000 (1), buffer-copy 1024 (2), accel 400 (1)");
+        // More counted than DXGI says: the difference is negative.
+        let out = lines(1800, &l.samples(), Some([11_200 * MIB, 4_000 * MIB, 0, 0]));
+        assert!(out[0].contains("unaccounted = used - sum = -424 MB"), "{}", out[0]);
+        let out = lines(1800, &l.samples(), None);
+        assert!(out[0].contains("DXGI gave no figures"), "{}", out[0]);
+    }
+
+    #[test]
+    fn every_line_is_under_400_characters_with_every_kind_at_its_widest() {
+        let l = Ledger::new();
+        for (i, (kind, _)) in NAMES.iter().enumerate() {
+            for _ in 0..3 {
+                l.add(*kind, (90_000 + i as u64) * MIB);
+            }
+            l.set(*kind, (90_000 + i as u64) * MIB, 1_234_567);
+        }
+        let big = 99_999 * MIB;
+        let out = lines(u64::from(u32::MAX), &l.samples(), Some([big, big, big, big]));
+        assert!((2..=3).contains(&out.len()), "{out:?}");
+        for line in &out {
+            assert!(line.len() < LINE, "{} characters: {line}", line.len());
+        }
+        // What did not fit is told as a count and a sum, so the kinds named
+        // and the rest add up to the sum of the first line.
+        let last = out.last().unwrap();
+        assert!(last.contains(" more with "), "{last}");
+        let named = out[1..].iter().map(|line| line.matches(" (1234567)").count()).sum::<usize>();
+        let more: usize = last.rsplit(", and ").next().unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert_eq!(named + more, KINDS - 1);
+    }
+
+    #[test]
+    fn nothing_counted_is_one_line() {
+        let out = lines(600, &Ledger::new().samples(), None);
+        assert_eq!(out, ["card ledger, frame 600: sum 0 MB on the card; DXGI gave no figures; shared: ours 0 MB (0); made 0 MB, freed 0 MB since the start"]);
+    }
+}

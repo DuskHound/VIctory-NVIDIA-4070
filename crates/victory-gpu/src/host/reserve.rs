@@ -370,6 +370,7 @@ fn step(host: &Host, retry: &mut [Option<Instant>; LANES.len()]) -> bool {
         let kept = match kind {
             Kind::Card => host.uav_buffer_now(size).map(|card| {
                 name(&card, || "a card buffer made ahead".into());
+                crate::cardledger::retag(&card, crate::cardledger::Kind::AheadStore);
                 let back = CARDS.lock().unwrap_or_else(|e| e.into_inner()).give(card);
                 back.is_none()
             }),

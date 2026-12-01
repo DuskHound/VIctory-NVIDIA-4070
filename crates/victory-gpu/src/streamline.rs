@@ -3470,7 +3470,9 @@ fn texture(
     unsafe {
         device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATES(state as i32), None, &mut made)?
     };
-    made.ok_or_else(windows::core::Error::empty)
+    let made = made.ok_or_else(windows::core::Error::empty)?;
+    crate::cardledger::made(device, &made, crate::cardledger::Kind::OtherLocal);
+    Ok(made)
 }
 
 /// The end of the DLSS line for the upscalings recorded with the card's

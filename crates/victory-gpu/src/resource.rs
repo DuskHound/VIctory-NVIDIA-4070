@@ -574,6 +574,7 @@ fn twin_texture(
         return None;
     };
     let _ = crate::host::resident_soon(&host.device, &texture, false);
+    crate::cardledger::made(&host.device, &texture, crate::cardledger::Kind::TwinTexture);
     crate::host::hot(&host.device, &texture);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
@@ -603,6 +604,7 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::TwinTexture);
         Some(buffer)
     } else {
         None
@@ -636,6 +638,7 @@ fn twin_texture(
         }
         texture.map(|texture| {
             let _ = crate::host::resident_soon(&host.device, &texture, false);
+            crate::cardledger::made(&host.device, &texture, crate::cardledger::Kind::TwinTexture);
             crate::host::hot(&host.device, &texture);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
@@ -5754,6 +5757,20 @@ fn try_host_texture(
         return Err(e);
     }
     if let Some(t) = &texture {
+        if !reserved && crate::cardledger::on() {
+            // (A reserved texture has no memory of its own: its tiles are
+            // counted with the heaps they come from.)
+            let kind = if d.flags & DEPTH != 0 {
+                crate::cardledger::Kind::DepthTarget
+            } else if d.flags & TARGET != 0 {
+                crate::cardledger::Kind::RenderTarget
+            } else if d.flags & UNORDERED != 0 {
+                crate::cardledger::Kind::UavTexture
+            } else {
+                crate::cardledger::Kind::TextureCommitted
+            };
+            crate::cardledger::made(&host.device, t, kind);
+        }
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
