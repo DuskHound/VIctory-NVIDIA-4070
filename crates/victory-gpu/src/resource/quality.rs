@@ -38,6 +38,10 @@
 //! handle one slice only, and a cube's view is not remapped (`from_base`
 //! knows 2D and 2D-array views): a cut there would show other texels.
 //!
+//! Screen art (loading-screen illustrations, menu, HUD and map images) is
+//! kept whole whatever the setting ([`screen_art`]): a side that is not a
+//! power of two, or uncompressed 8-bit colour.
+//!
 //! Whether a texture is cut is decided at its first copy and kept for the
 //! run ([`super::Hosted::cut`]); every copy of it (a view asking for more
 //! levels, park moves, residency) is made cut, the first one included.
@@ -160,7 +164,38 @@ pub(super) fn why_not_desc(desc: &ResourceDesc, q: Quality, from: u32) -> Result
     if cut <= from {
         return Err(Why::CannotBeginLower);
     }
+    // (Asked last: counted only for a texture the setting would cut.)
+    screen_art(desc)?;
     Ok(cut)
+}
+
+/// Whether a texture described by `desc` looks like screen art (loading
+/// screen illustrations, menu, HUD and map images) rather than world art,
+/// kept whole whatever the setting:
+/// - a side of its top level that is not a power of two (art made for the
+///   screen: 1920x1080, 3840x2160, 2048x1152). World textures are powers of
+///   two on both sides (their levels halve down to 1x1);
+/// - uncompressed 8-bit colour (RGBA8/BGRA8 and their sRGB, typeless and
+///   integer forms): interface art is kept uncompressed (block compression
+///   smears its edges and text), world colour is block-compressed.
+///
+/// Both err on the side of full resolution: a world texture that matches
+/// is merely not made smaller.
+pub(super) fn screen_art(desc: &ResourceDesc) -> Result<(), Why> {
+    if !desc.width.is_power_of_two() || !desc.height.is_power_of_two() {
+        return Err(Why::ScreenArtSize);
+    }
+    if uncompressed_colour(super::pc_format(desc.format)) {
+        return Err(Why::ScreenArtFormat);
+    }
+    Ok(())
+}
+
+/// DXGI's 8-bit four-channel colour formats: R8G8B8A8 (typeless, UNORM,
+/// UNORM_SRGB, UINT, SNORM, SINT), B8G8R8A8 and B8G8R8X8 (UNORM, typeless,
+/// UNORM_SRGB).
+fn uncompressed_colour(format: u32) -> bool {
+    matches!(format, 27..=32 | 87 | 88 | 90..=93)
 }
 
 /// Why a host copy of a texture the title fills was not made smaller.
@@ -190,9 +225,13 @@ pub(crate) enum Why {
     CannotBeginLower = 9,
     /// Held levels off, or anything else.
     Other = 10,
+    /// Kept whole as screen art ([`screen_art`]): a side not a power of two.
+    ScreenArtSize = 11,
+    /// Kept whole as screen art: uncompressed 8-bit colour.
+    ScreenArtFormat = 12,
 }
 
-const WHYS: usize = 11;
+const WHYS: usize = 13;
 
 /// The decision kept in [`super::Hosted::cut`]: not taken yet (0), the
 /// texture is cut, it is not.
@@ -374,7 +413,7 @@ pub(crate) fn report(frame: u64) {
          their making; copies made since the start (copies, MB on the card): reduced {:?}; not reduced: the level it begins \
          at under the size {:?}, array/cube/3D {:?}, one level or no smaller one {:?}, XOR layout {:?}, clear value or \
          samples {:?}, levels on demand {:?}, not placed or no pool {:?}, alias or host-written {:?}, cannot begin a level \
-         lower (layout tail, blocks) {:?}, other {:?}",
+         lower (layout tail, blocks) {:?}, other {:?}; kept whole as screen art: a side not a power of two {:?},          uncompressed 8-bit colour {:?}",
         q.name(),
         saved >> 20,
         made_saved >> 20,
@@ -389,6 +428,8 @@ pub(crate) fn report(frame: u64) {
         c[8],
         c[9],
         c[10],
+        c[11],
+        c[12],
     );
 }
 
@@ -404,13 +445,15 @@ mod tests {
 
     const BC7: u32 = 98;
     const RGBA8: u32 = 28;
+    const BC1: u32 = 71;
 
     #[test]
     fn the_setting_is_read_from_its_value() {
         assert_eq!(Quality::parse(None), Quality::Full);
         assert_eq!(Quality::parse(Some("")), Quality::Full);
         assert_eq!(Quality::parse(Some("full")), Quality::Full);
-        assert_eq!(Quality::parse(Some("low")), Quality::Full);
+        assert_eq!(Quality::parse(Some("low")), Quality::Low);
+        assert_eq!(Quality::parse(Some("lowest")), Quality::Full);
         assert_eq!(Quality::parse(Some(" HIGH ")), Quality::High);
         assert_eq!(Quality::parse(Some("medium")), Quality::Medium);
         assert_eq!(Quality::parse(Some("Half")), Quality::Half);
@@ -452,14 +495,14 @@ mod tests {
         assert_eq!(cut_of(&big, Quality::Medium), 2);
         assert_eq!(cut_of(&big, Quality::Medium), base_level(&big, 2));
         // 1024 only under medium.
-        let mid = texture(1024, 1024, RGBA8, 11);
+        let mid = texture(1024, 1024, BC1, 11);
         assert_eq!(cut_of(&mid, Quality::High), 0);
         assert_eq!(cut_of(&mid, Quality::Medium), 1);
         // Too small for any but half.
         assert_eq!(cut_of(&texture(512, 512, BC7, 10), Quality::Medium), 0);
         assert_eq!(cut_of(&texture(512, 512, BC7, 10), Quality::Half), 1);
-        assert_eq!(cut_of(&texture(256, 256, RGBA8, 9), Quality::Half), 1);
-        assert_eq!(cut_of(&texture(128, 128, RGBA8, 8), Quality::Half), 0);
+        assert_eq!(cut_of(&texture(256, 256, BC1, 9), Quality::Half), 1);
+        assert_eq!(cut_of(&texture(128, 128, BC1, 8), Quality::Half), 0);
         // Half: one level whatever the size.
         assert_eq!(cut_of(&big, Quality::Half), 1);
     }
@@ -479,10 +522,10 @@ mod tests {
         // Viewed from 128 (level 5): under half's 256.
         assert_eq!(why_not_desc(&desc, Quality::Half, 5), Err(Why::UnderThreshold));
         // The last level: nothing smaller.
-        let small = texture(256, 256, RGBA8, 2);
+        let small = texture(256, 256, BC1, 2);
         assert_eq!(target_of(&small, Quality::Half, 0), 1);
         assert_eq!(why_not_desc(&small, Quality::Half, 1), Err(Why::UnderThreshold));
-        let two = texture(512, 512, RGBA8, 2);
+        let two = texture(512, 512, BC1, 2);
         assert_eq!(why_not_desc(&two, Quality::Half, 1), Err(Why::OneLevel));
         // Always a level the host can begin at, and later than the views'.
         for from in 0..12 {
@@ -502,6 +545,36 @@ mod tests {
         let xor = ResourceDesc { layout: 0x11b, ..texture(2048, 2048, RGBA8, 12) };
         assert_eq!(why_not_desc(&xor, Quality::Half, 0), Err(Why::Xor));
         assert_eq!(why_not_desc(&texture(2048, 2048, BC7, 12), Quality::Half, 0), Ok(1));
+    }
+
+    #[test]
+    fn screen_art_is_kept_whole() {
+        const BGRA8_SRGB: u32 = 91;
+        // 16:9 loading art, block-compressed with levels: kept whole in
+        // every mode, at every level its views begin at.
+        for (w, h) in [(1920u64, 1080u32), (3840, 2160), (2048, 1152), (2560, 1440), (1280, 720)] {
+            let art = texture(w, h, BC7, 8);
+            for q in [Quality::High, Quality::Medium, Quality::Low, Quality::Half] {
+                for from in 0..3 {
+                    let why = why_not_desc(&art, q, from);
+                    assert!(why.is_err(), "{w}x{h} {q:?} from {from}: {why:?}");
+                    assert_ne!(why, Ok(from + 1));
+                }
+            }
+            assert_eq!(why_not_desc(&art, Quality::Half, 0), Err(Why::ScreenArtSize), "{w}x{h}");
+        }
+        // Uncompressed 8-bit colour with levels (menu, HUD, map images).
+        for format in [RGBA8, 29, 87, BGRA8_SRGB] {
+            assert_eq!(why_not_desc(&texture(2048, 2048, format, 12), Quality::Half, 0), Err(Why::ScreenArtFormat));
+        }
+        // World art: square or 2:1 powers of two, block-compressed: cut.
+        for (w, h) in [(2048u64, 2048u32), (2048, 1024), (512, 4096), (256, 256)] {
+            assert!(why_not_desc(&texture(w, h, BC7, 10), Quality::Half, 0).is_ok(), "{w}x{h}");
+        }
+        assert!(why_not_desc(&texture(2048, 2048, 71, 12), Quality::Half, 0).is_ok(), "BC1");
+        // Screen art the setting would not cut anyway is counted under
+        // that reason, not as screen art.
+        assert_eq!(why_not_desc(&texture(1920, 1080, BC7, 1), Quality::Half, 0), Err(Why::OneLevel));
     }
 
     #[test]
