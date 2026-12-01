@@ -39,6 +39,10 @@ diagnostics = [
 ]
 # The A/B switches (`VICTORY_AB`) in a build without the rest of diagnostics.
 ab = ["victory-hle/ab"]
+# The benchmark kit's remote block (`VICTORY_REMOTE`), a benchmark tool through which
+# an outside program reads and writes the game's state. Off by default; never in a
+# release build.
+bench-remote = ["victory-hle/bench-remote"]
 
 [lints]
 workspace = true

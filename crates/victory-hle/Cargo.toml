@@ -76,6 +76,8 @@ windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
 diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics"]
 # The A/B switches in a build without the rest of diagnostics (victory-gpu's `ab`).
 ab = ["victory-gpu/ab"]
+# The benchmark kit's remote block (victory-gpu's `bench-remote`); off by default.
+bench-remote = ["victory-gpu/bench-remote"]
 
 [lints]
 workspace = true

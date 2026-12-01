@@ -305,8 +305,10 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 ```
 
 The on/off switches below (`...=1`) are off when unset or set to `0`.
-`VICTORY_REMOTE` and `VICTORY_BENCH_CSV` are the exceptions to the heading:
-they work in every build, release included.
+`VICTORY_BENCH_CSV` is the exception to the heading: it works in every build,
+release included. `VICTORY_REMOTE` is a benchmark tool and works only in a build
+made with `--features bench-remote` (off by default; never in a release); in any
+other build it is not read.
 
 | Variable | Effect |
 |----------|--------|

@@ -1,3 +1,10 @@
+//! A benchmark tool, not a game feature: built only with the `bench-remote`
+//! cargo feature (off by default; `cargo build -p victory --features
+//! bench-remote`). Without it [`block`] is always `None`, `VICTORY_REMOTE` is
+//! not read, no mapping is made and every hook below does nothing, so no
+//! outside program can read or write the game's state through it in a
+//! normal or release build.
+//!
 //! The remote block (`VICTORY_REMOTE=<name>`): a page-file mapping of
 //! 0x2000 bytes through which a tool outside the process drives a test run
 //! nobody sits at: pinned title memory, screenshots, (with
@@ -206,6 +213,11 @@
 //! tool's half carries over, so its pins and pad records apply from the
 //! first Present and poll; shot_taken carries over too, so an old request
 //! is not taken twice.
+
+#![cfg_attr(
+    not(feature = "bench-remote"),
+    allow(dead_code, reason = "the block is opened only with the bench-remote feature; the tests still use its logic")
+)]
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -1081,8 +1093,16 @@ fn title_image() -> Option<(u64, u64)> {
 /// The block `VICTORY_REMOTE` names ([`block`]).
 static BLOCK: OnceLock<Option<Block>> = OnceLock::new();
 
+/// Without the `bench-remote` feature: never a block, whatever
+/// `VICTORY_REMOTE` says (it is not read).
+#[cfg(not(feature = "bench-remote"))]
+fn block() -> Option<&'static Block> {
+    None
+}
+
 /// The block `VICTORY_REMOTE` names, opened on first use; `None` when the
 /// switch is unset or empty, or the mapping could not be made.
+#[cfg(feature = "bench-remote")]
 fn block() -> Option<&'static Block> {
     BLOCK
         .get_or_init(|| {

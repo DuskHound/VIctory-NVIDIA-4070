@@ -28,6 +28,10 @@ blake3.workspace = true
 diagnostics = []
 # The A/B switches (`VICTORY_AB`, crate::ab) without the rest of diagnostics.
 ab = []
+# The benchmark kit's remote block (`VICTORY_REMOTE`, crate::remote): an outside
+# tool reads and writes the game's state through it. A benchmark tool only, off by
+# default: without this feature the switch is not read and no block is opened.
+bench-remote = []
 
 [lints]
 workspace = true
