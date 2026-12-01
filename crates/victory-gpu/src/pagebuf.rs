@@ -1,13 +1,12 @@
-//! Prototype: a title buffer's side for shaders held on the card page by
-//! page (`VICTORY_PAGE_BUFFERS=1`; off by default, and nothing here is
+//! A title buffer's side for shaders held on the card page by page
+//! (`VICTORY_PAGE_BUFFERS=1` or `2`; off by default, and nothing here is
 //! reached when it is off).
 //!
 //! A host copy of a title buffer is whole: the card's side of a copy of
 //! 64 MB takes 64 MB, of the card's memory or, where the card has no room
 //! (`crate::shadow` `card_room_for`), of the PC's (`VICTORY_CARD_ALL`'s
-//! second side, 7.8 GB downtown on a card of 12 GB). The page map says that
-//! most of those bytes are never written by anyone: they are zeros in title
-//! memory and zeros in the copy.
+//! second side). The page map says that most of those bytes are never
+//! written by anyone: they are zeros in title memory and zeros in the copy.
 //!
 //! Here the side for shaders of such a copy is a reserved buffer
 //! (`CreateReservedResource`): it has its whole size and its address on the
@@ -36,10 +35,29 @@
 //! (the order of the queue), so a tile said to have memory by a take has it
 //! by the time any later send's list runs.
 //!
-//! Memory is never taken back from a tile while the buffer lives. The tiles
-//! go back to the pool when the card lets go of the buffer (an object the
-//! buffer holds, as `crate::cardledger` does it): after the last list that
-//! names it.
+//! Mode 1 (`VICTORY_PAGE_BUFFERS=1`, the prototype): only copies the card
+//! has no room for whole, from [`floor`] to 1 GiB, and memory is never taken
+//! back from a tile while the buffer lives.
+//!
+//! Mode 2 (`VICTORY_PAGE_BUFFERS=2`) is the whole answer for title buffers
+//! and windows:
+//! - every copy from [`floor`] to 1 GiB is made this way from the start,
+//!   the ones the card would have held whole too, and so are the windows of
+//!   title memory outside buffers ([`Class`]); smaller copies and copies of
+//!   1 GiB and more stay whole (`crate::shadow` `card_for` says why);
+//! - a tile that was never declared written by the card and whose CPU side
+//!   is all zeros again gives its memory back at the next send that carries
+//!   it (the same rule as above, read the other way); title memory the title
+//!   frees under a copy is made zeros on the CPU's side and so goes the same
+//!   way ([`Paged::freed`]). The unmapping is on the queue ahead of the send's
+//!   list, and the tile goes back to the pool only once every submission
+//!   that may have read through the old mapping has finished
+//!   (`crate::host::retire`);
+//! - tiles in the PC's memory are the fallback only: while the card has room
+//!   again, tiles of copies in use that the card never wrote are moved to
+//!   the card ([`Paged::want_card`]): remapped on the queue ahead of the send's
+//!   list, which carries the whole tile from the CPU's side again, the old
+//!   tile retired as above. Tiles the card wrote stay where they are.
 //!
 //! The pool has heaps in the card's memory, made while the card has room
 //! under the line for copies of title buffers and under
@@ -71,15 +89,58 @@ const HEAP_BYTES: u64 = HEAP_TILES as u64 * TILE;
 /// the path of before); 10 tiles given memory for bytes a send carried;
 /// 11 tiles given memory for a declared write of the card's; 12 times a
 /// send left a tile of zeros without memory; 13 tiles that got memory past
-/// the pool's limits because nothing else was left (0 is expected).
-pub(crate) static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// the pool's limits because nothing else was left (0 is expected);
+/// mode 2: 14 tiles unmapped again because their bytes were zeros again;
+/// 15 tiles unmapped because the title freed their memory; 16 tiles moved
+/// from the PC's memory to the card; 17 tiles asked to move that found no
+/// room on the card; 18 tiles unmapped or moved whose memory waits for the
+/// submissions in the air (retired, not yet back in the pool); 19 bytes of
+/// CPU mirrors' 4 KiB pages a refresh left untouched because they stayed
+/// zeros (the sparse mirror: never written, never resident).
+pub(crate) static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
-/// Whether refused copies are made this way: `VICTORY_PAGE_BUFFERS=1` and an
-/// adapter of tiled resources tier 2 or more.
+/// What a buffer held page by page was made for, for the report.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Class {
+    /// A copy of a title buffer the card had no room for whole.
+    Refused = 0,
+    /// A window of title memory outside buffers.
+    Windows = 1,
+    /// A copy of a title buffer the card had room for whole (mode 2).
+    OnCard = 2,
+    /// A copy of 1 GiB or more. (Named in the report only: such copies stay
+    /// whole, `crate::shadow` `card_for` says why.)
+    #[allow(dead_code)]
+    Big = 3,
+    /// A copy under [`floor`]. (Named in the report only, as `Big`.)
+    #[allow(dead_code)]
+    Small = 4,
+}
+
+const CLASSES: usize = 5;
+const CLASS_NAMES: [&str; CLASSES] = ["refused", "windows", "on-card", "big", "small"];
+
+/// By [`Class`]: buffers alive; bytes they would take whole; bytes of their
+/// tiles on the card; bytes of their tiles in the PC's memory.
+static BY_CLASS: [[AtomicU64; 4]; CLASSES] = [const { [const { AtomicU64::new(0) }; 4] }; CLASSES];
+
+/// The switch: 0 off, 1 or 2 (`VICTORY_PAGE_BUFFERS`).
+pub(crate) fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_PAGE_BUFFERS").ok().as_deref().map(str::trim) {
+        Some("2") => 2,
+        _ if crate::asked_for!("VICTORY_PAGE_BUFFERS") => 1,
+        _ => 0,
+    })
+}
+
+/// Whether copies are made this way: [`mode`] 1 or 2 and an adapter of
+/// tiled resources tier 2 or more.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !crate::asked_for!("VICTORY_PAGE_BUFFERS") {
+        let mode = mode();
+        if mode == 0 {
             return false;
         }
         let Some(host) = crate::host::host() else {
@@ -90,13 +151,20 @@ pub(crate) fn on() -> bool {
         tracing::info!(
             tier,
             on,
+            mode,
             floor_kb = floor() >> 10,
             card_mb = card_most() >> 20,
             whole_when_written = whole_when_written(),
-            "page buffers: copies of title buffers the card has no room for take memory page by page (VICTORY_PAGE_BUFFERS=1)"
+            "page buffers: copies of title buffers take memory page by page (VICTORY_PAGE_BUFFERS={mode}{})",
+            if mode == 2 { ": every copy from the floor to 1 GiB and every window, tiles given back and moved to the card" } else { ": copies the card has no room for" }
         );
         on
     })
+}
+
+/// [`on`] in mode 2.
+pub(crate) fn two() -> bool {
+    on() && mode() == 2
 }
 
 /// The adapter's tier of tiled resources (0: none, or the query failed).
@@ -117,11 +185,17 @@ pub(crate) fn floor() -> u64 {
 }
 
 /// The most bytes of the pool's heaps in the card's memory
-/// (`VICTORY_PAGE_BUFFERS_MB`; 2048). Past it, and where the card is over
-/// the line for copies, tiles come from heaps in the PC's memory.
+/// (`VICTORY_PAGE_BUFFERS_MB`; mode 1 2048, mode 2 what the copies and the
+/// windows had on the card whole: `crate::shadow` `paged_card_most`). Past
+/// it, and where the card is over the line for copies, tiles come from
+/// heaps in the PC's memory.
 fn card_most() -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("VICTORY_PAGE_BUFFERS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2048) << 20)
+    *MOST.get_or_init(|| match std::env::var("VICTORY_PAGE_BUFFERS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mb) => mb << 20,
+        None if mode() == 2 => crate::shadow::paged_card_most(),
+        None => 2048 << 20,
+    })
 }
 
 /// The rule for writes of the card's (`VICTORY_PAGE_BUFFERS_WRITTEN`):
@@ -130,6 +204,15 @@ fn card_most() -> u64 {
 pub(crate) fn whole_when_written() -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
     *ALL.get_or_init(|| std::env::var_os("VICTORY_PAGE_BUFFERS_WRITTEN").is_some_and(|v| v == "all"))
+}
+
+/// Mode 2: whether a tile that is zeros again gives its memory back
+/// (`VICTORY_PAGE_BUFFERS_UNMAP=0`: never; its zeros go up as before). A tile
+/// that goes between zeros and not at every send is mapped and unmapped
+/// each time: this is the switch to tell whether that costs.
+fn unmapping() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::toggled!("VICTORY_PAGE_BUFFERS_UNMAP"))
 }
 
 /// Whether tiles may come from heaps in the PC's memory
@@ -145,9 +228,7 @@ fn pc_tiles() -> bool {
 /// `VICTORY_PAGE_BUFFERS_MEASURE=1` alone.
 pub(crate) fn measured() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::asked_for!("VICTORY_PAGE_BUFFERS") || crate::asked_for!("VICTORY_PAGE_BUFFERS_MEASURE") || crate::pagemap::on()
-    })
+    *ON.get_or_init(|| mode() != 0 || crate::asked_for!("VICTORY_PAGE_BUFFERS_MEASURE") || crate::pagemap::on())
 }
 
 /// Measurement only: of a copy with two sides, which 64 KiB tiles of its
@@ -287,10 +368,18 @@ fn make_heap(device: &ID3D12Device, card: bool) -> Option<ID3D12Heap> {
     Some(heap)
 }
 
+/// The tests: while set, no tile is taken from the card (as a card that is full).
+#[cfg(test)]
+pub(crate) static NO_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the card has room for one more heap of the pool: under
 /// [`card_most`], and with it the card's use stays under the line up to
 /// which copies of title buffers are made (`crate::shadow` `copy_line`).
 fn card_room() -> bool {
+    #[cfg(test)]
+    if NO_CARD.load(Ordering::Relaxed) {
+        return false;
+    }
     if STATS[4].load(Ordering::Relaxed) + HEAP_BYTES > card_most() {
         return false;
     }
@@ -300,17 +389,44 @@ fn card_room() -> bool {
     }
 }
 
+/// The tiles that could be had on the card now: the free ones of the pool's
+/// heaps there, and a heap's more while there is room for one ([`card_room`]).
+/// For moving tiles from the PC's memory ([`Paged::want_card`]).
+pub(crate) fn card_tiles_free() -> u32 {
+    let free = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().filter(|h| h.card).map(Heap::free_tiles).sum::<u32>();
+    free + if card_room() { HEAP_TILES } else { 0 }
+}
+
+/// The bytes of the pool's heaps on the card (`crate::shadow` `card_room_kept`).
+pub(crate) fn card_heaps() -> u64 {
+    STATS[4].load(Ordering::Relaxed)
+}
+
+/// Where [`take_from`] may take tiles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Where {
+    /// The card first, then the PC's memory, then (`must`) the card past the limits.
+    Any,
+    /// The PC's memory only (the tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    PcOnly,
+    /// The card only, within its limits, and as many as there are
+    /// ([`Paged::map`]'s moves).
+    CardOnly,
+}
+
 /// `count` tiles of the pool, in as many runs as it takes: free tiles of the
 /// heaps on the card first, then a new heap there while `room` says so, then
 /// tiles in the PC's memory. `None` if they cannot all be had (nothing is
 /// kept then) unless `must`: then a heap on the card is made past the
 /// limits.
 fn take(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: bool) -> Option<Vec<Run>> {
-    take_from(device, count, room, must, false)
+    take_from(device, count, room, must, Where::Any)
 }
 
-/// [`take`]; with `pc_only` (the tests) never from the card's heaps.
-fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: bool, pc_only: bool) -> Option<Vec<Run>> {
+/// [`take`], from where `place` says. With [`Where::CardOnly`] fewer than
+/// `count` tiles may come back (`None` only for none).
+fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: bool, place: Where) -> Option<Vec<Run>> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let mut runs: Vec<Run> = Vec::new();
     let mut left = count;
@@ -348,15 +464,24 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
         if left == 0 {
             break;
         }
-        if pc_only && !matches!(stage, 2 | 3) {
+        #[cfg(test)]
+        if NO_CARD.load(Ordering::Relaxed) && matches!(stage, 0 | 1 | 4) {
+            continue;
+        }
+        let allowed_stage = match place {
+            Where::Any => true,
+            Where::PcOnly => matches!(stage, 2 | 3),
+            Where::CardOnly => matches!(stage, 0 | 1),
+        };
+        if !allowed_stage {
             continue;
         }
         match stage {
             0 | 2 => {
                 let card = stage == 0;
-                for place in 0..pool.len() {
-                    if let Some(h) = pool[place].as_mut().filter(|h| h.card == card) {
-                        cut(h, place, &mut left, &mut runs);
+                for at in 0..pool.len() {
+                    if let Some(h) = pool[at].as_mut().filter(|h| h.card == card) {
+                        cut(h, at, &mut left, &mut runs);
                     }
                 }
             }
@@ -371,19 +496,22 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
                     if !allowed {
                         break;
                     }
-                    let Some(place) = fresh(&mut pool, card) else {
+                    let Some(at) = fresh(&mut pool, card) else {
                         break;
                     };
                     if stage == 4 {
                         STATS[13].fetch_add(u64::from(left.min(HEAP_TILES)), Ordering::Relaxed);
                     }
-                    if let Some(h) = pool[place].as_mut() {
-                        cut(h, place, &mut left, &mut runs);
+                    if let Some(h) = pool[at].as_mut() {
+                        cut(h, at, &mut left, &mut runs);
                     }
                 }
             }
             _ => {}
         }
+    }
+    if place == Where::CardOnly {
+        return (!runs.is_empty()).then_some(runs);
     }
     if left > 0 {
         let back: Vec<(usize, u32, u32)> = runs.iter().map(|r| (r.place, r.first, r.tiles)).collect();
@@ -433,6 +561,68 @@ fn give_back_locked(pool: &mut [Option<Heap>], runs: &[(usize, u32, u32)]) {
     }
 }
 
+/// No memory: a tile's place in [`State::at`].
+const NOWHERE: u32 = u32::MAX;
+
+/// A tile of the pool as [`State::at`] holds it: the heap's place and the
+/// tile in it.
+fn pack(place: usize, tile: u32) -> u32 {
+    debug_assert!(tile < HEAP_TILES && place < (1 << 22));
+    ((place as u32) << 10) | tile
+}
+
+fn unpack(at: u32) -> (usize, u32) {
+    ((at >> 10) as usize, at & (HEAP_TILES - 1))
+}
+
+/// A tile's memory counted where it lies, by class (`sign`: given or taken).
+fn count_tile(class: usize, card: bool, add: bool) {
+    let (stat, by) = (&STATS[if card { 2 } else { 3 }], &BY_CLASS[class][if card { 2 } else { 3 }]);
+    if add {
+        stat.fetch_add(TILE, Ordering::Relaxed);
+        by.fetch_add(TILE, Ordering::Relaxed);
+        if card {
+            crate::cardledger::place(crate::cardledger::Kind::PagedSpare, crate::cardledger::Kind::PagedTiles, TILE);
+        }
+    } else {
+        stat.fetch_sub(TILE, Ordering::Relaxed);
+        by.fetch_sub(TILE, Ordering::Relaxed);
+        if card {
+            crate::cardledger::unplace(crate::cardledger::Kind::PagedSpare, crate::cardledger::Kind::PagedTiles, TILE);
+        }
+    }
+}
+
+/// Tiles of the pool that a buffer no longer maps (unmapped or moved), held
+/// until every submission that may have read through the old mapping has
+/// finished (`crate::host::retire`); they go back to the pool when this goes.
+struct Leaving {
+    /// (place, tile in the heap, on the card)
+    tiles: Vec<(usize, u32, bool)>,
+    class: usize,
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        let back: Vec<(usize, u32, u32)> = self.tiles.iter().map(|&(place, tile, _)| (place, tile, 1)).collect();
+        for &(_, _, card) in &self.tiles {
+            count_tile(self.class, card, false);
+        }
+        STATS[18].fetch_sub(self.tiles.len() as u64, Ordering::Relaxed);
+        give_back(&back);
+    }
+}
+
+/// Sends `leaving` to wait for the submissions in the air (in tests with no
+/// host submissions, it may wait for later ones; nothing else waits on it).
+fn retire(leaving: Leaving) {
+    if leaving.tiles.is_empty() {
+        return;
+    }
+    STATS[18].fetch_add(leaving.tiles.len() as u64, Ordering::Relaxed);
+    crate::host::retire(leaving);
+}
+
 struct State {
     /// A bit a tile: it has memory, or a take has said it gets memory
     /// before that take's send.
@@ -440,8 +630,19 @@ struct State {
     /// A bit a tile: a list was declared to write it on the card and it has
     /// no memory yet; the next take gives it memory whatever its bytes.
     forced: Vec<u64>,
-    /// The runs taken from the pool.
-    runs: Vec<(usize, u32, u32, bool)>,
+    /// A bit a tile: a list was ever declared to write it on the card. Such a
+    /// tile is never unmapped or moved (mode 2): the card's side may hold
+    /// bytes the CPU's side does not have yet.
+    written: Vec<u64>,
+    /// A bit a tile: to be moved to the card at its next send ([`Paged::want_card`]).
+    migrate: Vec<u64>,
+    /// A bit a tile: the title freed its memory ([`Paged::freed`]); counted
+    /// apart when it is unmapped.
+    freed: Vec<u64>,
+    /// A bit a tile: its memory is on the card.
+    card: Vec<u64>,
+    /// Each tile's memory ([`pack`]), [`NOWHERE`] for none.
+    at: Vec<u32>,
 }
 
 fn bit(set: &[u64], i: u32) -> bool {
@@ -456,6 +657,25 @@ fn clear_bit(set: &mut [u64], i: u32) {
     set[(i / 64) as usize] &= !(1 << (i % 64));
 }
 
+/// What a take decided for a buffer's tiles, done on the queue ahead of the
+/// take's send ([`Paged::map`]).
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// Tiles that get memory.
+    pub(crate) fresh: Vec<u32>,
+    /// Tiles that give their memory back (mode 2): the tile and where its
+    /// memory was ([`pack`]), and whether that was the card.
+    pub(crate) unmap: Vec<(u32, u32, bool)>,
+    /// Tiles whose memory in the PC's memory is to move to the card (mode 2).
+    pub(crate) moves: Vec<u32>,
+}
+
+impl Plan {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.fresh.is_empty() && self.unmap.is_empty() && self.moves.is_empty()
+    }
+}
+
 /// What a buffer made this way has beside the buffer itself.
 pub(crate) struct Paged {
     /// The buffer's bytes and its tiles.
@@ -466,25 +686,52 @@ pub(crate) struct Paged {
     given: AtomicU32,
     /// Whether any write of the card's was ever declared for it.
     written: std::sync::atomic::AtomicBool,
+    /// [`Class`] as a number.
+    class: usize,
 }
 
 /// Whether every byte of `bytes` is zero.
-fn zeros(bytes: &[u8]) -> bool {
+pub(crate) fn zeros(bytes: &[u8]) -> bool {
     // SAFETY: any bytes are valid words; the unaligned ends are looked at as bytes.
     let (head, words, tail) = unsafe { bytes.align_to::<u64>() };
     head.iter().all(|&b| b == 0) && words.iter().all(|&w| w == 0) && tail.iter().all(|&b| b == 0)
 }
 
+/// What a take does with the ranges of one tile ([`Paged::admit_by`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The ranges as they are.
+    Part,
+    /// The whole tile, once (pushed when decided).
+    Whole,
+    /// Nothing.
+    Skip,
+}
+
 impl Paged {
-    fn new(size: u64) -> Paged {
+    fn new(size: u64, class: Class) -> Paged {
         let tiles = size.div_ceil(TILE) as u32;
         let words = (tiles as usize).div_ceil(64);
+        let bits = || vec![0u64; words];
+        STATS[0].fetch_add(1, Ordering::Relaxed);
+        STATS[1].fetch_add(size, Ordering::Relaxed);
+        BY_CLASS[class as usize][0].fetch_add(1, Ordering::Relaxed);
+        BY_CLASS[class as usize][1].fetch_add(size, Ordering::Relaxed);
         Paged {
             size,
             tiles,
-            state: Mutex::new(State { mapped: vec![0; words], forced: vec![0; words], runs: Vec::new() }),
+            state: Mutex::new(State {
+                mapped: bits(),
+                forced: bits(),
+                written: bits(),
+                migrate: bits(),
+                freed: bits(),
+                card: bits(),
+                at: vec![NOWHERE; tiles as usize],
+            }),
             given: AtomicU32::new(0),
             written: std::sync::atomic::AtomicBool::new(false),
+            class: class as usize,
         }
     }
 
@@ -498,10 +745,25 @@ impl Paged {
         (u64::from(self.given.load(Ordering::Relaxed)) * TILE, self.size)
     }
 
+    /// Its tiles' memory now: on the card, in the PC's memory (tiles).
+    #[cfg(test)]
+    pub(crate) fn placed(&self) -> (u32, u32) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let card: u32 = state.card.iter().map(|w| w.count_ones()).sum();
+        let all = state.at.iter().filter(|&&a| a != NOWHERE).count() as u32;
+        (card, all - card)
+    }
+
     /// Whether a write of the card's was ever declared for it.
     #[cfg(test)]
     pub(crate) fn written(&self) -> bool {
         self.written.load(Ordering::Relaxed)
+    }
+
+    /// Whether tile `tile` was ever declared written by the card.
+    #[cfg(test)]
+    pub(crate) fn tile_written(&self, tile: u32) -> bool {
+        tile < self.tiles && bit(&self.state.lock().unwrap_or_else(|e| e.into_inner()).written, tile)
     }
 
     /// The card is declared to write offsets `[from, to)`, in a list that is
@@ -524,6 +786,8 @@ impl Paged {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<(usize, usize)> = Vec::new();
         for tile in first..=last {
+            set_bit(&mut state.written, tile);
+            clear_bit(&mut state.migrate, tile);
             if bit(&state.mapped, tile) || bit(&state.forced, tile) {
                 continue;
             }
@@ -540,7 +804,7 @@ impl Paged {
     /// A send is about to carry the offsets `ranges` (in order, joined
     /// where they touch) from the CPU's side `data` (the buffer's bytes,
     /// readable) to the buffer. Returns the ranges it is to carry instead,
-    /// and the tiles that must get memory before its list runs
+    /// and what must be done to the tiles before its list runs
     /// ([`Paged::map`]):
     /// - of a tile with memory, the ranges as they are;
     /// - of a tile without, whose bytes on the CPU's side are all zeros and
@@ -549,18 +813,37 @@ impl Paged {
     /// - of any other tile without memory: the whole tile, which gets
     ///   memory.
     ///
+    /// In mode 2 ([`two`]) also, of a tile with memory that no list was ever
+    /// declared to write:
+    /// - if the bytes about to go up are zeros and so is the whole tile on the
+    ///   CPU's side: nothing, and the tile gives its memory back;
+    /// - if it was asked to move to the card ([`Paged::want_card`]) and its
+    ///   memory is in the PC's: the whole tile, which moves.
+    ///
     /// # Safety
     /// `data` must be readable for the buffer's size.
-    pub(crate) unsafe fn admit(&self, ranges: &[(usize, usize)], data: *const u8) -> (Vec<(usize, usize)>, Vec<u32>) {
+    pub(crate) unsafe fn admit(&self, ranges: &[(usize, usize)], data: *const u8) -> (Vec<(usize, usize)>, Plan) {
+        // SAFETY: the caller's.
+        unsafe { self.admit_by(ranges, data, two()) }
+    }
+
+    /// [`Paged::admit`], in mode 2 if `two`.
+    ///
+    /// # Safety
+    /// As [`Paged::admit`].
+    unsafe fn admit_by(&self, ranges: &[(usize, usize)], data: *const u8, two: bool) -> (Vec<(usize, usize)>, Plan) {
         let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-        let mut fresh: Vec<u32> = Vec::new();
+        let mut plan = Plan::default();
         let mut push = |a: usize, b: usize| match out.last_mut() {
             Some(last) if last.1 >= a => last.1 = last.1.max(b),
             _ => out.push((a, b)),
         };
+        // SAFETY: inside the buffer's bytes, which the caller says are readable.
+        let bytes = |a: usize, b: usize| unsafe { std::slice::from_raw_parts(data.add(a), b - a) };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // The last tile decided, and whether it was given memory here.
-        let mut decided: Option<u32> = None;
+        // The last tile decided, and what was decided for it.
+        let mut decided: Option<(u32, Verdict)> = None;
+        let mut unmapped = 0u32;
         for &(from, to) in ranges {
             let to = to.min(self.size as usize);
             if from >= to {
@@ -568,51 +851,176 @@ impl Paged {
             }
             for tile in (from as u64 / TILE) as u32..=((to as u64 - 1) / TILE) as u32 {
                 let (a, b) = self.span(tile);
-                if decided != Some(tile) && !bit(&state.mapped, tile) {
-                    // SAFETY: inside the buffer's bytes, which the caller says are readable.
-                    let forced = bit(&state.forced, tile);
-                    if forced || !zeros(unsafe { std::slice::from_raw_parts(data.add(a), b - a) }) {
-                        clear_bit(&mut state.forced, tile);
-                        set_bit(&mut state.mapped, tile);
-                        fresh.push(tile);
-                        STATS[if forced { 11 } else { 10 }].fetch_add(1, Ordering::Relaxed);
-                        push(a, b);
-                    } else {
-                        STATS[12].fetch_add(1, Ordering::Relaxed);
+                let (pa, pb) = (from.max(a), to.min(b));
+                let verdict = match decided {
+                    Some((t, verdict)) if t == tile => {
+                        if verdict == Verdict::Part {
+                            push(pa, pb);
+                        }
+                        continue;
                     }
-                    decided = Some(tile);
-                    continue;
+                    _ if !bit(&state.mapped, tile) => {
+                        let forced = bit(&state.forced, tile);
+                        if forced || !zeros(bytes(a, b)) {
+                            clear_bit(&mut state.forced, tile);
+                            set_bit(&mut state.mapped, tile);
+                            plan.fresh.push(tile);
+                            STATS[if forced { 11 } else { 10 }].fetch_add(1, Ordering::Relaxed);
+                            Verdict::Whole
+                        } else {
+                            STATS[12].fetch_add(1, Ordering::Relaxed);
+                            Verdict::Skip
+                        }
+                    }
+                    _ if !two || bit(&state.written, tile) || state.at[tile as usize] == NOWHERE => Verdict::Part,
+                    _ if bit(&state.migrate, tile) => {
+                        clear_bit(&mut state.migrate, tile);
+                        if bit(&state.card, tile) {
+                            Verdict::Part
+                        } else {
+                            plan.moves.push(tile);
+                            Verdict::Whole
+                        }
+                    }
+                    _ if unmapping() && zeros(bytes(pa, pb)) && zeros(bytes(a, b)) => {
+                        clear_bit(&mut state.mapped, tile);
+                        let was = std::mem::replace(&mut state.at[tile as usize], NOWHERE);
+                        let card = bit(&state.card, tile);
+                        clear_bit(&mut state.card, tile);
+                        let freed = bit(&state.freed, tile);
+                        clear_bit(&mut state.freed, tile);
+                        plan.unmap.push((tile, was, card));
+                        STATS[if freed { 15 } else { 14 }].fetch_add(1, Ordering::Relaxed);
+                        unmapped += 1;
+                        Verdict::Skip
+                    }
+                    _ => Verdict::Part,
+                };
+                match verdict {
+                    Verdict::Part => push(pa, pb),
+                    Verdict::Whole => push(a, b),
+                    Verdict::Skip => {}
                 }
-                if decided == Some(tile) && !bit(&state.mapped, tile) {
-                    // Left without memory by an earlier range of this take.
-                    continue;
-                }
-                push(from.max(a), to.min(b));
+                decided = Some((tile, verdict));
             }
         }
-        self.given.fetch_add(fresh.len() as u32, Ordering::Relaxed);
-        (out, fresh)
+        self.given.fetch_add(plan.fresh.len() as u32, Ordering::Relaxed);
+        self.given.fetch_sub(unmapped, Ordering::Relaxed);
+        (out, plan)
     }
 
-    /// Gives memory to `tiles` (as [`Paged::admit`] returned them) of
-    /// `buffer`, on `queue`: the mapping is ahead of what is sent to the
-    /// queue after this call. `false` if no memory could be had for them
-    /// (then nothing is mapped: they read zeros and drop writes).
-    pub(crate) fn map(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device, buffer: &ID3D12Resource, tiles: &[u32]) -> bool {
-        if tiles.is_empty() {
-            return true;
+    /// Mode 2: the title frees (or decommits) offsets `[from, to)` of the
+    /// copy. Of the tiles wholly inside, those with memory that the card was
+    /// never declared to write are returned as offsets: the caller makes the
+    /// CPU's side zeros there and marks them changed, and the next take
+    /// ([`Paged::admit`]) finds them zeros and unmaps them in the order of the
+    /// queue.
+    pub(crate) fn freed(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let to = to.min(self.size as usize);
+        // The tiles wholly inside (the last, short tile counts when `to` is the end).
+        let first = (from as u64).div_ceil(TILE) as u32;
+        let end = if to == self.size as usize { self.tiles } else { (to as u64 / TILE) as u32 };
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        if first >= end {
+            return out;
         }
-        let Some(runs) = take(device, tiles.len() as u32, &card_room, true) else {
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::error!(tiles = tiles.len(), "page buffers: no memory for tiles of a title buffer's copy; shaders read zeros there");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for tile in first..end {
+            if !bit(&state.mapped, tile) || bit(&state.written, tile) || state.at[tile as usize] == NOWHERE {
+                continue;
             }
-            return false;
-        };
-        let mut tiles: Vec<u32> = tiles.to_vec();
+            set_bit(&mut state.freed, tile);
+            let (a, b) = self.span(tile);
+            match out.last_mut() {
+                Some(last) if last.1 == a => last.1 = b,
+                _ => out.push((a, b)),
+            }
+        }
+        out
+    }
+
+    /// Mode 2: up to `most` tiles whose memory is in the PC's and that the
+    /// card was never declared to write are to move to the card at their next
+    /// send. Returned as offsets: the caller marks them changed, so the next
+    /// take carries them whole ([`Paged::admit`]). Returns the tiles asked.
+    pub(crate) fn want_card(&self, most: u32) -> (Vec<(usize, usize)>, u32) {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut asked = 0u32;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for tile in 0..self.tiles {
+            if asked >= most {
+                break;
+            }
+            if state.at[tile as usize] == NOWHERE || bit(&state.card, tile) || bit(&state.written, tile) || bit(&state.migrate, tile) {
+                continue;
+            }
+            set_bit(&mut state.migrate, tile);
+            asked += 1;
+            let (a, b) = self.span(tile);
+            match out.last_mut() {
+                Some(last) if last.1 == a => last.1 = b,
+                _ => out.push((a, b)),
+            }
+        }
+        (out, asked)
+    }
+
+    /// Does what a take decided ([`Paged::admit`]) to `buffer`'s tiles, on
+    /// `queue`: ahead of what is sent to the queue after this call. Unmapped
+    /// and moved tiles' old memory goes back to the pool once the
+    /// submissions in the air have finished. `false` if no memory could be
+    /// had for fresh tiles (then those are not mapped: they read zeros and
+    /// drop writes).
+    pub(crate) fn map(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device, buffer: &ID3D12Resource, plan: &Plan) -> bool {
+        if !plan.unmap.is_empty() {
+            self.unmap(queue, buffer, &plan.unmap);
+        }
+        let fresh = self.map_fresh(queue, device, buffer, &plan.fresh);
+        if !plan.moves.is_empty() {
+            self.move_to_card(queue, device, buffer, &plan.moves);
+        }
+        fresh
+    }
+
+    /// The tiles of `regions` (sorted, buffer tiles) map nothing, on `queue`.
+    fn null_mappings(queue: &ID3D12CommandQueue, buffer: &ID3D12Resource, tiles: &[u32]) {
+        let (coordinates, sizes) = regions(tiles);
+        let flags = vec![D3D12_TILE_RANGE_FLAG_NULL; coordinates.len()];
+        let counts: Vec<u32> = sizes.iter().map(|s| s.NumTiles).collect();
+        let began = std::time::Instant::now();
+        // SAFETY: a live reserved buffer; every range is NULL (no heap), one a
+        // region, as many tiles as the region.
+        unsafe {
+            queue.UpdateTileMappings(
+                buffer,
+                coordinates.len() as u32,
+                Some(coordinates.as_ptr()),
+                Some(sizes.as_ptr()),
+                None::<&ID3D12Heap>,
+                flags.len() as u32,
+                Some(flags.as_ptr()),
+                None,
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        STATS[6].fetch_add(1, Ordering::Relaxed);
+        STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::host::tiles_mapped_on(queue);
+    }
+
+    /// [`Paged::map`]'s unmapping.
+    fn unmap(&self, queue: &ID3D12CommandQueue, buffer: &ID3D12Resource, unmap: &[(u32, u32, bool)]) {
+        let mut tiles: Vec<u32> = unmap.iter().map(|u| u.0).collect();
         tiles.sort_unstable();
-        // The buffer's tiles in order, on the pool's runs in order: a call
-        // for each heap, with the regions of the buffer that fall on it.
+        Self::null_mappings(queue, buffer, &tiles);
+        retire(Leaving { tiles: unmap.iter().map(|&(_, at, card)| (unpack(at).0, unpack(at).1, card)).collect(), class: self.class });
+    }
+
+    /// Maps the buffer's `tiles` (sorted) onto `runs` in order: a call for
+    /// each heap, with the regions of the buffer that fall on it. Notes each
+    /// tile's place.
+    fn map_onto(&self, queue: &ID3D12CommandQueue, buffer: &ID3D12Resource, tiles: &[u32], runs: &[Run]) {
         let mut at = 0usize;
         let mut i = 0;
         while i < runs.len() {
@@ -626,17 +1034,7 @@ impl Paged {
                 total += runs[i].tiles as usize;
                 i += 1;
             }
-            let mut coordinates: Vec<D3D12_TILED_RESOURCE_COORDINATE> = Vec::new();
-            let mut sizes: Vec<D3D12_TILE_REGION_SIZE> = Vec::new();
-            for &tile in &tiles[at..at + total] {
-                match (coordinates.last(), sizes.last_mut()) {
-                    (Some(c), Some(s)) if c.X + s.NumTiles == tile => s.NumTiles += 1,
-                    _ => {
-                        coordinates.push(D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 });
-                        sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() });
-                    }
-                }
-            }
+            let (coordinates, sizes) = regions(&tiles[at..at + total]);
             at += total;
             let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; starts.len()];
             let began = std::time::Instant::now();
@@ -662,33 +1060,108 @@ impl Paged {
             crate::host::tiles_mapped_on(queue);
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for run in &runs {
-            let bytes = u64::from(run.tiles) * TILE;
-            STATS[if run.card { 2 } else { 3 }].fetch_add(bytes, Ordering::Relaxed);
-            if run.card {
-                crate::cardledger::place(crate::cardledger::Kind::PagedSpare, crate::cardledger::Kind::PagedTiles, bytes);
+        let mut next = tiles.iter();
+        for run in runs {
+            for k in 0..run.tiles {
+                let Some(&tile) = next.next() else {
+                    break;
+                };
+                state.at[tile as usize] = pack(run.place, run.first + k);
+                if run.card {
+                    set_bit(&mut state.card, tile);
+                } else {
+                    clear_bit(&mut state.card, tile);
+                }
+                count_tile(self.class, run.card, true);
             }
-            state.runs.push((run.place, run.first, run.tiles, run.card));
         }
+    }
+
+    /// [`Paged::map`]'s fresh tiles.
+    fn map_fresh(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device, buffer: &ID3D12Resource, tiles: &[u32]) -> bool {
+        if tiles.is_empty() {
+            return true;
+        }
+        let Some(runs) = take(device, tiles.len() as u32, &card_room, true) else {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::error!(tiles = tiles.len(), "page buffers: no memory for tiles of a title buffer's copy; shaders read zeros there");
+            }
+            return false;
+        };
+        let mut tiles: Vec<u32> = tiles.to_vec();
+        tiles.sort_unstable();
+        self.map_onto(queue, buffer, &tiles, &runs);
         true
     }
+
+    /// [`Paged::map`]'s moves: of `tiles`, those still in the PC's memory and
+    /// never declared written get tiles on the card, as many as there are;
+    /// the send behind carries them whole.
+    fn move_to_card(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device, buffer: &ID3D12Resource, tiles: &[u32]) {
+        let mut tiles: Vec<u32> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            tiles
+                .iter()
+                .copied()
+                .filter(|&t| bit(&state.mapped, t) && state.at[t as usize] != NOWHERE && !bit(&state.card, t) && !bit(&state.written, t))
+                .collect()
+        };
+        tiles.sort_unstable();
+        tiles.dedup();
+        if tiles.is_empty() {
+            return;
+        }
+        let Some(runs) = take_from(device, tiles.len() as u32, &card_room, false, Where::CardOnly) else {
+            STATS[17].fetch_add(tiles.len() as u64, Ordering::Relaxed);
+            return;
+        };
+        let got: u32 = runs.iter().map(|r| r.tiles).sum();
+        STATS[17].fetch_add((tiles.len() as u32 - got) as u64, Ordering::Relaxed);
+        tiles.truncate(got as usize);
+        let old: Vec<(usize, u32, bool)> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            tiles.iter().map(|&t| (unpack(state.at[t as usize]).0, unpack(state.at[t as usize]).1, false)).collect()
+        };
+        self.map_onto(queue, buffer, &tiles, &runs);
+        STATS[16].fetch_add(tiles.len() as u64, Ordering::Relaxed);
+        retire(Leaving { tiles: old, class: self.class });
+    }
+}
+
+/// The buffer's tiles `tiles` (sorted) as regions of tiles in a row.
+fn regions(tiles: &[u32]) -> (Vec<D3D12_TILED_RESOURCE_COORDINATE>, Vec<D3D12_TILE_REGION_SIZE>) {
+    let mut coordinates: Vec<D3D12_TILED_RESOURCE_COORDINATE> = Vec::new();
+    let mut sizes: Vec<D3D12_TILE_REGION_SIZE> = Vec::new();
+    for &tile in tiles {
+        match (coordinates.last(), sizes.last_mut()) {
+            (Some(c), Some(s)) if c.X + s.NumTiles == tile => s.NumTiles += 1,
+            _ => {
+                coordinates.push(D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 });
+                sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() });
+            }
+        }
+    }
+    (coordinates, sizes)
 }
 
 impl Drop for Paged {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        let mut back = Vec::with_capacity(state.runs.len());
-        for &(place, first, tiles, card) in &state.runs {
-            let bytes = u64::from(tiles) * TILE;
-            STATS[if card { 2 } else { 3 }].fetch_sub(bytes, Ordering::Relaxed);
-            if card {
-                crate::cardledger::unplace(crate::cardledger::Kind::PagedSpare, crate::cardledger::Kind::PagedTiles, bytes);
+        let mut back = Vec::new();
+        for (tile, &at) in state.at.iter().enumerate() {
+            if at == NOWHERE {
+                continue;
             }
-            back.push((place, first, tiles));
+            count_tile(self.class, bit(&state.card, tile as u32), false);
+            let (place, first) = unpack(at);
+            back.push((place, first, 1));
         }
         give_back(&back);
         STATS[0].fetch_sub(1, Ordering::Relaxed);
         STATS[1].fetch_sub(self.size, Ordering::Relaxed);
+        BY_CLASS[self.class][0].fetch_sub(1, Ordering::Relaxed);
+        BY_CLASS[self.class][1].fetch_sub(self.size, Ordering::Relaxed);
     }
 }
 
@@ -762,8 +1235,14 @@ mod held {
 }
 
 /// A reserved buffer of `size` bytes that shaders may write, without
-/// memory, and what follows its tiles.
+/// memory, and what follows its tiles (the tests).
+#[cfg(test)]
 pub(crate) fn make_on(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, Arc<Paged>)> {
+    make_as(device, size, Class::Refused)
+}
+
+/// [`make_on`] for a buffer of class `class`.
+pub(crate) fn make_as(device: &ID3D12Device, size: u64, class: Class) -> Option<(ID3D12Resource, Arc<Paged>)> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -782,9 +1261,7 @@ pub(crate) fn make_on(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resourc
         return None;
     }
     let buffer = buffer?;
-    let paged = Arc::new(Paged::new(size));
-    STATS[0].fetch_add(1, Ordering::Relaxed);
-    STATS[1].fetch_add(size, Ordering::Relaxed);
+    let paged = Arc::new(Paged::new(size, class));
     STATS[8].fetch_add(1, Ordering::Relaxed);
     held::hang(&buffer, paged.clone());
     Some((buffer, paged))
@@ -794,12 +1271,13 @@ pub(crate) fn make_on(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resourc
 /// buffer's address.
 static MADE: Mutex<Vec<(usize, Arc<Paged>)>> = Mutex::new(Vec::new());
 
-/// The side for shaders of a copy of `size` bytes the card has no room for,
-/// if it is to be made this way: the switch is on, the size is from
-/// [`floor`] on, and a tile can be had now (so that a card and a PC that
-/// are both full leave the copy to the path of before).
-pub(crate) fn make(size: u64) -> Option<ID3D12Resource> {
-    if !on() || size < floor() {
+/// The side for shaders of a copy of `size` bytes of class `class`, if it is
+/// to be made this way: the switch is on, the size is from [`floor`] on, and
+/// a tile can be had now (so that a card and a PC that are both full leave
+/// the copy to the path of before). In mode 1 only copies the card refused
+/// are asked for (`crate::shadow` `card_for`); mode 2 asks for the others.
+pub(crate) fn make(size: u64, class: Class) -> Option<ID3D12Resource> {
+    if !on() || size < floor() || (class != Class::Refused && !two()) {
         return None;
     }
     let host = crate::host::host()?;
@@ -809,7 +1287,7 @@ pub(crate) fn make(size: u64) -> Option<ID3D12Resource> {
         return None;
     };
     give_back(&probe.iter().map(|r| (r.place, r.first, r.tiles)).collect::<Vec<_>>());
-    let Some((buffer, paged)) = make_on(&host.device, size) else {
+    let Some((buffer, paged)) = make_as(&host.device, size, class) else {
         STATS[9].fetch_add(1, Ordering::Relaxed);
         return None;
     };
@@ -832,11 +1310,18 @@ pub(crate) fn unmade(buffer: &ID3D12Resource) {
     let _ = claim(buffer);
 }
 
-/// The line of the report (`crate::shadow` `page_report`): the buffers, what
-/// they would take whole, and what their tiles take.
+/// A copy's CPU mirror left `bytes` of its 4 KiB pages untouched because
+/// they stayed zeros (mode 2's sparse mirror, `crate::shadow` `Shadow::copy`).
+pub(crate) fn mirror_spared(bytes: u64) {
+    STATS[19].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// The lines of the report (`crate::shadow` `page_report`): the buffers,
+/// what they would take whole, and what their tiles take; in mode 2 a
+/// second line by class.
 pub(crate) fn line() -> String {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
-    format!(
+    let mut out = format!(
         "page buffers: {} alive ({} made, {} left to the path of before), whole {} MB; tiles with memory {} MB on the card + {} MB in the PC's memory; \
          pool heaps {} MB on the card (at most {} MB) + {} MB in the PC's memory; tiles given for sent bytes {}, for declared card writes {}, \
          zero tiles left empty at a send {}, past the limits {}; UpdateTileMappings {} calls, {} us",
@@ -855,7 +1340,31 @@ pub(crate) fn line() -> String {
         s[13],
         s[6],
         s[7]
-    )
+    );
+    if mode() == 2 {
+        out.push_str(&format!(
+            "; mode 2: tiles unmapped again {} (zeros again) + {} (title memory freed), moved to the card {} ({} found no room), \
+             waiting for the submissions in the air {}; mirror bytes left untouched as zeros {} MB",
+            s[14],
+            s[15],
+            s[16],
+            s[17],
+            s[18],
+            s[19] >> 20
+        ));
+    }
+    out
+}
+
+/// The per-class line of the report (mode 2): of each [`Class`], buffers,
+/// whole MB, MB of tiles on the card, MB of tiles in the PC's memory.
+pub(crate) fn class_line() -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (class, name) in CLASS_NAMES.iter().enumerate() {
+        let [n, whole, card, pc] = BY_CLASS[class].each_ref().map(|s| s.load(Ordering::Relaxed));
+        parts.push(format!("{name} {n} buffers, whole {} MB, mapped {} MB on the card + {} MB in the PC's memory", whole >> 20, card >> 20, pc >> 20));
+    }
+    format!("page buffers by class: {}", parts.join("; "))
 }
 
 #[cfg(test)]
@@ -902,10 +1411,15 @@ mod tests {
         let t = TILE as usize;
         // Four tiles and a part of a fifth.
         let size = 4 * t + 1000;
-        let paged = Paged::new(size as u64);
+        let paged = Paged::new(size as u64, Class::Refused);
         assert_eq!(paged.tiles, 5);
         let mut data = vec![0u8; size];
-        let admit = |paged: &Paged, data: &[u8], ranges: &[(usize, usize)]| unsafe { paged.admit(ranges, data.as_ptr()) };
+        let admit = |paged: &Paged, data: &[u8], ranges: &[(usize, usize)]| {
+            // SAFETY: `data` is the buffer's size.
+            let (out, plan) = unsafe { paged.admit_by(ranges, data.as_ptr(), false) };
+            assert!(plan.unmap.is_empty() && plan.moves.is_empty(), "mode 1 never unmaps or moves");
+            (out, plan.fresh)
+        };
         // All zeros: nothing goes up, nothing gets memory.
         assert_eq!(admit(&paged, &data, &[(0, size)]), (vec![], vec![]));
         // A byte in tile 1: the whole tile goes up, though the range is a few bytes.
@@ -937,17 +1451,129 @@ mod tests {
         assert_eq!(paged.declare(2 * t + 5, 3 * t + 5), vec![(3 * t, 4 * t)]);
         assert_eq!(paged.bytes(), (3 * TILE, size as u64));
         // The rule `all`: a declared write anywhere notes every tile without memory.
-        let other = Paged::new(size as u64);
+        let other = Paged::new(size as u64, Class::Refused);
         data.fill(0);
         data[5] = 1;
         assert_eq!(admit(&other, &data, &[(0, 8)]), (vec![(0, t)], vec![0]));
         assert_eq!(other.declare_by(2 * t, 2 * t + 4, true), vec![(t, size)]);
         assert_eq!(admit(&other, &data, &[(t, size)]), (vec![(t, size)], vec![1, 2, 3, 4]));
-        STATS[0].fetch_add(1, Ordering::Relaxed);
-        STATS[1].fetch_add(size as u64, Ordering::Relaxed);
         // (Never given memory through `map`: nothing to give back.)
-        STATS[0].fetch_add(1, Ordering::Relaxed);
-        STATS[1].fetch_add(size as u64, Ordering::Relaxed);
+    }
+
+    /// The test's stand-in for [`Paged::map`] without a card: the tiles of
+    /// `plan` are noted as having memory (at a place of the pool that never
+    /// exists, so nothing is given back to a real heap), on the card or not;
+    /// unmapped tiles are dropped. Moves go to the card.
+    fn pretend_map(paged: &Paged, plan: &Plan, card: bool) {
+        const NO_HEAP: usize = (1 << 22) - 1;
+        let mut state = paged.state.lock().unwrap();
+        for &(tile, at, was_card) in &plan.unmap {
+            assert_eq!(state.at[tile as usize], NOWHERE, "admit took the tile's place");
+            assert_ne!(at, NOWHERE);
+            count_tile(paged.class, was_card, false);
+        }
+        for &tile in &plan.fresh {
+            state.at[tile as usize] = pack(NO_HEAP, tile % HEAP_TILES);
+            if card {
+                set_bit(&mut state.card, tile);
+            }
+            count_tile(paged.class, card, true);
+        }
+        for &tile in &plan.moves {
+            assert!(!bit(&state.card, tile));
+            set_bit(&mut state.card, tile);
+            count_tile(paged.class, false, false);
+            count_tile(paged.class, true, true);
+        }
+    }
+
+    /// Mode 2's rule without a card: a tile that is zeros again and was never
+    /// declared written gives its memory back; a declared one keeps it; title
+    /// memory freed makes tiles go at the next take; tiles asked to move to
+    /// the card go up whole and move, but not those the card wrote.
+    #[test]
+    fn mode_two_unmaps_zero_tiles_and_moves_unwritten_ones() {
+        let t = TILE as usize;
+        let size = 6 * t;
+        let paged = Paged::new(size as u64, Class::Windows);
+        let mut data = vec![0u8; size];
+        let admit = |data: &[u8], ranges: &[(usize, usize)]| {
+            // SAFETY: `data` is the buffer's size.
+            unsafe { paged.admit_by(ranges, data.as_ptr(), true) }
+        };
+        // Tiles 0, 1, 2 and 4 hold something: they get memory (in the PC's memory).
+        for tile in [0, 1, 2, 4] {
+            data[tile * t + 7] = 1;
+        }
+        let (out, plan) = admit(&data, &[(0, size)]);
+        assert_eq!(out, vec![(0, 3 * t), (4 * t, 5 * t)]);
+        assert_eq!(plan.fresh, vec![0, 1, 2, 4]);
+        pretend_map(&paged, &plan, false);
+        assert_eq!(paged.placed(), (0, 4));
+        assert_eq!(paged.bytes().0, 4 * TILE);
+        // The card is declared to write tile 2.
+        assert_eq!(paged.declare_by(2 * t + 8, 2 * t + 16, false), vec![]);
+        // Tiles 1 and 2 become zeros again: 1 gives its memory back and nothing
+        // goes up for it; 2 was declared written and keeps it, its zeros go up.
+        data[t + 7] = 0;
+        data[2 * t + 7] = 0;
+        let (out, plan) = admit(&data, &[(t + 7, t + 8), (2 * t + 7, 2 * t + 8)]);
+        assert_eq!(out, vec![(2 * t + 7, 2 * t + 8)]);
+        assert_eq!(plan.fresh, vec![]);
+        assert_eq!(plan.unmap.iter().map(|u| u.0).collect::<Vec<_>>(), vec![1]);
+        pretend_map(&paged, &plan, false);
+        assert_eq!(paged.bytes().0, 3 * TILE);
+        // A part that is zeros in a tile that still holds something elsewhere: kept.
+        let (out, plan) = admit(&data, &[(4 * t + 100, 4 * t + 200)]);
+        assert_eq!((out, plan.is_empty()), (vec![(4 * t + 100, 4 * t + 200)], true));
+        // Tile 1 holds something again: it gets memory again, whole.
+        data[t + 9] = 3;
+        let (out, plan) = admit(&data, &[(t + 9, t + 10)]);
+        assert_eq!((out, plan.fresh.clone()), (vec![(t, 2 * t)], vec![1]));
+        pretend_map(&paged, &plan, false);
+        // The title frees tiles 0 and 1 and half of 2: only 0 and 1 are wholly
+        // inside, and 2 was declared written anyway.
+        assert_eq!(paged.freed(0, 2 * t + t / 2), vec![(0, 2 * t)]);
+        // The caller makes the CPU's side zeros there and marks it changed.
+        data[..2 * t].fill(0);
+        let (out, plan) = admit(&data, &[(0, 2 * t)]);
+        assert_eq!(out, vec![]);
+        assert_eq!(plan.unmap.iter().map(|u| u.0).collect::<Vec<_>>(), vec![0, 1]);
+        pretend_map(&paged, &plan, false);
+        assert_eq!(paged.placed(), (0, 2));
+        // Asked to move to the card: tile 4 (tile 2 was written by the card).
+        let (ranges, asked) = paged.want_card(16);
+        assert_eq!((ranges, asked), (vec![(4 * t, 5 * t)], 1));
+        // (Asked again: already asked.)
+        assert_eq!(paged.want_card(16).1, 0);
+        let (out, plan) = admit(&data, &[(4 * t, 5 * t)]);
+        assert_eq!(out, vec![(4 * t, 5 * t)]);
+        assert_eq!(plan.moves, vec![4]);
+        pretend_map(&paged, &plan, false);
+        assert_eq!(paged.placed(), (1, 1));
+        // On the card now: not asked again; a later send of it goes as it is.
+        assert_eq!(paged.want_card(16).1, 0);
+        let (out, plan) = admit(&data, &[(4 * t + 7, 4 * t + 8)]);
+        assert_eq!((out, plan.is_empty()), (vec![(4 * t + 7, 4 * t + 8)], true));
+        // A tile on the card that is zeros again gives its memory back too.
+        data[4 * t + 7] = 0;
+        let (out, plan) = admit(&data, &[(4 * t + 7, 4 * t + 8)]);
+        assert_eq!(out, vec![]);
+        assert_eq!(plan.unmap, vec![(4, pack((1 << 22) - 1, 4), true)]);
+        pretend_map(&paged, &plan, false);
+        assert_eq!(paged.placed(), (0, 1));
+        assert_eq!(paged.bytes().0, TILE);
+        // A tile asked to move, then declared written before its take: it stays.
+        let other = Paged::new(size as u64, Class::Windows);
+        data.fill(0);
+        data[7] = 1;
+        let (_, plan) = unsafe { other.admit_by(&[(0, t)], data.as_ptr(), true) };
+        pretend_map(&other, &plan, false);
+        assert_eq!(other.want_card(4).1, 1);
+        other.declare_by(0, 8, false);
+        let (out, plan) = unsafe { other.admit_by(&[(0, 8)], data.as_ptr(), true) };
+        assert_eq!((out, plan.is_empty()), (vec![(0, 8)], true));
+        assert!(other.tile_written(0));
     }
 
     const READ: &str = r#"
@@ -1070,7 +1696,7 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
         // (As `Paged::map`, with the test's choice of where the tiles lie.)
         let give = |tiles: &[u32]| {
             for &tile in tiles {
-                let runs = take_from(device, 1, room, false, pc).expect("a tile of the pool");
+                let runs = take_from(device, 1, room, false, if pc { Where::PcOnly } else { Where::Any }).expect("a tile of the pool");
                 assert_eq!(runs.len(), 1);
                 assert_eq!(runs[0].card, !pc, "where the tile lies");
                 let at = D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 };
@@ -1092,11 +1718,11 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
                 }
                 let mut state = paged.state.lock().unwrap();
                 set_bit(&mut state.mapped, tile);
-                state.runs.push((runs[0].place, runs[0].first, runs[0].tiles, runs[0].card));
-                STATS[if runs[0].card { 2 } else { 3 }].fetch_add(TILE, Ordering::Relaxed);
+                state.at[tile as usize] = pack(runs[0].place, runs[0].first);
                 if runs[0].card {
-                    crate::cardledger::place(crate::cardledger::Kind::PagedSpare, crate::cardledger::Kind::PagedTiles, TILE);
+                    set_bit(&mut state.card, tile);
                 }
+                count_tile(paged.class, runs[0].card, true);
             }
         };
         // What the CPU's side holds: a word that says where it is, everywhere.
@@ -1413,7 +2039,7 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
         let neighbours: Vec<_> = (0..3)
             .map(|_| {
                 let (other, other_paged) = make_on(&host.device, 16 * TILE).expect("a neighbour");
-                assert!(other_paged.map(host.queue(), &host.device, &other, &[0, 2, 4]));
+                assert!(other_paged.map(host.queue(), &host.device, &other, &Plan { fresh: vec![0, 2, 4], ..Default::default() }));
                 (other, other_paged)
             })
             .collect();
@@ -1428,15 +2054,16 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
             }
         }
         // SAFETY: the CPU's side is readable for the buffer's size.
-        let (ranges, fresh) = unsafe { paged.admit(&[(0, size)], cpu.as_ptr()) };
+        let (ranges, plan) = unsafe { paged.admit_by(&[(0, size)], cpu.as_ptr(), false) };
+        let fresh = plan.fresh.clone();
         assert_eq!(fresh, holding.iter().map(|&t| t as u32).collect::<Vec<_>>());
         assert_eq!(ranges, vec![(0, 3 * t), (7 * t, 9 * t), (20 * t, 24 * t), (39 * t, size)]);
         let mut neighbours = neighbours;
         let kept = neighbours.remove(1);
         drop(neighbours);
-        assert!(paged.map(host.queue(), &host.device, &buffer, &fresh));
-        let runs = paged.state.lock().unwrap().runs.len();
-        eprintln!("the buffer's {} tiles lie on {runs} runs of the pool", fresh.len());
+        assert!(paged.map(host.queue(), &host.device, &buffer, &plan));
+        let (on_card, in_pc) = paged.placed();
+        eprintln!("the buffer's {} tiles: {on_card} on the card, {in_pc} in the PC's memory", fresh.len());
         let back = host.read_back_buffer((TILES * t) as u64).expect("read-back memory");
         let list = host.new_list().expect("a list");
         // SAFETY: an open list; live buffers; the ranges lie in them.

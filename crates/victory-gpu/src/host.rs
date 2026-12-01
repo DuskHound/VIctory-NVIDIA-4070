@@ -5835,7 +5835,7 @@ struct CardTake<'a> {
     own: Option<send::Own>,
     /// `VICTORY_PAGE_BUFFERS`: per copy held page by page, the tiles that get memory right
     /// before the list of this take's send goes to the queue (`crate::pagebuf`).
-    pages: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<u32>)>,
+    pages: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::pagebuf::Plan)>,
 }
 
 /// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
@@ -8925,8 +8925,8 @@ impl Host {
                     before_send(&self.queue);
                     // `VICTORY_PAGE_BUFFERS`: the tiles this send writes for the first time get
                     // memory, on the queue ahead of the list that fills them whole.
-                    for (shadow, tiles) in &pages {
-                        shadow.pages_map(&self.queue, &self.device, tiles);
+                    for (shadow, plan) in &pages {
+                        shadow.pages_map(&self.queue, &self.device, plan);
                     }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -17398,6 +17398,7 @@ impl Meter {
         }
         crate::ramtrim::frame(crate::frame::current());
         crate::shadow::page_report(crate::frame::current());
+        crate::shadow::paged_sweep(crate::frame::current());
         if crate::alias_rt::on() {
             crate::alias_rt::report(crate::frame::current());
         }

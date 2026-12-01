@@ -508,6 +508,8 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     forget_regions(at, len);
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
+    // `VICTORY_PAGE_BUFFERS=2`: tiles of copies held page by page there give their memory back.
+    crate::shadow::paged_freed(at as u64, len as u64);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }

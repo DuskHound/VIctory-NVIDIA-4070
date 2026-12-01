@@ -152,3 +152,155 @@ fn a_copy_held_page_by_page_is_title_memory_on_the_card() {
     // SAFETY: the test's pages; every list has run.
     unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
 }
+
+/// `VICTORY_PAGE_BUFFERS=2` through the real path of a submission, for a window of title memory
+/// outside buffers whose CPU side is private memory of ours (the sparse mirror): tiles get memory
+/// for what the CPU wrote, in the PC's memory while the card is held back; a tile that is zeros
+/// again gives its memory back; a tile whose title memory is freed does too; a tile the card was
+/// declared to write keeps its memory when it is zeros again; tiles asked to move go to the card
+/// once it has room, their bytes with them. After every step the card's side is title memory.
+/// Run with `VICTORY_PAGE_BUFFERS=2` (else skipped).
+#[test]
+#[ignore = "on the adapter, with VICTORY_PAGE_BUFFERS=2: run it by name with --ignored --nocapture"]
+fn a_window_held_page_by_page_round_trip_in_mode_two() {
+    use crate::pagebuf::{Class, NO_CARD, STATS};
+    use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+    let host = crate::host::host().expect("D3D12 host required");
+    let (adapter, software) = host.adapter_name().unwrap_or_else(|| ("unknown".into(), false));
+    assert!(!software, "the host is on a software adapter; this test is for the card");
+    eprintln!("adapter {adapter}");
+    if !crate::pagebuf::two() || !super::cards() || !host.card_ready() {
+        eprintln!("not VICTORY_PAGE_BUFFERS=2 on an adapter of tiled resources tier 2, or no copies with two sides; skipped");
+        return;
+    }
+    // SAFETY: fresh zeroed pages of the test's own: title memory and the mirror (which the copy
+    // frees when it goes).
+    let base = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    // SAFETY: as above.
+    let mirror = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert!(base != 0 && mirror != 0);
+    // SAFETY: the test's pages; no list is in the air between the submissions.
+    let title = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, len) };
+    let (buffer, paged) = crate::pagebuf::make_as(&host.device, BYTES as u64, Class::Windows).expect("a reserved buffer");
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, mirror as *mut u8, gpu, base as u64, BYTES as u64);
+    shadow.window = true;
+    // (The mirror's `Drop` takes this off again.)
+    super::PRIVATE_CPU_BYTES.fetch_add(BYTES as u64, Ordering::Relaxed);
+    shadow.card = Some(super::Card {
+        staging: super::CardCpu::Private { address: mirror, size: BYTES as u64 },
+        before: Default::default(),
+        before_lock: Default::default(),
+        dirty: Default::default(),
+        sent: Default::default(),
+        touched: Default::default(),
+        me: Default::default(),
+        nomirror: Default::default(),
+        size: BYTES as u64,
+        arena: super::Arena::No,
+        system: true,
+        paged: Some(paged.clone()),
+        seen: None,
+        onepass: Default::default(),
+    });
+    let shadow = Arc::new(shadow);
+    super::carded(&shadow);
+    assert!(shadow.sparse_mirror(), "a private mirror of a copy held page by page is filled sparsely");
+    let readback = host.read_back_buffer(BYTES as u64).expect("readback");
+    let given = || paged.bytes().0 / TILE as u64;
+    let stat = |i: usize| STATS[i].load(Ordering::Relaxed);
+    let equal = |card: &[u8], step: &str| {
+        assert_eq!(first_difference(card, title(0, BYTES)), None, "{step}: the card's side is title memory");
+    };
+
+    // 1. All zeros: no tile has memory, and the mirror was not written.
+    NO_CARD.store(true, Ordering::Relaxed);
+    let spared = stat(19);
+    let card = submit(host, &shadow, &readback, |_| {}, "all zeros");
+    equal(&card, "all zeros");
+    assert_eq!(given(), 0);
+    eprintln!("mirror bytes left untouched: {} KiB", (stat(19) - spared) >> 10);
+
+    // 2. The CPU writes tiles 1, 3, 5 and 6: they get memory in the PC's memory.
+    for tile in [1usize, 3, 5, 6] {
+        title(tile * TILE + 64, 8).copy_from_slice(&[tile as u8, 1, 2, 3, 4, 5, 6, 7]);
+    }
+    let card = submit(host, &shadow, &readback, |_| {}, "tiles 1, 3, 5 and 6");
+    equal(&card, "tiles 1, 3, 5 and 6");
+    assert_eq!(given(), 4);
+    assert_eq!(paged.placed(), (0, 4), "in the PC's memory while the card is held back");
+
+    // 3. Tile 5 is zeros again: it gives its memory back, and the card reads zeros there.
+    let unmapped = stat(14);
+    title(5 * TILE + 64, 8).fill(0);
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 5 zeros again");
+    equal(&card, "tile 5 zeros again");
+    assert_eq!(given(), 3);
+    assert_eq!(stat(14), unmapped + 1);
+
+    // 4. The title frees tile 1's memory: it goes too. Then the title maps it again (zeros).
+    let freed = stat(15);
+    // SAFETY: the test's own pages.
+    unsafe { VirtualFree((base + TILE) as *mut _, TILE, MEM_DECOMMIT) };
+    crate::inplace::title_memory_freeing(base + TILE, TILE);
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 1 freed");
+    assert!(card[TILE..2 * TILE].iter().all(|&b| b == 0), "tile 1 reads zeros");
+    assert_eq!(given(), 2);
+    assert_eq!(stat(15), freed + 1);
+    // SAFETY: as above; committed again, zeros.
+    unsafe { VirtualAlloc((base + TILE) as *const _, TILE, MEM_COMMIT, PAGE_READWRITE) };
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 1 back");
+    equal(&card, "tile 1 back");
+
+    // 5. The card writes 256 bytes into tile 6 (declared): it keeps its memory when the title
+    // makes it zeros again.
+    let (upload, upload_data) = host.upload_buffer(256).expect("what the card writes");
+    // SAFETY: the mapping of 256 bytes.
+    unsafe { std::ptr::write_bytes(upload_data, 0x5a, 256) };
+    let in_six = 6 * TILE + 4096;
+    let card = submit(
+        host,
+        &shadow,
+        &readback,
+        |commands| {
+            shadow.gpu_writes(commands, (base + in_six) as u64, 256);
+            // SAFETY: an open list; the ranges lie in the buffers.
+            unsafe {
+                commands.list.ResourceBarrier(&[crate::host::transition(&shadow.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                commands.list.CopyBufferRegion(&shadow.buffer, in_six as u64, &upload, 0, 256);
+                commands.list.ResourceBarrier(&[crate::host::transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+        },
+        "the card writes tile 6",
+    );
+    equal(&card, "the card writes tile 6");
+    assert_eq!(title(in_six, 4), &[0x5a; 4], "landed in title memory");
+    assert!(paged.tile_written(6));
+    title(6 * TILE, TILE).fill(0);
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 6 zeros, written by the card");
+    equal(&card, "tile 6 zeros, written by the card");
+    assert_eq!(given(), 2, "a tile the card wrote keeps its memory");
+
+    // 6. The card has room again: tile 3 (in the PC's memory, never written by the card) moves,
+    // with its bytes; tile 6 (written by the card) stays.
+    NO_CARD.store(false, Ordering::Relaxed);
+    let moved = stat(16);
+    let (ranges, asked) = paged.want_card(16);
+    assert_eq!(asked, 1, "only tile 3 is asked to move");
+    shadow.card_changed_runs(ranges.into_iter());
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 3 moved to the card");
+    equal(&card, "tile 3 moved to the card");
+    assert_eq!(stat(16), moved + 1);
+    assert_eq!(paged.placed(), (1, 1));
+    // And it is read as before after a change.
+    title(3 * TILE + 200, 2).copy_from_slice(&[7, 7]);
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 3 changed on the card");
+    equal(&card, "tile 3 changed on the card");
+
+    eprintln!("{}", crate::pagebuf::line());
+    eprintln!("{}", crate::pagebuf::class_line());
+    drop(shadow);
+    // SAFETY: the test's pages; every list has run. (The mirror went with the copy.)
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
