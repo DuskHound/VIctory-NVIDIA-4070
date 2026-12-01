@@ -227,6 +227,184 @@ impl CardCpu {
     fn shared(&self) -> Option<&ID3D12Resource> {
         match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } | Self::File { .. } => None }
     }
+
+    /// The mirror's bytes when it is process memory of ours (private or a
+    /// file's view) that [`no_mirror`] may stop keeping; `None` for a shared
+    /// buffer, which the card may copy from.
+    fn droppable(&self) -> Option<u64> {
+        match self {
+            Self::Shared(_) => None,
+            Self::Private { size, .. } | Self::File { size, .. } => Some(*size),
+        }
+    }
+
+    /// [`no_mirror`]: the mirror at `data` is not kept. Its address stays
+    /// valid (a stray read or write finds some bytes, never a fault); its
+    /// pages leave the working set: private pages are discarded, a file's
+    /// view is trimmed (its pages go to the file).
+    fn discard(&self, data: *mut u8) {
+        let Some(size) = self.droppable() else {
+            return;
+        };
+        let Ok(size) = usize::try_from(size) else {
+            return;
+        };
+        match self {
+            Self::Private { .. } => {
+                use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_READWRITE, VirtualAlloc};
+                // SAFETY: the whole of this mirror's own VirtualAlloc region,
+                // committed; its bytes become undefined, the pages stay ours.
+                let failed = unsafe { DiscardVirtualMemory(data.cast(), size) } != 0;
+                if failed {
+                    // SAFETY: as above; MEM_RESET leaves the range committed.
+                    unsafe { VirtualAlloc(data.cast_const().cast(), size, MEM_RESET, PAGE_READWRITE) };
+                }
+            }
+            Self::File { .. } => {
+                use windows_sys::Win32::System::Memory::VirtualUnlock;
+                // SAFETY: this mirror's own mapped view. On pages that are not
+                // locked VirtualUnlock takes them out of the working set (and
+                // says ERROR_NOT_LOCKED); the view and its bytes stay.
+                unsafe { VirtualUnlock(data.cast_const().cast(), size) };
+            }
+            Self::Shared(_) => {}
+        }
+    }
+}
+
+/// Whether copies in the card's memory keep no CPU mirror while no shader
+/// writes them (`VICTORY_NO_MIRROR=1`; off by default, and then nothing here
+/// changes a thing).
+///
+/// A copy with two sides kept a mirror of title memory in the PC's memory
+/// (`Card::staging`, [`CardCpu`]): refreshes copy title memory into it and
+/// the submission's sends take their bytes out of it ([`crate::host`]'s
+/// `send`). For a copy no shader writes it holds nothing title memory does
+/// not, and what the title wrote is found by write watching on title memory
+/// itself (`copied`), not by the mirror. With the switch such a copy is
+/// "mirrorless" ([`NoMirror`]): a refresh only notes what goes up, and the
+/// send takes the bytes out of title memory (`crate::host::copy_mapped`) at
+/// the same point of the submission's preparation as it took them out of the
+/// mirror (under the submission lock, after the submission's own steps and
+/// refreshes, before the next submission's). A copy starts mirrorless; a
+/// shader write declared for it (any path: [`Shadow::note_shader_write`])
+/// fills the mirror again from title memory and sends the copy whole before
+/// the lists that write it run, so the mirror is again what the card's side
+/// holds, the baseline the landing compares against. One whose shaders have
+/// written nothing for [`no_mirror_frames`] frames, with nothing of theirs in
+/// the air, lets its mirror go again ([`release_idle_mirrors`]).
+///
+/// Only mirrors in process memory ([`CardCpu::Private`], [`CardCpu::File`]:
+/// `VICTORY_CARD_CPU_HEAP` or the mirror files) and not copies whose refreshes
+/// compare with the mirror (`changes_only`, [`send_changed`], [`keep_left`]).
+pub(crate) fn no_mirror() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_NO_MIRROR").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(frames = no_mirror_frames(), "VICTORY_NO_MIRROR=1: copies in the card's memory keep no CPU mirror while no shader writes them");
+        }
+        on
+    })
+}
+
+/// Frames without a shader write after which a copy's mirror is let go
+/// again (`VICTORY_NO_MIRROR_FRAMES`, 1800 unset).
+fn no_mirror_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_NO_MIRROR_FRAMES").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(1800)
+    })
+}
+
+/// A copy that had its mirror made again this many times keeps it.
+const NO_MIRROR_REVIVALS: u32 = 2;
+
+/// [`no_mirror`]'s state of one copy in the card's memory.
+#[derive(Default)]
+struct NoMirror {
+    /// The mirror is not kept: sends read title memory, refreshes write
+    /// nothing into it. Set and cleared under `copy_lock`.
+    off: std::sync::atomic::AtomicBool,
+    /// The frame of the last shader write declared (0: none yet).
+    wrote: AtomicU64,
+    /// Times the mirror was made again after it was let go.
+    revived: std::sync::atomic::AtomicU32,
+}
+
+/// [`no_mirror`]: mirror bytes not kept now; mirrors let go since the start
+/// and their bytes; mirrors made again and their bytes.
+static NO_MIRROR_NOW: AtomicU64 = AtomicU64::new(0);
+static NO_MIRROR_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Bytes the sends took out of title memory for copies that keep no mirror,
+/// since [`mirror_line`] last said.
+static NO_MIRROR_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// The sends took `bytes` out of title memory ([`no_mirror`]).
+pub(crate) fn sent_from_title(bytes: u64) {
+    NO_MIRROR_SENT.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// The memory line's figure of mirrors (`crate::procmem`): bytes of CPU
+/// mirrors in private memory and in files' views, less those not kept now.
+pub(crate) fn mirror_bytes() -> [u64; 3] {
+    [
+        PRIVATE_CPU_BYTES.load(Ordering::Relaxed),
+        FILE_CPU_BYTES.load(Ordering::Relaxed),
+        NO_MIRROR_NOW.load(Ordering::Relaxed),
+    ]
+}
+
+/// With [`no_mirror`]: at most once in 600 frames, beside the card's line,
+/// what the mirrors hold and what was let go.
+pub(crate) fn mirror_line() {
+    if !no_mirror() {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let last = LAST.load(Ordering::Relaxed);
+    if frame < last + 600 || LAST.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let mb = |b: u64| b >> 20;
+    let [private, file, off] = mirror_bytes();
+    let [releases, released, revivals, revived] = NO_MIRROR_STATS.each_ref().map(|s| s.load(Ordering::Relaxed));
+    let sent = NO_MIRROR_SENT.swap(0, Ordering::Relaxed);
+    let frames = frame.saturating_sub(last).max(1) as f64;
+    tracing::info!(
+        "CPU mirrors of copies in the card's memory (VICTORY_NO_MIRROR=1): {} MB held ({} MB private, {} MB in files' views, \
+         less {} MB not kept now); since the start {releases} let go ({} MB), {revivals} made again for shader writes ({} MB); \
+         {:.2} MB a frame sent up out of title memory",
+        mb((private + file).saturating_sub(off)),
+        mb(private),
+        mb(file),
+        mb(off),
+        mb(released),
+        mb(revived),
+        sent as f64 / frames / f64::from(1u32 << 20),
+    );
+}
+
+/// With [`no_mirror`]: copies whose shaders wrote nothing for
+/// [`no_mirror_frames`] frames let their mirrors go. Looked at once in 60
+/// frames, by the thread that sweeps ([`let_go_idle`]).
+fn release_idle_mirrors() {
+    if !no_mirror() {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let last = LAST.load(Ordering::Relaxed);
+    if frame < last + 60 || LAST.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let carded: Vec<Arc<Shadow>> =
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
+    for shadow in carded {
+        shadow.release_mirror(frame);
+    }
 }
 
 impl Drop for CardCpu {
@@ -300,6 +478,8 @@ struct Card {
     /// The copy itself, set once it is in an `Arc` ([`carded`]): put on
     /// [`TOUCHED`] when `touched` is set.
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    /// With [`no_mirror`]: whether `staging` is kept.
+    nomirror: NoMirror,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
     /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
@@ -633,6 +813,8 @@ fn carded(shadow: &Arc<Shadow>) {
         crate::pagemap::card_copy(shadow.start, shadow.len, true);
     }
     let _ = card.me.set(Arc::downgrade(shadow));
+    // [`no_mirror`]: a new copy no shader wrote yet keeps no mirror.
+    shadow.start_mirrorless();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.push(Arc::downgrade(shadow));
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
@@ -1267,6 +1449,7 @@ fn card_late_windows() {
             sent: Mutex::default(),
             touched: Default::default(),
             me: std::sync::OnceLock::new(),
+            nomirror: NoMirror::default(),
             size: len,
             arena: Arena::No,
             system: false,
@@ -1436,7 +1619,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().map.values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
+    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1 && !s.mirrorless());
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -6075,6 +6258,9 @@ impl Drop for Shadow {
             if card.before.get_mut().is_some() {
                 CARD_BYTES[1].fetch_sub(card_before_bytes(card.size), Ordering::Relaxed);
             }
+            if *card.nomirror.off.get_mut() {
+                NO_MIRROR_NOW.fetch_sub(card.staging.droppable().unwrap_or(0), Ordering::Relaxed);
+            }
         }
     }
 }
@@ -6659,6 +6845,7 @@ pub(crate) fn let_go_idle() {
     crate::gpu_owned::sweep_idle(300);
     const IDLE_FRAMES: u64 = 4;
     crate::clobber::tick();
+    release_idle_mirrors();
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
     let gone: Vec<Arc<Shadow>> = {
@@ -6806,7 +6993,7 @@ fn same_bytes() {
     }
     copies.retain(|s| s.place.is_none());
     let mapped = copies.iter().filter(|s| s.mapped).count();
-    copies.retain(|s| !s.mapped && !s.data.is_null());
+    copies.retain(|s| !s.mapped && !s.data.is_null() && !s.mirrorless());
 
     // Bytes: looked at, whole copies alike, pieces alike (windows,
     // buffers, card copies), pieces of zeros; then the host buffers'
@@ -7246,14 +7433,14 @@ impl Shadow {
             // shortcut (pre-existing, not placement's): a host copy of the same bytes that a
             // shader writes through a *different* copy is not told: the card's writes are not
             // seen by write watching.
-            self.written.store(true, Ordering::Relaxed);
+            self.mark_written();
             let len = len.min(self.left(address));
             list.defer_gpu_write(self, address as usize, len as usize);
             return;
         }
         // `VICTORY_UNIFIED_BACK`: the memory class of each piece decides.
         if unified_back().is_some() {
-            self.written.store(true, Ordering::Relaxed);
+            self.mark_written();
             let wc_left = if wc_pieces_any() {
                 wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window
             } else {
@@ -7280,7 +7467,7 @@ impl Shadow {
         {
             let clamped = len.min(self.left(address));
             list.note_batch_write(address, clamped);
-            self.written.store(true, Ordering::Relaxed);
+            self.mark_written();
             self.leaves(address, clamped);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
             if unified_stats() {
@@ -7288,11 +7475,12 @@ impl Shadow {
             }
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
+        self.mark_written();
         let len = len.min(self.left(address));
         if crate::gpu_owned::on() && self.gpu_owned_ready() {
             // The bytes stay on the card until the title's CPU touches them
             // (`crate::gpu_owned`).
+            self.note_shader_write();
             list.defer_gpu_owned(self, address as usize, len as usize);
             return;
         }
@@ -7319,7 +7507,7 @@ impl Shadow {
             if len == 0 {
                 return;
             }
-            self.written.store(true, Ordering::Relaxed);
+            self.mark_written();
             let wc_left = if wc_pieces_any() {
                 wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window
             } else {
@@ -7343,7 +7531,7 @@ impl Shadow {
         {
             let clamped = len.min(self.left(address));
             list.note_batch_write(address, clamped);
-            self.written.store(true, Ordering::Relaxed);
+            self.mark_written();
             self.leaves(address, clamped);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
             if unified_stats() {
@@ -7356,6 +7544,7 @@ impl Shadow {
             return;
         }
         if crate::gpu_owned::on() && !gpu_ro_skip() && self.gpu_owned_ready() {
+            self.note_shader_write();
             list.defer_gpu_owned(self, address as usize, len as usize);
             return;
         }
@@ -7383,7 +7572,7 @@ impl Shadow {
                 }
             }
             if !ranges.is_empty() {
-                self.written.store(true, Ordering::Relaxed);
+                self.mark_written();
                 for (a, b) in ranges {
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(a, b - a, pipeline);
@@ -7392,7 +7581,7 @@ impl Shadow {
             }
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
+        self.mark_written();
         #[cfg(feature = "diagnostics")]
         crate::host::wide_write(address, len, pipeline);
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -7432,6 +7621,8 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // (Before the submission's sends are taken, [`no_mirror`].)
+        self.note_shader_write();
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // With the copy-back on its own thread: counted for this submission
@@ -8512,7 +8703,12 @@ impl Shadow {
         crate::backing::refreshed(from, to - from);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        {
+            // With [`no_mirror`] a copy's mirror is let go and made again
+            // under `copy_lock`: not in the middle of this copy.
+            let _lock = no_mirror().then(|| self.copy_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            self.copy(from, to);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -8566,7 +8762,7 @@ impl Shadow {
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) || self.mirrorless() {
             return;
         }
         const SAMPLE: usize = 256;
@@ -9016,7 +9212,9 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        if self.card.is_some() && from < to && crate::host::upcheck::on() {
+        if self.mirrorless() {
+            // [`no_mirror`]: no mirror to fill; the send reads title memory.
+        } else if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
@@ -9038,10 +9236,183 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// [`no_mirror`]: whether this copy's mirror may be let go at all: one
+    /// in process memory of ours, of a copy whose refreshes do not compare
+    /// title memory with it.
+    fn mirror_droppable(&self) -> bool {
+        no_mirror()
+            && self.place.is_none()
+            && !self.mapped
+            && self.card.as_ref().is_some_and(|c| c.staging.droppable().is_some() && c.arena == Arena::No)
+            && crate::host::own_sends()
+            && !crate::host::upcheck::on()
+            && !send_changed()
+            && !self.changes_only.load(Ordering::Relaxed)
+            && !self.left.load(Ordering::Relaxed)
+    }
+
+    /// [`no_mirror`]: whether the copy keeps no mirror now (its sends read
+    /// title memory).
+    pub(crate) fn mirrorless(&self) -> bool {
+        self.card.as_ref().is_some_and(|c| c.nomirror.off.load(Ordering::Acquire))
+    }
+
+    /// The CPU side's bytes at offsets `[at, at + n)` into `to`: the
+    /// mirror's, or title memory's for a copy that keeps none
+    /// ([`Shadow::mirrorless`]).
+    ///
+    /// # Safety
+    /// `[at, at + n)` lies inside the copy and `to` has room for `n` bytes.
+    pub(crate) unsafe fn read_side(&self, at: usize, to: *mut u8, n: usize) {
+        if self.mirrorless() {
+            crate::host::copy_mapped(to, (self.start as usize + at) as *const u8, n, false);
+        } else {
+            // SAFETY: the caller's.
+            unsafe { std::ptr::copy_nonoverlapping(self.data.add(at).cast_const(), to, n) };
+        }
+    }
+
+    /// [`no_mirror`]: a copy just made keeps no mirror until a shader write
+    /// is declared for it.
+    fn start_mirrorless(&self) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if !self.mirror_droppable() || self.written() {
+            return;
+        }
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if card.nomirror.wrote.load(Ordering::SeqCst) != 0 || card.nomirror.off.load(Ordering::SeqCst) {
+            return;
+        }
+        card.nomirror.off.store(true, Ordering::SeqCst);
+        // (A write declared meanwhile saw `off` or is seen here.)
+        if card.nomirror.wrote.load(Ordering::SeqCst) != 0 {
+            card.nomirror.off.store(false, Ordering::SeqCst);
+            return;
+        }
+        NO_MIRROR_NOW.fetch_add(card.staging.droppable().unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Shaders were declared to write the copy (any of the ways: views,
+    /// copies, picked views, bytes left on the card). With [`no_mirror`]: the
+    /// frame is noted, and a copy that keeps no mirror gets it back now,
+    /// before anything compares with it ([`Shadow::revive_mirror`]).
+    pub(crate) fn note_shader_write(&self) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if !no_mirror() {
+            return;
+        }
+        card.nomirror.wrote.store(crate::frame::current().max(1), Ordering::SeqCst);
+        if card.nomirror.off.load(Ordering::SeqCst) {
+            self.revive_mirror();
+        }
+    }
+
+    /// `written`, and [`Shadow::note_shader_write`].
+    fn mark_written(&self) {
+        self.written.store(true, Ordering::Relaxed);
+        self.note_shader_write();
+    }
+
+    /// [`no_mirror`]: the mirror is made again from title memory, whole, and
+    /// the copy goes up whole with the next submission's sends: that is
+    /// taken before the lists of the submission that declared the write run
+    /// (the declaration is made while it is recorded or prepared), so from
+    /// then on the mirror is what the card's side holds, as if it had always
+    /// been kept.
+    fn revive_mirror(&self) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !card.nomirror.off.load(Ordering::SeqCst) {
+            return;
+        }
+        let len = self.len as usize;
+        // (Pages that are not there read as zeros.)
+        crate::host::copy_mapped(self.data, self.start as *const u8, len, false);
+        self.forget_taken();
+        card.nomirror.off.store(false, Ordering::SeqCst);
+        let size = card.staging.droppable().unwrap_or(0);
+        NO_MIRROR_NOW.fetch_sub(size, Ordering::Relaxed);
+        NO_MIRROR_STATS[2].fetch_add(1, Ordering::Relaxed);
+        NO_MIRROR_STATS[3].fetch_add(size, Ordering::Relaxed);
+        card.nomirror.revived.fetch_add(1, Ordering::Relaxed);
+        self.changed(0, len);
+        self.card_changed(0, len);
+    }
+
+    /// [`no_mirror`]: a copy whose shaders wrote nothing for
+    /// [`no_mirror_frames`] frames before `frame`, and of whose writes
+    /// nothing is in the air or being landed, lets its mirror go. Its
+    /// `copied` stamps and ranges taken whole are forgotten, so the next
+    /// refresh of each range sends it again (out of title memory).
+    fn release_mirror(&self, frame: u64) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if card.nomirror.off.load(Ordering::Relaxed)
+            || card.nomirror.revived.load(Ordering::Relaxed) >= NO_MIRROR_REVIVALS
+            || !self.mirror_droppable()
+        {
+            return;
+        }
+        let wrote = card.nomirror.wrote.load(Ordering::SeqCst);
+        if frame < wrote.saturating_add(no_mirror_frames())
+            || self.has_pending.load(Ordering::Acquire)
+            || self.landing.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // (`pending` empty: no flight declared a range of it, `Flights`.)
+        if card.nomirror.off.load(Ordering::SeqCst) || self.has_pending.load(Ordering::Acquire) || self.landing.load(Ordering::Acquire) {
+            return;
+        }
+        card.nomirror.off.store(true, Ordering::SeqCst);
+        // (A write declared meanwhile saw `off` and waits for the lock, or is
+        // seen here.)
+        if card.nomirror.wrote.load(Ordering::SeqCst) != wrote {
+            card.nomirror.off.store(false, Ordering::SeqCst);
+            return;
+        }
+        self.forget_taken();
+        card.staging.discard(self.data);
+        let size = card.staging.droppable().unwrap_or(0);
+        NO_MIRROR_NOW.fetch_add(size, Ordering::Relaxed);
+        NO_MIRROR_STATS[0].fetch_add(1, Ordering::Relaxed);
+        NO_MIRROR_STATS[1].fetch_add(size, Ordering::Relaxed);
+    }
+
+    /// Every page and range of the copy counts as never taken: the next
+    /// refresh of each copies (and sends) it again. The caller holds
+    /// `copy_lock`.
+    fn forget_taken(&self) {
+        for stamp in self.copied.iter() {
+            stamp.store(0, Ordering::Release);
+        }
+        let seq = self.ranged_seq.load(Ordering::Relaxed);
+        self.ranged_seq.store(seq + 1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        for slot in self.ranged.iter().chain(self.memo.iter()) {
+            slot.0.store(0, Ordering::Relaxed);
+            slot.1.store(0, Ordering::Relaxed);
+            slot.2.store(0, Ordering::Relaxed);
+        }
+        self.ranged_seq.store(seq + 2, Ordering::Release);
+    }
+
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
         self.changes_only.store(true, Ordering::Relaxed);
+        // Its refreshes compare with the mirror from here on ([`no_mirror`]).
+        if self.mirrorless() {
+            self.revive_mirror();
+        }
     }
 
     /// Whether shaders store in it by address what is not declared
@@ -9136,6 +9507,11 @@ impl Shadow {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
+        // (Declared written when the copy was recorded, so it has its mirror
+        // again by now, [`no_mirror`]; else it gets it here.)
+        if self.mirrorless() {
+            self.note_shader_write();
+        }
         let _merging = self.merge_write_pages(
             (self.start as usize + from) / PAGE,
             (self.start as usize + to).div_ceil(PAGE),
@@ -9457,6 +9833,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                nomirror: NoMirror::default(),
                 size: len.next_multiple_of(PIECE as u64),
                 arena: Arena::No,
                 system: false,
@@ -9620,7 +9997,7 @@ impl Shadow {
 
 #[cfg(test)]
 mod land_tests {
-    use super::{Card, PIECE, Shadow};
+    use super::{Card, NoMirror, PIECE, Shadow};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -9682,11 +10059,81 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                nomirror: NoMirror::default(),
             size: len as u64,
             arena: super::Arena::No,
             system: false,
         });
         Some(shadow)
+    }
+
+    /// `VICTORY_NO_MIRROR`: a copy that keeps no mirror reads its CPU side
+    /// out of title memory, one that keeps it out of the mirror; letting the
+    /// mirror go forgets every page and range taken, so each goes up again.
+    #[test]
+    fn a_copy_without_its_mirror_reads_title_memory_and_forgets_what_it_took() {
+        const LEN: usize = 2 * crate::watch::PAGE;
+        let title = memory(LEN, false);
+        let Some(copy) = copy_of(title, LEN) else {
+            return;
+        };
+        // SAFETY: our own allocation of LEN bytes.
+        unsafe { std::ptr::write_bytes(title as *mut u8, 0x5a, LEN) };
+        let mut out = [0xffu8; 64];
+        // SAFETY: inside the copy; `out` has room.
+        unsafe { copy.read_side(100, out.as_mut_ptr(), out.len()) };
+        assert!(out.iter().all(|&b| b == 0), "the mirror's zeros while it is kept");
+        copy.card.as_ref().unwrap().nomirror.off.store(true, std::sync::atomic::Ordering::Release);
+        assert!(copy.mirrorless());
+        // SAFETY: as above.
+        unsafe { copy.read_side(100, out.as_mut_ptr(), out.len()) };
+        assert!(out.iter().all(|&b| b == 0x5a), "title memory's bytes without it");
+        for stamp in copy.copied.iter() {
+            stamp.store(7, std::sync::atomic::Ordering::Relaxed);
+        }
+        copy.ranged[0].1.store(LEN, std::sync::atomic::Ordering::Relaxed);
+        copy.ranged[0].2.store(7, std::sync::atomic::Ordering::Relaxed);
+        {
+            let _lock = copy.copy_lock.lock().unwrap();
+            copy.forget_taken();
+        }
+        assert!(copy.copied.iter().all(|s| s.load(std::sync::atomic::Ordering::Relaxed) == 0));
+        assert_eq!(copy.ranged_lockfree(title, title + LEN), 0, "no range is known as taken whole");
+        assert_eq!(copy.ranged_seq.load(std::sync::atomic::Ordering::Relaxed) & 1, 0);
+        copy.card.as_ref().unwrap().nomirror.off.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// `VICTORY_NO_MIRROR`: a mirror let go keeps its address: private pages
+    /// discarded and a file's view out of the working set can still be read
+    /// and written.
+    #[test]
+    fn a_mirror_let_go_keeps_its_address() {
+        use std::sync::atomic::Ordering;
+        const LEN: usize = 4 << 16;
+        use windows_sys::Win32::System::Memory as mem;
+        // SAFETY: a plain allocation, owned by the mirror below.
+        let address = unsafe { mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as usize;
+        assert_ne!(address, 0);
+        super::PRIVATE_CPU_BYTES.fetch_add(LEN as u64, Ordering::Relaxed);
+        let private = super::CardCpu::Private { address, size: LEN as u64 };
+        let folder = tempfile::tempdir().unwrap();
+        let mut storage = crate::fileback::MappedStorage::new(folder.path(), LEN).unwrap();
+        let file_data = storage.as_mut_ptr();
+        super::FILE_CPU_BYTES.fetch_add(LEN as u64, Ordering::Relaxed);
+        let file = super::CardCpu::File { _storage: storage, size: LEN as u64 };
+        for (mirror, data) in [(&private, address as *mut u8), (&file, file_data)] {
+            assert_eq!(mirror.droppable(), Some(LEN as u64));
+            // SAFETY: the mirror's LEN bytes, ours alone.
+            unsafe { std::ptr::write_bytes(data, 0x77, LEN) };
+            mirror.discard(data);
+            // SAFETY: as above: still mapped after the discard.
+            unsafe {
+                std::ptr::write_bytes(data, 0x33, LEN);
+                assert_eq!(data.add(LEN - 1).read_volatile(), 0x33);
+            }
+        }
+        drop(private);
+        drop(file);
     }
 
     /// Memory that stays (`crate::watch` knows its addresses): private, or a
@@ -10434,6 +10881,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                nomirror: NoMirror::default(),
                 size,
                 arena: Arena::No,
                 system: !on_card,
@@ -10856,6 +11304,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
+        nomirror: NoMirror::default(),
         size: len,
         arena,
         system: false,
@@ -11007,6 +11456,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             sent: Mutex::default(),
             touched: Default::default(),
             me: std::sync::OnceLock::new(),
+            nomirror: NoMirror::default(),
             size: len,
             arena: Arena::No,
             system: !on_card,

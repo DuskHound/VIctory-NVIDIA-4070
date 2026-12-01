@@ -683,7 +683,10 @@ mod tests {
         unsafe { std::ptr::write_bytes(mapped, 0xcc, 16) };
         run(host, |list| {
             // SAFETY: these ranges fit both buffers; keep holds the upload through the fence.
-            unsafe { host.snapshot_private_ranges(list, &dest, source.as_ptr(), &[(2, 5), (9, 13)], &mut keep) };
+            let from = source.as_ptr() as usize;
+            // SAFETY: the ranges lie inside `source`.
+            let read = |a: usize, to: *mut u8, n: usize| unsafe { std::ptr::copy_nonoverlapping((from + a) as *const u8, to, n) };
+            unsafe { host.snapshot_private_ranges(list, &dest, read, &[(2, 5), (9, 13)], &mut keep) };
             source.fill(0xff);
         }).expect("GPU copy completed");
         // SAFETY: the fence in run completed and the mapping is still live.
