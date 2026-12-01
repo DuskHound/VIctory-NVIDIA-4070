@@ -1095,11 +1095,34 @@ thread_local! {
 }
 
 /// Runs `f` with the textures it makes in blocks parked ([`park_on`]).
-#[allow(dead_code)]
 pub(crate) fn parked_next<T>(f: impl FnOnce() -> T) -> T {
     let was = PARK_NEXT.with(|p| p.replace(true));
     let out = f();
     PARK_NEXT.with(|p| p.set(was));
+    out
+}
+
+/// Whether `texture` lies in a parked block (`Some(true)`), a card block
+/// (`Some(false)`), or in no block of the pools (`None`).
+pub(crate) fn is_parked(texture: &ID3D12Resource) -> Option<bool> {
+    let (pool, _) = block_of(texture)?;
+    let at = |p: &'static Mutex<Pool<ID3D12Heap>>| std::ptr::from_ref(p) as usize;
+    Some(pool == at(&PARKED) || pool == at(&PARKED_SMALL))
+}
+
+/// The card's texture blocks (both pools, as [`block_of`] names them) and the
+/// thousandths of each that pieces hold.
+pub(crate) fn card_block_fullness() -> std::collections::HashMap<(usize, usize), u64> {
+    let mut out = std::collections::HashMap::new();
+    for pool in [&TEXTURES, &SMALL] {
+        let at = std::ptr::from_ref(pool) as usize;
+        let p = lock(pool);
+        for (i, block) in p.blocks.iter().enumerate() {
+            if let Some(block) = block {
+                out.insert((at, i), block.held.saturating_mul(1000) / block.size.max(1));
+            }
+        }
+    }
     out
 }
 
@@ -2225,7 +2248,7 @@ impl<const N: usize> Period<N> {
 /// The line of `VICTORY_TEX_PARK=1` every [`PARK_EVERY`] frames (texture
 /// passes call it).
 pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
-    static PERIOD: Mutex<Period<9>> = Mutex::new(Period::new());
+    static PERIOD: Mutex<Period<13>> = Mutex::new(Period::new());
     let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
     let now = [
         load(&PARK[PARK_MADE]),
@@ -2237,9 +2260,14 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
         load(&crate::draw::PARK_PASS_FULL),
         load(&crate::resource::SMALL_COUNTS[0]),
         load(&PARK[PARK_BLOCKS_MADE]),
+        load(&crate::resource::PARK_MOVES[0]),
+        load(&crate::resource::PARK_MOVES[1]),
+        load(&crate::resource::PARK_MOVES[2]),
+        load(&crate::resource::PARK_MOVES[3]),
     ];
     let Some((from, grew)) = lock(&PERIOD).close(frame, now) else { return };
-    let [made, made_bytes, refused, hole, admitted, not_parkable, pass_full, small, blocks_made] = grew;
+    let [made, made_bytes, refused, hole, admitted, not_parkable, pass_full, small, blocks_made, out_n, out_bytes, back_n, back_bytes] =
+        grew;
     let [parked, parked_bytes] = parked_now();
     let [park_blocks, park_free, card_blocks, card_free] = park_blocks();
     let mb = |b: u64| b >> 20;
@@ -2249,7 +2277,7 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
          texture blocks on the card {} ({} MB, {} MB free in them); parked now {} textures, {} MB in {} blocks of the PC's \
          memory ({} MB, {} MB free in them); this period: whole copies let be made with no card room {} (not parkable, went \
          the old way {}), parked {} ({} MB), placed in a card hole with card blocks shut {}, card blocks refused {}, parked \
-         blocks made {}, slots left for the next pass by its byte cap {}; made small {} (the aim: 0), waiting to grow now {} \
+         blocks made {}, slots left for the next pass by its byte cap {}; moves (VICTORY_TEX_PARK=2): card copies parked {} ({} MB), parked copies \n         brought back to the card {} ({} MB); made small {} (the aim: 0), waiting to grow now {} \
          (the aim: 0)",
         mb(used),
         mb(budget),
@@ -2270,6 +2298,10 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
         refused,
         blocks_made,
         pass_full,
+        out_n,
+        mb(out_bytes),
+        back_n,
+        mb(back_bytes),
         small,
         crate::resource::small_waiting(),
     );

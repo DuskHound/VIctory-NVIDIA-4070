@@ -22,6 +22,16 @@ mod demote;
 #[cfg(windows)]
 mod texres;
 
+/// `VICTORY_TEX_PARK=2`: host copies moved whole between the card and the
+/// PC's memory to keep the card under its target.
+#[cfg(windows)]
+mod park;
+
+/// Since the start, by `VICTORY_TEX_PARK=2`: copies parked and their bytes,
+/// copies brought back to the card and their bytes (`crate::pool`'s line).
+#[cfg(windows)]
+pub(crate) use park::MOVES as PARK_MOVES;
+
 /// Whether texture residency is on (`VICTORY_TEX_RESIDENCY=1` with
 /// `VICTORY_SAMPLED_MARKS=1`).
 #[cfg(windows)]
@@ -1637,6 +1647,9 @@ struct Hosted {
     /// host copy (a draw, a copy, a list; `crate::descriptor::describing`
     /// says which is which); 0 never.
     asked: std::sync::atomic::AtomicU64,
+    /// Its next host copy is made in the PC's memory (`VICTORY_TEX_PARK=2`,
+    /// [`park`]): set when the copy is parked, cleared when it is promoted.
+    park: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2584,6 +2597,10 @@ fn hosted_with(
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
         let created = match texture {
             Some(texture) => Ok(Some((texture, None))),
+            // Parked by the moves ([`park`]): made in the PC's memory.
+            None if r.host.park.load(Relaxed) && crate::pool::park_on() => {
+                crate::pool::parked_next(|| create(&r.desc.levels_from(base), r.host.state, clear, false, alias))
+            }
             None => create(&r.desc.levels_from(base), r.host.state, clear, false, alias),
         };
         let (texture, aliased_rt) = match created {
@@ -3916,6 +3933,7 @@ pub(crate) fn let_go_idle() {
     // (Its own thread, started once; nothing when off.)
     demote::start();
     texres::start();
+    park::start();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -6477,6 +6495,7 @@ fn hand_out_resource(
             twin_tried: std::sync::atomic::AtomicBool::new(false),
             small: std::sync::atomic::AtomicU32::new(0),
             asked: std::sync::atomic::AtomicU64::new(0),
+            park: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
