@@ -20,6 +20,32 @@ thread_local! {
     /// (`crate::draw::State::heap_textures`): its waits for the locks below
     /// are counted apart from other threads' ([`LOCK_WAITS`]).
     pub(crate) static IN_TEXTURE_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while this thread makes a host descriptor of a slot
+    /// ([`Describing`]): a host copy asked for then is no use of it.
+    static DESCRIBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread asks for host copies to make slots, not to use them:
+/// the texture pass, or the making of a host descriptor. Texture residency
+/// mode 2 (`VICTORY_TEX_RESIDENCY=2`) counts a host copy as asked for by a
+/// list only when it is not ([`crate::resource`]'s `Hosted::asked`).
+pub(crate) fn describing() -> bool {
+    IN_TEXTURE_PASS.get() || DESCRIBING.get()
+}
+
+/// [`describing`] for as long as it lives.
+pub(crate) struct Describing(bool);
+
+impl Describing {
+    pub(crate) fn enter() -> Describing {
+        Describing(DESCRIBING.replace(true))
+    }
+}
+
+impl Drop for Describing {
+    fn drop(&mut self) {
+        DESCRIBING.set(self.0);
+    }
 }
 
 /// Nanoseconds threads waited for a lock another thread held, since the
@@ -2086,6 +2112,7 @@ fn wait_for(resource: usize, handle: u64) {
     }
     if many || now {
         // Makes it, and notes it made.
+        let _describing = Describing::enter();
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making
@@ -2320,10 +2347,18 @@ pub(crate) struct LastUse {
     /// a sampler heap's), or the marks cannot say for it: its use is not
     /// known, and the texture is never evicted.
     pub(crate) unknown: bool,
-    /// The last frame in which one of them was used (0: none known).
+    /// The last frame in which one of them was used (0: none known), as
+    /// mode 1 counts use: marked, or shown by a table read or not.
     pub(crate) last: u64,
     /// The title slots, to look at again cheaply while it is evicted.
     pub(crate) watch: Vec<WatchSlot>,
+    /// Apart, for mode 2 (`VICTORY_TEX_RESIDENCY=2`) and the report: the
+    /// last frame a shader marked one of them, a draw read one through its
+    /// table (the shader names the entry), and a table merely spanned one
+    /// (0: never).
+    pub(crate) marked: u64,
+    pub(crate) table_read: u64,
+    pub(crate) table_spanned: u64,
 }
 
 #[cfg(windows)]
@@ -2331,7 +2366,15 @@ impl LastUse {
     /// What one slot adds: whether it is a title slot of a view heap, the
     /// frame a draw's table last showed it (`None`: never), and what the
     /// marks say (`None`: they cannot say; `Some(None)`: never marked).
+    #[cfg(test)]
     pub(crate) fn add(&mut self, title: bool, tabled: Option<u64>, marked: Option<Option<u64>>) {
+        self.add_read(title, tabled, None, marked);
+    }
+
+    /// [`LastUse::add`], with the frame a draw last read the slot through
+    /// its table (`table_read`, `None`: never or not kept) apart from the
+    /// frame a table last showed it at all (`tabled`).
+    pub(crate) fn add_read(&mut self, title: bool, tabled: Option<u64>, table_read: Option<u64>, marked: Option<Option<u64>>) {
         self.slots += 1;
         if !title {
             self.unknown = true;
@@ -2339,12 +2382,25 @@ impl LastUse {
         }
         if let Some(frame) = tabled {
             self.last = self.last.max(frame);
+            self.table_spanned = self.table_spanned.max(frame);
+        }
+        if let Some(frame) = table_read {
+            self.table_read = self.table_read.max(frame);
         }
         match marked {
             None => self.unknown = true,
-            Some(Some(frame)) => self.last = self.last.max(frame),
+            Some(Some(frame)) => {
+                self.last = self.last.max(frame);
+                self.marked = self.marked.max(frame);
+            }
             Some(None) => {}
         }
+    }
+
+    /// The last use as mode 2 counts it: a shader marked a slot, or a draw
+    /// read one through its table; a table that only spans it is no use.
+    pub(crate) fn sampled(&self) -> u64 {
+        self.marked.max(self.table_read)
     }
 }
 
@@ -2385,10 +2441,10 @@ pub(crate) fn last_use(
             continue;
         };
         let heap_id = host.id();
-        for (index, raw, title, stamp) in host.slots_stamped(raws) {
+        for (index, raw, title, stamp, read) in host.slots_stamped(raws) {
             let marked = crate::sampled::last_marked(index, marks_from);
             let entry = out.entry(raw).or_default();
-            entry.add(title, tabled_frame(stamp, frame), marked);
+            entry.add_read(title, tabled_frame(stamp, frame), tabled_frame(read, frame), marked);
             if title {
                 entry.watch.push(WatchSlot { heap: at, heap_id, index });
             }
@@ -2416,12 +2472,14 @@ pub(crate) fn watched_use(watch: &[WatchSlot], raws: &[usize], since: u64, frame
         if host.id() != slot.heap_id {
             continue;
         }
-        let (Some(raw), stamp) = host.slot_stamped(slot.index) else {
+        let (Some(raw), stamp, read) = host.slot_stamped(slot.index) else {
             continue;
         };
         if !raws.contains(&raw) {
             continue;
         }
+        // (Mode 2: a table that only spans the slot is no use of it.)
+        let stamp = if crate::resource::tex_residency_two() { read } else { stamp };
         let tabled = tabled_frame(stamp, frame).unwrap_or(0);
         let marked = crate::sampled::last_marked(slot.index, 0).flatten().unwrap_or(0);
         let used = tabled.max(marked);
@@ -2430,6 +2488,44 @@ pub(crate) fn watched_use(watch: &[WatchSlot], raws: &[usize], since: u64, frame
         }
     }
     best
+}
+
+/// For texture residency mode 2: whether a slot within `radius` of one of
+/// `watch` (in the same heap, not one of them) was used after frame `since`:
+/// marked by a shader, or read by a draw through its table. The title lays
+/// a material's textures, and a table's, side by side in its heap: one of
+/// them sampled says the others are about to be. Only looks.
+#[cfg(windows)]
+pub(crate) fn neighbours_used(watch: &[WatchSlot], radius: u32, since: u64, frame: u64) -> bool {
+    if watch.is_empty() || radius == 0 {
+        return false;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for slot in watch {
+        if !heaps.iter().any(|&(_, _, h)| h == slot.heap) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(slot.heap as *const Heap) }.host.get() else {
+            continue;
+        };
+        if host.id() != slot.heap_id {
+            continue;
+        }
+        let from = slot.index.saturating_sub(radius);
+        let to = slot.index.saturating_add(radius).min(host.count().saturating_sub(1));
+        for index in from..=to {
+            if index == slot.index || watch.iter().any(|w| w.heap == slot.heap && w.index == index) {
+                continue;
+            }
+            let marked = crate::sampled::last_marked(index, 0).flatten().unwrap_or(0);
+            let read = tabled_frame(host.table_read_stamp(index), frame).unwrap_or(0);
+            if marked.max(read) > since {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// For texture residency: every view heap runs a texture pass before the

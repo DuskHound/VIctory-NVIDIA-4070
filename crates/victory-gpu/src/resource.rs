@@ -48,6 +48,47 @@ pub(crate) fn tex_residency_evicted(this: This) -> bool {
     texres::evicted_tiny(this)
 }
 
+/// Whether texture residency runs in mode 2 (`VICTORY_TEX_RESIDENCY=2`).
+#[cfg(windows)]
+pub(crate) fn tex_residency_two() -> bool {
+    texres::two()
+}
+
+/// Texture residency mode 2: the title slots of heap `heap_id` whose
+/// texture came back from its tiny copy, for the texture pass to serve
+/// first, whatever its time, bytes and the card's room.
+#[cfg(windows)]
+pub(crate) fn tex_residency_urgent(heap_id: u64) -> Vec<u32> {
+    texres::urgent(heap_id)
+}
+
+/// Texture residency mode 2: urgent slots of heap `heap_id` the pass did
+/// not find due; asked again at its next run.
+#[cfg(windows)]
+pub(crate) fn tex_residency_urgent_again(heap_id: u64, slots: Vec<u32>) {
+    texres::urgent_again(heap_id, slots);
+}
+
+/// Texture residency mode 2, the defragmentation of texture blocks
+/// (`VICTORY_TEX_DEFRAG=1`): records this frame's moves into `list` (the
+/// present's, on the direct queue) and whether it recorded any (then
+/// [`tex_defrag_sent`] after its submission).
+#[cfg(windows)]
+pub(crate) fn tex_defrag_on_present(
+    host: &crate::host::Host,
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    frame: u64,
+) -> bool {
+    texres::defrag_on_present(host, list, frame)
+}
+
+/// The list [`tex_defrag_on_present`] recorded into was submitted with
+/// fence value `fence` (0: run and waited for already).
+#[cfg(windows)]
+pub(crate) fn tex_defrag_sent(fence: u64) {
+    texres::defrag_sent(fence);
+}
+
 use crate::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
     guid,
@@ -1560,6 +1601,11 @@ struct Hosted {
     /// stand-in or another texture, until [`grow_small`] lets it have the
     /// levels its views ask for.
     small: std::sync::atomic::AtomicU32,
+    /// With texture residency mode 2 (`VICTORY_TEX_RESIDENCY=2`): the frame
+    /// in which something other than the making of a slot last asked for the
+    /// host copy (a draw, a copy, a list; `crate::descriptor::describing`
+    /// says which is which); 0 never.
+    asked: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2456,6 +2502,13 @@ fn hosted_with(
             SLOT_EVICT[4].fetch_add(u64::from(!crate::host::long_ago(evicted, FAST_BACK_MS, 0)), Relaxed);
             SLOT_EVICT[5].fetch_add(now.wrapping_sub(evicted) & 0xffff_ffff, Relaxed);
             r.host.slot_returned.store(now.max(1), Relaxed);
+        }
+    }
+    // Texture residency mode 2: asked for by a list, not by a slot's making.
+    if texres::two() && !crate::descriptor::describing() {
+        let frame = crate::frame::current();
+        if r.host.asked.load(Relaxed) != frame {
+            r.host.asked.store(frame, Relaxed);
         }
     }
     let now = crate::host::moment();
@@ -6278,6 +6331,7 @@ fn hand_out_resource(
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
             small: std::sync::atomic::AtomicU32::new(0),
+            asked: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

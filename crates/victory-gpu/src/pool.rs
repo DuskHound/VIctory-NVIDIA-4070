@@ -1562,6 +1562,128 @@ pub(crate) fn sparse_texture_blocks(per_mille: u64) -> std::collections::HashSet
     sparse
 }
 
+/// For the defragmentation of texture blocks (`VICTORY_TEX_DEFRAG=1`,
+/// `crate::resource`'s `texres`): free bytes inside the blocks of textures
+/// that hold something (both pools), and the blocks that hold something
+/// and are under `per_mille` thousandths full, emptiest first, at most
+/// `most`, as [`block_of`] names them, with the bytes they hold.
+pub(crate) fn texture_blocks_sparse(per_mille: u64, most: usize) -> (u64, Vec<((usize, usize), u64)>) {
+    let mut slack = 0;
+    let mut sparse = Vec::new();
+    for pool in [&TEXTURES, &SMALL] {
+        let at = std::ptr::from_ref(pool) as usize;
+        let pool = lock(pool);
+        slack += pool.slack();
+        for (i, block) in pool.blocks.iter().enumerate() {
+            if let Some(block) = block
+                && block.held > 0
+                && block.held.saturating_mul(1000) < block.size.saturating_mul(per_mille)
+            {
+                sparse.push(((at, i), block.held));
+            }
+        }
+    }
+    sparse.sort_by_key(|&(at, held)| (held, at));
+    sparse.truncate(most);
+    (slack, sparse)
+}
+
+/// Where a texture moved out of block `from` goes ([`texture_moved`]): of
+/// `blocks` (index, bytes held, ripe), the one that holds more than `held`
+/// (never `from`, never an empty one) whose free range fits `len` at
+/// `align` closest, the fuller first among equals; its index and that
+/// range's start.
+fn moved_place<'a>(
+    blocks: impl Iterator<Item = (usize, u64, bool, &'a Ranges)>,
+    from: usize,
+    held: u64,
+    len: u64,
+    align: u64,
+) -> Option<(usize, u64)> {
+    let mut best: Option<(u64, std::cmp::Reverse<u64>, usize, u64)> = None;
+    for (i, block_held, ripe, free) in blocks {
+        if i == from || !ripe || block_held == 0 || block_held <= held {
+            continue;
+        }
+        let Some((start, left)) = free.tightest(len, align) else { continue };
+        let key = (left, std::cmp::Reverse(block_held), i, start);
+        if best.is_none_or(|b| key < b) {
+            best = Some(key);
+        }
+    }
+    best.map(|(.., i, start)| (i, start))
+}
+
+/// A texture of `desc` for one that lies in block `from` ([`block_of`]):
+/// placed in another block of the same pool that holds more than `from`
+/// does, in the free range that fits it closest; never in a new or an empty
+/// block. `None`: no such room, another pool, or the host refused.
+///
+/// # Safety
+/// `desc` is a valid description of a texture of the pools ([`texture`]).
+pub(crate) unsafe fn texture_moved(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    from: (usize, usize),
+) -> Option<ID3D12Resource> {
+    if !on() {
+        return None;
+    }
+    // SAFETY: the caller's description.
+    let mut d = unsafe { *desc };
+    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+    // SAFETY: plain queries.
+    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+        d.Alignment = 0;
+        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    }
+    if info.SizeInBytes == u64::MAX {
+        return None;
+    }
+    let (len, align) = (info.SizeInBytes, info.Alignment.max(1));
+    let (pool, _) = pool_for(align, small_apart());
+    if std::ptr::from_ref(pool) as usize != from.0 {
+        return None;
+    }
+    let (piece, heap) = {
+        let mut p = lock(pool);
+        p.rested(now());
+        let held = p.blocks.get(from.1)?.as_ref()?.held;
+        let ripe = Ripe::now();
+        let (i, start) = moved_place(
+            p.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().map(|b| (i, b.held, ripe.is(b), &b.free))),
+            from.1,
+            held,
+            len,
+            align,
+        )?;
+        let at = p.blocks[i].as_mut()?.free.take_in(start, len, align)?;
+        p.free_bytes -= len;
+        let (piece, heap, _) = p.taken(i, at, len, ripe)?;
+        (piece, heap)
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: the piece is no one else's; the heap lives while a piece of
+    // it is taken.
+    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            HELD.fetch_add(piece.len, Ordering::Relaxed);
+            crate::cardledger::place(crate::cardledger::Kind::TextureBlockSpare, crate::cardledger::Kind::TextureBlockUsed, piece.len);
+            counted(piece, 0, true);
+            give_back_to(&made, piece, 0, pool);
+            made_now(&made);
+            Some(made)
+        }
+        _ => {
+            lock(pool).give(piece, now());
+            None
+        }
+    }
+}
+
 /// Makes `texture` (a texture or a buffer) give `piece` back to `to` when
 /// the last reference to it goes.
 fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static Mutex<Pool<ID3D12Heap>>) {
@@ -2081,6 +2203,34 @@ mod tests {
         // Small textures sharing the large pool.
         assert_eq!(super::widest_for(12 * KIB, MIB, None), MIB - 64 * KIB + 1);
         assert_eq!(super::widest_for(12 * KIB, 1000, None), 0);
+    }
+
+    #[test]
+    fn a_moved_texture_goes_to_the_tightest_hole_of_a_fuller_block() {
+        use super::{Ranges, moved_place};
+        let mib = 1u64 << 20;
+        // Block 0: the source, 8 MiB held. Block 1: 40 MiB held, a 3 MiB
+        // hole. Block 2: 60 MiB held, a 2 MiB hole. Block 3: empty.
+        let mut b1 = Ranges::new(64 * mib);
+        b1.split(0, 64 * mib, 0, 61 * mib);
+        let mut b2 = Ranges::new(64 * mib);
+        b2.split(0, 64 * mib, 0, 62 * mib);
+        let b0 = Ranges::new(64 * mib);
+        let b3 = Ranges::new(64 * mib);
+        let blocks = || {
+            [(0usize, 8 * mib, true, &b0), (1, 40 * mib, true, &b1), (2, 60 * mib, true, &b2), (3, 0, true, &b3)].into_iter()
+        };
+        // 2 MiB: the hole it fills exactly, in the fullest block.
+        assert_eq!(moved_place(blocks(), 0, 8 * mib, 2 * mib, 64 << 10), Some((2, 62 * mib)));
+        // 3 MiB: only block 1 has room (never the empty block 3, never 0).
+        assert_eq!(moved_place(blocks(), 0, 8 * mib, 3 * mib, 64 << 10), Some((1, 61 * mib)));
+        // 4 MiB: nowhere but the empty block or the source: none.
+        assert_eq!(moved_place(blocks(), 0, 8 * mib, 4 * mib, 64 << 10), None);
+        // From block 1 (40 MiB held): only fuller blocks take it.
+        assert_eq!(moved_place(blocks(), 1, 40 * mib, 1 * mib, 64 << 10), Some((2, 62 * mib)));
+        // An unripe block is passed over.
+        let unripe = [(2usize, 60 * mib, false, &b2)].into_iter();
+        assert_eq!(moved_place(unripe, 0, 8 * mib, 2 * mib, 64 << 10), None);
     }
 
     #[test]

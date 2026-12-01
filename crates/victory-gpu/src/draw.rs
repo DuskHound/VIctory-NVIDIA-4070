@@ -4389,6 +4389,34 @@ impl State {
                 }
             });
         }
+        // Texture residency mode 2: the slots of textures back from their
+        // tiny copies go first, whatever the pass's time and bytes and the
+        // card's room (`urgent`); those not due yet are asked again.
+        let mut urgent: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        if crate::resource::tex_residency_two() && sync.is_none() {
+            let wanted = crate::resource::tex_residency_urgent(host.id());
+            if !wanted.is_empty() {
+                let wanted_set: std::collections::HashSet<u32> = wanted.iter().copied().collect();
+                let (mut first, mut first_known) = (Vec::new(), Vec::new());
+                let (mut rest, mut rest_known) = (Vec::with_capacity(due.len()), Vec::with_capacity(due.len()));
+                for (slot, knew) in due.drain(..).zip(known.drain(..)) {
+                    if wanted_set.contains(&slot.0) && urgent.insert(slot.0) {
+                        first.push(slot);
+                        first_known.push(knew);
+                    } else {
+                        rest.push(slot);
+                        rest_known.push(knew);
+                    }
+                }
+                first.extend(rest);
+                first_known.extend(rest_known);
+                (due, known) = (first, first_known);
+                let missed: Vec<u32> = wanted.into_iter().filter(|index| !urgent.contains(index)).collect();
+                if !missed.is_empty() {
+                    crate::resource::tex_residency_urgent_again(host.id(), missed);
+                }
+            }
+        }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
@@ -4502,7 +4530,8 @@ impl State {
             let (index, write) = due[pos];
             let knew = known[pos];
             let at_time = began.elapsed() > span;
-            if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
+            let is_urgent = !urgent.is_empty() && urgent.contains(&index);
+            if (at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most) && !is_urgent {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 served = false;
                 break;
@@ -4744,8 +4773,9 @@ impl State {
                     // A texture evicted to its tiny copy by texture
                     // residency: that copy is made whatever the room (it
                     // is tiny), so that its slots let the whole one go.
+                    // (Mode 2: one back from its tiny copy likewise, whole.)
                     let tiny = !first_upload
-                        && crate::resource::tex_residency_watching()
+                        && (is_urgent || crate::resource::tex_residency_watching()
                         && match &held {
                             Some(View::Shader(object, _)) => crate::resource::tex_residency_evicted(*object as This),
                             Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
@@ -4754,7 +4784,7 @@ impl State {
                                     .is_some_and(crate::resource::tex_residency_evicted)
                             }),
                             _ => false,
-                        };
+                        });
                     let small = !first_upload
                         && !tiny
                         && if small_made >= SMALL_PER_PASS {

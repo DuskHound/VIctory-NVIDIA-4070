@@ -58,6 +58,51 @@
 //! (in flight), and textures made small for want of room (their own path).
 //!
 //! Every 600 frames a line says how it went.
+//!
+//! Mode 2 (`VICTORY_TEX_RESIDENCY=2`; mode 1 is as above, unchanged).
+//! Downtown on an RTX 5070 (Series X, native 1440p) mode 1 found nearly
+//! every texture it could evict "used lately" and evicted 200 MB a minute,
+//! a tiny copy sampled took 54-140 frames to be whole again (1,069 at
+//! most), and the frame lost 2 fps. What mode 2 does instead:
+//!
+//! Use is sampling. A texture is in use when a shader marked one of its
+//! slots, a draw read one through its table (the shader names the entry:
+//! `crate::descriptor::LastUse::table_read`), or something other than the
+//! making of a slot asked for its host copy (`Hosted::asked`: a draw, a
+//! copy). A table that merely spans the slot (the title's tables span
+//! thousands of slots a shader never reads) and the texture pass and the
+//! slot making that ask for the copy to make a descriptor
+//! (`crate::descriptor::describing`) are no use. Where the marks cannot
+//! speak (a list's dynamic slot, a sampler heap's, no readback yet) the
+//! texture is never evicted, as in mode 1. Every look sorts the whole set
+//! by what said it was used, in MB (the report line): the size of the set
+//! shaders truly sample.
+//!
+//! Prediction. Only textures no one used for [`Settings::idle_ms`] (30 s)
+//! and 450 frames are evicted, and of those not one whose neighbours in
+//! the heap (a material's textures and a table's lie side by side) were
+//! used in the last [`Settings::near_ms`] (2 s): what the camera is about
+//! to see stays. The tiny copy keeps one more level (64 KiB).
+//!
+//! Back at once. A thread of its own looks at the evicted textures' slots
+//! after every readback of the marks (every 2 frames while any are
+//! evicted), with the table's lock waited for rather than tried. One used
+//! again has its slots queued at once and served first by the texture pass,
+//! past the pass's time and bytes and whatever the room
+//! (`crate::draw`'s `heap_textures`, [`urgent`]).
+//!
+//! The queue. With the marks on, the slots shaders sampled lately fill
+//! every pass to its time and the rechecks of uploaded textures waited for
+//! ever; in mode 2 a share of each pass goes to the rechecks due longest
+//! (`crate::descriptor::host`'s `recheck_share`).
+//!
+//! Defragmentation (`VICTORY_TEX_DEFRAG=1`, off; with mode 2): textures
+//! are moved out of the emptiest texture blocks into the holes of fuller
+//! ones, copied on the card in the present's list (the direct queue, where
+//! the textures' states are known), at most [`DEFRAG_FRAME_BYTES`] a frame;
+//! the slots are made again from the new copy after that list has run, the
+//! old copy retired as an evicted one is. A texture used since the move was
+//! planned is not moved.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -106,32 +151,75 @@ pub(super) struct Settings {
     tiny: u64,
     /// Host copies smaller than this are not worth evicting.
     least: u64,
+    /// Mode 2: a texture is kept while a slot within `near` of one of its
+    /// slots was used in the last `near_ms` ms (0: not looked at).
+    near: u32,
+    near_ms: u64,
 }
 
-fn settings() -> &'static Settings {
-    static S: std::sync::OnceLock<Settings> = std::sync::OnceLock::new();
-    S.get_or_init(|| {
-        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+impl Settings {
+    /// The switches as mode `mode` reads them (`num`: a switch's number).
+    fn read(mode: u8, num: impl Fn(&str) -> Option<u64>) -> Settings {
+        let two = mode == 2;
         Settings {
             headroom: num("VICTORY_TEX_RESIDENCY_HEADROOM_MB").unwrap_or(700).clamp(128, 4096) * MIB,
             most: num("VICTORY_TEX_RESIDENCY_MAX_MB").unwrap_or(10_000).clamp(1024, 1 << 20) * MIB,
             band: num("VICTORY_TEX_RESIDENCY_BAND_MB").unwrap_or(256).clamp(32, 2048) * MIB,
             step: num("VICTORY_TEX_RESIDENCY_STEP_MB").unwrap_or(1024).clamp(64, 8192) * MIB,
-            idle_ms: num("VICTORY_TEX_RESIDENCY_IDLE_MS").unwrap_or(8_000).clamp(1_000, 600_000),
-            idle_frames: num("VICTORY_TEX_RESIDENCY_IDLE_FRAMES").unwrap_or(240).clamp(60, 100_000),
-            tiny: num("VICTORY_TEX_RESIDENCY_TINY_KB").unwrap_or(16).clamp(1, 1024) << 10,
-            least: num("VICTORY_TEX_RESIDENCY_LEAST_KB").unwrap_or(256).clamp(16, 1 << 20) << 10,
+            idle_ms: num("VICTORY_TEX_RESIDENCY_IDLE_MS").unwrap_or(if two { 30_000 } else { 8_000 }).clamp(1_000, 600_000),
+            idle_frames: num("VICTORY_TEX_RESIDENCY_IDLE_FRAMES").unwrap_or(if two { 450 } else { 240 }).clamp(60, 100_000),
+            // (Mode 2: one more level than mode 1's 16 KiB: a texture's
+            // next level is four times the bytes.)
+            tiny: num("VICTORY_TEX_RESIDENCY_TINY_KB").unwrap_or(if two { 64 } else { 16 }).clamp(1, 1024) << 10,
+            least: num("VICTORY_TEX_RESIDENCY_LEAST_KB").unwrap_or(if two { 128 } else { 256 }).clamp(16, 1 << 20) << 10,
+            near: if two { num("VICTORY_TEX_RESIDENCY_NEAR").unwrap_or(8).min(256) as u32 } else { 0 },
+            near_ms: num("VICTORY_TEX_RESIDENCY_NEAR_MS").unwrap_or(2_000).clamp(250, 60_000),
         }
+    }
+}
+
+fn settings() -> &'static Settings {
+    static S: std::sync::OnceLock<Settings> = std::sync::OnceLock::new();
+    S.get_or_init(|| Settings::read(mode(), |k| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok())))
+}
+
+/// `VICTORY_TEX_RESIDENCY`: 1 or 2, else 0.
+fn mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_TEX_RESIDENCY").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
     })
 }
 
-/// Whether texture residency is on: `VICTORY_TEX_RESIDENCY=1` with the
-/// marks (`VICTORY_SAMPLED_MARKS=1`); without them it says so once and is
-/// off, for no texture's use would be known.
+/// Whether texture residency runs in mode 2 (`VICTORY_TEX_RESIDENCY=2` with
+/// the marks).
+pub(crate) fn two() -> bool {
+    static TWO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TWO.get_or_init(|| on() && mode() == 2)
+}
+
+/// Whether the texture blocks are compacted (`VICTORY_TEX_DEFRAG=1`, with
+/// mode 2; not with the page map, which follows each host copy).
+fn defrag_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_TEX_DEFRAG").is_some_and(|v| v == "1");
+        if asked && !two() {
+            tracing::warn!("VICTORY_TEX_DEFRAG=1 needs VICTORY_TEX_RESIDENCY=2: the texture blocks are not compacted");
+        }
+        asked && two() && crate::pool::on() && !crate::pagemap::on()
+    })
+}
+
+/// Whether texture residency is on: `VICTORY_TEX_RESIDENCY=1` (or 2) with
+/// the marks (`VICTORY_SAMPLED_MARKS=1`); without them it says so once and
+/// is off, for no texture's use would be known.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_TEX_RESIDENCY").is_some_and(|v| v == "1") {
+        if mode() == 0 {
             return false;
         }
         if !victory_shader::emit::sampled_marks_on() {
@@ -141,6 +229,27 @@ pub(crate) fn on() -> bool {
             return false;
         }
         let s = settings();
+        if mode() == 2 {
+            tracing::info!(
+                "texture residency mode 2 (VICTORY_TEX_RESIDENCY=2): the card is kept at or under its budget less {} MB (never above {} MB); over it, \
+                 the textures no shader sampled, no draw read through its table and no list asked for for {} s and {} frames, and none of whose \
+                 neighbours within {} slots was used in {} ms, are evicted whole, least recently used first, to {} MB under it, at most {} MB a look; \
+                 each keeps a tiny copy of {} KiB at most; one read again is served first by the next texture pass; textures under {} KiB stay; \
+                 texture blocks compacted: {}",
+                s.headroom / MIB,
+                s.most / MIB,
+                s.idle_ms / 1000,
+                s.idle_frames,
+                s.near,
+                s.near_ms,
+                s.band / MIB,
+                s.step / MIB,
+                s.tiny >> 10,
+                s.least >> 10,
+                if std::env::var_os("VICTORY_TEX_DEFRAG").is_some_and(|v| v == "1") { "yes (VICTORY_TEX_DEFRAG=1)" } else { "no" }
+            );
+            return true;
+        }
         tracing::info!(
             "texture residency (VICTORY_TEX_RESIDENCY=1): the card is kept at or under its budget less {} MB (never above {} MB); over it, \
              the textures no shader sampled and no table showed for {} s and {} frames are evicted whole, least recently used first, \
@@ -276,6 +385,9 @@ struct State {
     /// whole and small (made small for want of room, or evicted).
     hosted: [u64; 3],
     last_report: u64,
+    /// Mode 2: the last census of use ([`Census`]) and when it was taken.
+    census: Census,
+    last_census: u64,
 }
 
 static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Default::default);
@@ -348,6 +460,10 @@ pub(crate) fn start() {
         return;
     }
     STARTED.call_once(|| {
+        if two() {
+            start_two();
+            return;
+        }
         let spawned = std::thread::Builder::new().name("victory-texres".into()).spawn(|| {
             loop {
                 {
@@ -370,6 +486,10 @@ pub(crate) fn start() {
 }
 
 fn tick() {
+    if two() {
+        tick_two();
+        return;
+    }
     let Some(host) = crate::host::host() else { return };
     let frame = crate::frame::current();
     let now_ms = crate::host::now_ms();
@@ -401,6 +521,9 @@ fn tick() {
             st = STATE.lock().unwrap_or_else(|e| e.into_inner());
             st.hosted = hosted;
             report(&st, memory, weighed, frame);
+            if two() {
+                report_two(&st, frame);
+            }
         }
     }
     if now_ms < st.next_look_ms {
@@ -580,8 +703,10 @@ fn evict_one(c: &Candidate, r: &Resource, targets: &HashSet<u64>, frame: u64, s:
     if may_evict(c.at, r, targets, s) != Some((c.bytes, c.raw, c.base)) {
         return None;
     }
-    // (Used by a list since the look: kept.)
-    if r.host.used.load(Relaxed) >> 32 > c.last {
+    // (Used by a list since the look: kept. Mode 2: not counting the
+    // making of slots, `Hosted::asked`.)
+    let asked = if two() { r.host.asked.load(Relaxed) } else { r.host.used.load(Relaxed) >> 32 };
+    if asked > c.last {
         return None;
     }
     let mut made = r.host.made.try_lock().ok()?;
@@ -620,7 +745,14 @@ fn regrow(st: &mut State, frame: u64) {
     // The tiny copies made since, and the ones a list asked for.
     let mut asked: Vec<(usize, u64)> = Vec::new();
     {
-        let Ok(all) = super::TEXTURES.try_lock() else { return };
+        // (Mode 2 waits for the table: a try that failed left a texture
+        // sampled tiny until the next readback, or the one after.)
+        let all = if two() {
+            super::textures()
+        } else {
+            let Ok(all) = super::TEXTURES.try_lock() else { return };
+            all
+        };
         let mut gone = Vec::new();
         for (&at, e) in st.evicted.iter_mut() {
             if !all.contains(&at) {
@@ -643,8 +775,9 @@ fn regrow(st: &mut State, frame: u64) {
                     e.tiny_frame = frame;
                 }
                 // A list asked for the tiny copy well after it was made (its
-                // making and upload ask too): in use.
-                let used = r.host.used.load(Relaxed) >> 32;
+                // making and upload ask too): in use. (Mode 2: not counting
+                // the making of slots, `Hosted::asked`.)
+                let used = if two() { r.host.asked.load(Relaxed) } else { r.host.used.load(Relaxed) >> 32 };
                 if used > e.tiny_frame + ASKED_AFTER {
                     asked.push((at, used));
                 }
@@ -668,8 +801,15 @@ fn regrow(st: &mut State, frame: u64) {
         return;
     }
     let mut grew = 0u64;
+    // Mode 2: the slots of those back, queued now and served first.
+    let mut requeue: Vec<WatchSlot> = Vec::new();
     {
-        let Ok(all) = super::TEXTURES.try_lock() else { return };
+        let all = if two() {
+            super::textures()
+        } else {
+            let Ok(all) = super::TEXTURES.try_lock() else { return };
+            all
+        };
         for (at, sampled) in asked {
             let Some(e) = st.evicted.get(&at) else { continue };
             if !all.contains(&at) {
@@ -698,6 +838,11 @@ fn regrow(st: &mut State, frame: u64) {
                 super::remade_due(r);
             }
             let tiny_shown = st.evicted.get(&at).is_some_and(|e| e.tiny != 0);
+            if two()
+                && let Some(e) = st.evicted.get(&at)
+            {
+                requeue.extend(e.watch.iter().copied());
+            }
             st.evicted.remove(&at);
             set_evicted(at, false);
             st.back.insert(at, frame.max(1));
@@ -708,6 +853,12 @@ fn regrow(st: &mut State, frame: u64) {
                 COUNTS[N_BACK_EARLY].fetch_add(1, Relaxed);
             }
             grew += 1;
+        }
+    }
+    if !requeue.is_empty() {
+        urgent_add(&requeue);
+        for w in &requeue {
+            crate::descriptor::sampled_again(w.heap, w.index);
         }
     }
     if grew > 0 {
@@ -721,7 +872,12 @@ fn shown_whole(st: &mut State, frame: u64) {
     if st.coming.is_empty() {
         return;
     }
-    let Ok(all) = super::TEXTURES.try_lock() else { return };
+    let all = if two() {
+        super::textures()
+    } else {
+        let Ok(all) = super::TEXTURES.try_lock() else { return };
+        all
+    };
     st.coming.retain(|&at, c| {
         if !all.contains(&at) {
             return false;
@@ -758,11 +914,12 @@ fn report(st: &State, memory: Option<[u64; 4]>, weighed: Option<u64>, frame: u64
     let waiting_tiny = st.coming.values().filter(|c| c.sampled > 0).count();
     let [hosted, whole, small] = st.hosted;
     tracing::info!(
-        "texture residency (VICTORY_TEX_RESIDENCY=1), last {REPORT_FRAMES} frames to frame {frame}: card {} MB in use, weighed {} MB \
+        "texture residency (VICTORY_TEX_RESIDENCY={}), last {REPORT_FRAMES} frames to frame {frame}: card {} MB in use, weighed {} MB \
          ({} MB free in texture blocks) against a target of {} MB (budget {} MB){}; textures with a host copy {hosted}: whole {whole}, \
          small {small}, evicted to tiny now {}; evicted this period {} ({} MB freed), back before their tiny copy was shown {}; \
          tiny copies sampled {} (shown whole since {} after {:.1} frames on average, {} at most; {waiting_tiny} still tiny); \
          looks {}: idle {} , used lately {}, use not known {}; waiting to grow (VICTORY_SMALL_WHEN_FULL) {}",
+        mode(),
         used / MIB,
         weighed.unwrap_or(0) / MIB,
         free / MIB,
@@ -783,6 +940,813 @@ fn report(st: &State, memory: Option<[u64; 4]>, weighed: Option<u64>, frame: u64
         d[N_UNKNOWN],
         super::small_waiting(),
     );
+}
+
+
+// --- Mode 2 -------------------------------------------------------------------
+
+/// Mode 2: the frames between two censuses of use when no look is needed
+/// (a look that evicts takes one as well).
+const CENSUS_FRAMES: u64 = 300;
+
+/// What a look found of a title texture with a whole host copy (mode 2).
+struct Seen {
+    at: usize,
+    raw: usize,
+    bytes: u64,
+    /// The level its tiny copy begins at (0: it may not be evicted).
+    base: u32,
+    /// The last frame something other than slot making asked for it.
+    asked: u64,
+    /// The last frame anything asked for it (mode 1's "asked by a list").
+    used: u64,
+}
+
+/// Why a texture counts as used over a window (mode 2's census), in the
+/// order they are asked; the first that holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    /// A slot of it is one the marks cannot speak for.
+    Unknown = 0,
+    /// A shader marked one of its slots.
+    Marked = 1,
+    /// A draw read one of its slots through its table.
+    TableRead = 2,
+    /// A list asked for its host copy (a draw, a copy).
+    Asked = 3,
+    /// Not used: a table only spanned one of its slots (mode 1 counted it).
+    Spanned = 4,
+    /// Not used: only the texture pass or the making of a slot asked for
+    /// its host copy (mode 1 counted it).
+    MadeSlot = 5,
+    /// Not used: no slot shows it, and nothing asked.
+    NoSlot = 6,
+    /// Not used.
+    Idle = 7,
+}
+
+const WHYS: usize = 8;
+
+/// [`Why`] of a texture over the window after frame `cut`: its slots'
+/// use (`None`: no slot shows it), the last frame a list asked for its copy
+/// (`asked`) and the last anything did (`used`).
+pub(super) fn why(slots: Option<&crate::descriptor::LastUse>, asked: u64, used: u64, cut: u64) -> Why {
+    if slots.is_some_and(|u| u.unknown) {
+        return Why::Unknown;
+    }
+    if let Some(u) = slots {
+        if u.marked > cut {
+            return Why::Marked;
+        }
+        if u.table_read > cut {
+            return Why::TableRead;
+        }
+    }
+    if asked > cut {
+        return Why::Asked;
+    }
+    match slots {
+        Some(u) if u.table_spanned > cut => Why::Spanned,
+        _ if used > cut => Why::MadeSlot,
+        None => Why::NoSlot,
+        Some(_) => Why::Idle,
+    }
+}
+
+/// Mode 2: title textures with a whole host copy by [`Why`], over the idle
+/// time (`long`) and over 8 s (`short`), as (count, bytes); those that may
+/// be evicted but are under the least size; and those kept for their
+/// neighbours at the last look that evicted.
+#[derive(Clone, Copy, Default)]
+struct Census {
+    long: [(u64, u64); WHYS],
+    short: [(u64, u64); WHYS],
+    under_least: (u64, u64),
+    near_kept: u64,
+    frame: u64,
+}
+
+impl Census {
+    fn sampled(set: &[(u64, u64); WHYS]) -> (u64, u64) {
+        let m = set[Why::Marked as usize];
+        let t = set[Why::TableRead as usize];
+        (m.0 + t.0, m.1 + t.1)
+    }
+}
+
+/// Of `found`, the idle ones ([`idle`]) none of whose neighbours were used
+/// lately (`near`: true for one whose were), least recently used first and
+/// the larger first among equals, until their bytes cover `need`; and how
+/// many were passed over for their neighbours.
+pub(super) fn choose_two(
+    mut found: Vec<Candidate>,
+    cutoff: u64,
+    protected: u64,
+    need: u64,
+    mut near: impl FnMut(&Candidate) -> bool,
+) -> (Vec<Candidate>, u64) {
+    if need == 0 {
+        return (Vec::new(), 0);
+    }
+    found.retain(|c| idle(c.last, c.back, cutoff, protected));
+    found.sort_by(|a, b| a.last.cmp(&b.last).then(b.bytes.cmp(&a.bytes)).then(a.at.cmp(&b.at)));
+    let (mut sum, mut kept) = (0u64, 0u64);
+    let mut out = Vec::new();
+    for c in found {
+        if sum >= need {
+            break;
+        }
+        if near(&c) {
+            kept += 1;
+            continue;
+        }
+        sum += c.bytes;
+        out.push(c);
+    }
+    (out, kept)
+}
+
+/// Mode 2's threads: one looks (every [`TICK_MS`]); one brings evicted
+/// textures back after every readback of the marks ([`poke`]), never
+/// behind a look.
+fn start_two() {
+    let looks = std::thread::Builder::new().name("victory-texres".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(TICK_MS));
+            tick();
+        }
+    });
+    let backs = std::thread::Builder::new().name("victory-texres-back".into()).spawn(|| {
+        loop {
+            {
+                let (lock, cv) = &WAKE;
+                let mut woken = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !*woken {
+                    woken = cv
+                        .wait_timeout(woken, std::time::Duration::from_millis(TICK_MS))
+                        .map_or_else(|e| e.into_inner().0, |(g, _)| g);
+                }
+                *woken = false;
+            }
+            let frame = crate::frame::current();
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            regrow(&mut st, frame);
+            shown_whole(&mut st, frame);
+        }
+    });
+    if let Err(e) = looks.and(backs) {
+        tracing::warn!(error = %e, "texture residency: no thread, nothing is evicted");
+    }
+}
+
+fn tick_two() {
+    let Some(host) = crate::host::host() else { return };
+    let frame = crate::frame::current();
+    let now_ms = crate::host::now_ms();
+    // The blocks' holes (`VICTORY_TEX_DEFRAG=1`), with no lock of ours held.
+    if defrag_on() {
+        defrag_tick(host, frame, now_ms);
+    }
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if st.ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 250) {
+        st.ring.push_back((frame, now_ms));
+    }
+    // (Back as far as the protected time reaches, and a minute more.)
+    let s = *settings();
+    let points = ((s.idle_ms * PROTECT + 60_000) / 250) as usize;
+    while st.ring.len() > points.max(480) {
+        st.ring.pop_front();
+    }
+    let cutoff = cutoff_frame(&st.ring, frame, now_ms, s.idle_ms, s.idle_frames);
+    let protected = cutoff_frame(&st.ring, frame, now_ms, s.idle_ms * PROTECT, s.idle_frames * PROTECT);
+    let short = cutoff_frame(&st.ring, frame, now_ms, 8_000, 240);
+    let near = cutoff_frame(&st.ring, frame, now_ms, s.near_ms, 0);
+    if let Some(protected) = protected {
+        st.back.retain(|_, &mut at| at > protected);
+    }
+    st.pending.retain(|&(ms, _)| now_ms < ms + PENDING_MS);
+    let memory = host.video_memory();
+    let weighed = memory.map(|m| super::queue_use(Some(m), m[1]));
+    if frame >= st.last_report + REPORT_FRAMES {
+        let first = st.last_report == 0;
+        st.last_report = frame;
+        if !first {
+            drop(st);
+            let hosted = count_hosted();
+            st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.hosted = hosted;
+            report(&st, memory, weighed, frame);
+            report_two(&st, frame);
+        }
+    }
+    let (Some([budget, ..]), Some(weighed)) = (memory, weighed) else { return };
+    let target = target(budget);
+    let skip: HashSet<usize> = st.evicted.keys().chain(st.coming.keys()).copied().collect();
+    if now_ms < st.next_look_ms {
+        return;
+    }
+    let pending = st.pending.iter().map(|&(_, b)| b).sum();
+    let (active, need) = plan(st.active, weighed, target, s.band, pending, s.step);
+    st.active = active;
+    let census_due = frame >= st.last_census + CENSUS_FRAMES;
+    if need == 0 && !census_due {
+        return;
+    }
+    st.next_look_ms = now_ms + LOOK_MS;
+    // (Before the ring reaches the protected time back, none came back.)
+    let Some(cutoff) = cutoff else { return };
+    let protected = protected.unwrap_or(0);
+    st.last_census = frame;
+    if need > 0 {
+        COUNTS[N_LOOKS].fetch_add(1, Relaxed);
+    }
+    let back: HashMap<usize, u64> = st.back.clone();
+    drop(st);
+    let found = look_two(&skip, &s);
+    let raws: HashSet<usize> = found.iter().map(|f| f.raw).collect();
+    // The marks speak for a slot only with a readback after the cutoff.
+    let uses = crate::descriptor::last_use(&raws, frame, cutoff + 1);
+    let mut census = Census { frame, ..Census::default() };
+    let mut candidates = Vec::new();
+    for f in found {
+        let u = uses.get(&f.raw);
+        let long = why(u, f.asked, f.used, cutoff) as usize;
+        census.long[long].0 += 1;
+        census.long[long].1 += f.bytes;
+        if let Some(short) = short {
+            let short = why(u, f.asked, f.used, short) as usize;
+            census.short[short].0 += 1;
+            census.short[short].1 += f.bytes;
+        }
+        if f.base == 0 {
+            continue;
+        }
+        if f.bytes < s.least {
+            census.under_least.0 += 1;
+            census.under_least.1 += f.bytes;
+            continue;
+        }
+        // No slot shows it: the idle sweep's, not ours.
+        let Some(u) = u else { continue };
+        if need == 0 {
+            continue;
+        }
+        if u.unknown {
+            COUNTS[N_UNKNOWN].fetch_add(1, Relaxed);
+            continue;
+        }
+        let back_at = back.get(&f.at).copied();
+        let last = u.sampled().max(f.asked).max(back_at.unwrap_or(0));
+        if idle(last, back_at.is_some(), cutoff, protected) {
+            COUNTS[N_IDLE].fetch_add(1, Relaxed);
+        } else {
+            COUNTS[N_USED].fetch_add(1, Relaxed);
+        }
+        candidates.push(Candidate {
+            at: f.at,
+            last,
+            back: back_at.is_some(),
+            bytes: f.bytes,
+            raw: f.raw,
+            base: f.base,
+            watch: u.watch.clone(),
+        });
+    }
+    let (chosen, kept) = choose_two(candidates, cutoff, protected, need, |c| {
+        near.is_some_and(|n| crate::descriptor::neighbours_used(&c.watch, s.near, n, frame))
+    });
+    census.near_kept = kept;
+    let evicted = evict(chosen, frame, &s);
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.census = census;
+    let mut bytes = 0;
+    for (at, e, b) in evicted {
+        bytes += b;
+        st.back.remove(&at);
+        st.evicted.insert(at, e);
+    }
+    if bytes > 0 {
+        st.pending.push_back((now_ms, bytes));
+    } else {
+        // Nothing to evict: the next look (a walk of every slot of every
+        // view heap, and of the table) only after [`LOOK_IDLE_MS`].
+        st.next_look_ms = now_ms + LOOK_IDLE_MS;
+    }
+}
+
+/// Mode 2: the least time to the next look after one that evicted nothing.
+const LOOK_IDLE_MS: u64 = 4_000;
+
+/// Every title texture with a whole host copy the title fills (those of
+/// `skip` left out), a part of the table at a time.
+fn look_two(skip: &HashSet<usize>, s: &Settings) -> Vec<Seen> {
+    let targets = targets();
+    // (Evictable whatever its size: the size is counted apart.)
+    let any = Settings { least: 0, ..*s };
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    loop {
+        let all = textures();
+        let (part, next) = table_part(&all, from, PART_TWO);
+        for at in part {
+            if skip.contains(&at) {
+                continue;
+            }
+            // SAFETY: in the table, under its lock: a texture leaves it
+            // before it is freed.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) || r.host.small.load(Relaxed) != 0 {
+                continue;
+            }
+            let (raw, bytes) = {
+                let Ok(made) = r.host.made.try_lock() else { continue };
+                let Some((host, _)) = made.as_ref() else { continue };
+                if host.tiled.is_some() {
+                    continue;
+                }
+                (windows::core::Interface::as_raw(&host.texture) as usize, host.bytes)
+            };
+            let base = may_evict(at, r, &targets, &any).filter(|&(_, r2, _)| r2 == raw).map_or(0, |(.., base)| base);
+            out.push(Seen {
+                at,
+                raw,
+                bytes,
+                base,
+                asked: r.host.asked.load(Relaxed),
+                used: r.host.used.load(Relaxed) >> 32,
+            });
+        }
+        drop(all);
+        // (The texture pass and the slot making take the table too.)
+        std::thread::yield_now();
+        match next {
+            Some(next) => from = next,
+            None => break,
+        }
+    }
+    out
+}
+
+/// Textures looked at under one hold of the table's lock in mode 2.
+const PART_TWO: usize = 1024;
+
+/// Mode 2: the slots of textures back from their tiny copies, for the
+/// texture pass to serve first ([`urgent`]), and the passes each was asked
+/// for and not found due.
+#[derive(Default)]
+struct Urgent {
+    slots: Vec<(u64, u32)>,
+    tries: HashMap<(u64, u32), u32>,
+}
+
+static URGENT: std::sync::LazyLock<Mutex<Urgent>> = std::sync::LazyLock::new(Default::default);
+static URGENT_N: AtomicUsize = AtomicUsize::new(0);
+/// Passes that ask for an urgent slot not found due before it is left to
+/// the queue's own order.
+const URGENT_TRIES: u32 = 32;
+
+/// For the report, since the start: urgent slots asked for, found due by a
+/// pass (served first), given up.
+static URGENT_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn urgent_add(slots: &[WatchSlot]) {
+    let mut u = URGENT.lock().unwrap_or_else(|e| e.into_inner());
+    for w in slots {
+        u.tries.remove(&(w.heap_id, w.index));
+        if !u.slots.contains(&(w.heap_id, w.index)) {
+            u.slots.push((w.heap_id, w.index));
+            URGENT_COUNTS[0].fetch_add(1, Relaxed);
+        }
+    }
+    URGENT_N.store(u.slots.len(), Relaxed);
+}
+
+/// The urgent slots of heap `heap_id`, taken.
+pub(super) fn urgent(heap_id: u64) -> Vec<u32> {
+    if URGENT_N.load(Relaxed) == 0 {
+        return Vec::new();
+    }
+    let mut u = URGENT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    u.slots.retain(|&(h, index)| {
+        if h == heap_id {
+            out.push(index);
+            false
+        } else {
+            true
+        }
+    });
+    URGENT_N.store(u.slots.len(), Relaxed);
+    out
+}
+
+/// Urgent slots of heap `heap_id` a pass asked for and did not find due:
+/// asked again, [`URGENT_TRIES`] passes at most. (The others were served.)
+pub(super) fn urgent_again(heap_id: u64, slots: Vec<u32>) {
+    let mut u = URGENT.lock().unwrap_or_else(|e| e.into_inner());
+    for index in slots {
+        let tries = u.tries.entry((heap_id, index)).or_insert(0);
+        *tries += 1;
+        if *tries <= URGENT_TRIES {
+            if !u.slots.contains(&(heap_id, index)) {
+                u.slots.push((heap_id, index));
+            }
+        } else {
+            u.tries.remove(&(heap_id, index));
+            URGENT_COUNTS[2].fetch_add(1, Relaxed);
+        }
+    }
+    if u.tries.len() > 4096 {
+        u.tries.clear();
+    }
+    URGENT_N.store(u.slots.len(), Relaxed);
+}
+
+/// Mode 2's report line, after mode 1's ([`report`]).
+fn report_two(st: &State, frame: u64) {
+    static LAST: Mutex<([u64; 3], [u64; 4])> = Mutex::new(([0; 3], [0; 4]));
+    let urgent = URGENT_COUNTS.each_ref().map(|c| c.load(Relaxed));
+    let defrag = DEFRAG_COUNTS.each_ref().map(|c| c.load(Relaxed));
+    let (u0, d0) = std::mem::replace(&mut *LAST.lock().unwrap_or_else(|e| e.into_inner()), (urgent, defrag));
+    let c = &st.census;
+    let mb = |b: u64| b / MIB;
+    let part = |set: &[(u64, u64); WHYS], why: Why| {
+        let (n, b) = set[why as usize];
+        format!("{} MB ({n})", mb(b))
+    };
+    let (sampled_n, sampled_b) = Census::sampled(&c.long);
+    let (_, sampled_short) = Census::sampled(&c.short);
+    let kept_long = sampled_b + c.long[Why::Asked as usize].1 + c.long[Why::Unknown as usize].1;
+    let all: u64 = c.long.iter().map(|&(_, b)| b).sum();
+    let s = settings();
+    let (slack, _) = crate::pool::texture_blocks_sparse(0, 0);
+    tracing::info!(
+        "texture residency mode 2 (VICTORY_TEX_RESIDENCY=2), census of frame {} (frame {frame}): title textures with a whole host copy {} MB; \
+         used over the last {} s: sampled by a shader {}, read through a draw's table {}, asked for by a list {}, use not known {}; \
+         not used: only spanned by a table {} and only asked for to make a slot {} (mode 1 counted both as used), no slot {}, idle {}; \
+         THE SAMPLED SET: {} MB ({sampled_n} textures) over {} s, {} MB over 8 s; kept as used {} MB; evictable but under {} KiB {} MB ({}); \
+         kept for their neighbours {}; slots served first by the pass: asked {}, given up {}; evicted to tiny now {} (tiny copies {} MB at most); \
+         texture blocks: {} MB free in blocks that hold something, moved {} ({} MB), moves dropped as used meanwhile {}",
+        c.frame,
+        mb(all),
+        s.idle_ms / 1000,
+        part(&c.long, Why::Marked),
+        part(&c.long, Why::TableRead),
+        part(&c.long, Why::Asked),
+        part(&c.long, Why::Unknown),
+        part(&c.long, Why::Spanned),
+        part(&c.long, Why::MadeSlot),
+        part(&c.long, Why::NoSlot),
+        part(&c.long, Why::Idle),
+        mb(sampled_b),
+        s.idle_ms / 1000,
+        mb(sampled_short),
+        mb(kept_long),
+        s.least >> 10,
+        mb(c.under_least.1),
+        c.under_least.0,
+        c.near_kept,
+        urgent[0].wrapping_sub(u0[0]),
+        urgent[2].wrapping_sub(u0[2]),
+        st.evicted.len(),
+        mb(st.evicted.len() as u64 * s.tiny),
+        mb(slack),
+        defrag[0].wrapping_sub(d0[0]),
+        mb(defrag[1].wrapping_sub(d0[1])),
+        defrag[2].wrapping_sub(d0[2]),
+    );
+}
+
+// --- Defragmentation (`VICTORY_TEX_DEFRAG=1`) -------------------------------
+
+/// Bytes copied a frame at most (some 0.1-0.2 ms of the card's copy
+/// bandwidth on an RTX 5070).
+pub(super) const DEFRAG_FRAME_BYTES: u64 = 48 << 20;
+/// Moves recorded a frame at most.
+const DEFRAG_FRAME_MOVES: usize = 64;
+/// Blocks under this many thousandths full are emptied.
+const DEFRAG_PER_MILLE: u64 = 500;
+/// Blocks emptied at once at most (the emptiest).
+const DEFRAG_BLOCKS: usize = 4;
+/// Free bytes in blocks that hold something under which nothing is moved.
+const DEFRAG_SLACK: u64 = 256 << 20;
+/// Bytes planned (placed in their new blocks) at once at most.
+const DEFRAG_PLANNED_BYTES: u64 = 256 << 20;
+/// The least time between two plans.
+const DEFRAG_EVERY_MS: u64 = 1_000;
+
+/// A texture moved to another block: the title texture, its copy as it
+/// was planned (raw pointer, and a reference that keeps the texture alive
+/// for the card's copy), the new texture, the bytes, `Hosted::used` at the
+/// plan, and the state it was in when the copy was recorded.
+struct Move {
+    at: usize,
+    raw: usize,
+    old: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    new: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    bytes: u64,
+    used: u64,
+    state: u32,
+}
+
+#[derive(Default)]
+struct Defrag {
+    planned: VecDeque<Move>,
+    planned_bytes: u64,
+    /// Recorded into the present's list not yet submitted.
+    recorded: Vec<Move>,
+    /// Submitted, with the fence value of their list.
+    flying: Vec<(u64, Vec<Move>)>,
+    next_ms: u64,
+}
+
+static DEFRAG: std::sync::LazyLock<Mutex<Defrag>> = std::sync::LazyLock::new(Default::default);
+
+/// Since the start: textures moved and their bytes; moves dropped (the
+/// texture used, or its copy replaced, since the plan); moves planned.
+static DEFRAG_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Plans moves out of the emptiest texture blocks: textures there whose
+/// copy no list holds and that nothing asked for this frame or the last.
+fn defrag_plan(skip: &HashSet<usize>, frame: u64, now_ms: u64) {
+    {
+        let mut d = DEFRAG.lock().unwrap_or_else(|e| e.into_inner());
+        if now_ms < d.next_ms || d.planned_bytes >= DEFRAG_PLANNED_BYTES / 2 {
+            return;
+        }
+        d.next_ms = now_ms + DEFRAG_EVERY_MS;
+    }
+    let (slack, sparse) = crate::pool::texture_blocks_sparse(DEFRAG_PER_MILLE, DEFRAG_BLOCKS);
+    if slack < DEFRAG_SLACK || sparse.is_empty() {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let sparse: HashSet<(usize, usize)> = sparse.into_iter().map(|(b, _)| b).collect();
+    let flying: HashSet<usize> = {
+        let d = DEFRAG.lock().unwrap_or_else(|e| e.into_inner());
+        d.planned.iter().chain(d.recorded.iter()).chain(d.flying.iter().flat_map(|(_, m)| m.iter())).map(|m| m.at).collect()
+    };
+    // (at, raw, texture, bytes, used, block)
+    let mut found = Vec::new();
+    let mut from = 0usize;
+    loop {
+        let all = textures();
+        let (part, next) = table_part(&all, from, PART_TWO);
+        for at in part {
+            if skip.contains(&at) || flying.contains(&at) {
+                continue;
+            }
+            // SAFETY: in the table, under its lock.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc)
+                || r.host.small.load(Relaxed) != 0
+                || r.host.asked.load(Relaxed) + 2 > frame
+                || crate::texture::host_wrote(at)
+            {
+                continue;
+            }
+            let Ok(made) = r.host.made.try_lock() else { continue };
+            let Some((h, twin)) = made.as_ref() else { continue };
+            if twin.is_some()
+                || std::sync::Arc::strong_count(h) != 1
+                || h.tiled.is_some()
+                || h.aliased_rt.is_some()
+                || h.grown.load(Relaxed)
+            {
+                continue;
+            }
+            let Some(block) = crate::pool::block_of(&h.texture).filter(|b| sparse.contains(b)) else { continue };
+            found.push((at, windows::core::Interface::as_raw(&h.texture) as usize, h.texture.clone(), h.bytes, r.host.used.load(Relaxed), block));
+        }
+        drop(all);
+        std::thread::yield_now();
+        match next {
+            Some(next) => from = next,
+            None => break,
+        }
+    }
+    // The largest first: the fewest moves empty a block.
+    found.sort_by(|a, b| b.3.cmp(&a.3));
+    let mut planned = Vec::new();
+    let mut bytes = 0;
+    for (at, raw, old, len, used, block) in found {
+        if bytes >= DEFRAG_PLANNED_BYTES {
+            break;
+        }
+        if crate::texture::staged_memory(at as This).is_some() {
+            continue;
+        }
+        // SAFETY: a live texture of ours.
+        let desc = unsafe { old.GetDesc() };
+        // SAFETY: the description of a texture cut from a block.
+        let Some(new) = (unsafe {
+            crate::pool::texture_moved(
+                &host.device,
+                &raw const desc,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+                block,
+            )
+        }) else {
+            continue;
+        };
+        crate::host::name(&new, || format!("texture {}x{} (moved out of a sparse block)", desc.Width, desc.Height));
+        bytes += len;
+        planned.push(Move { at, raw, old, new, bytes: len, used, state: 0 });
+    }
+    if planned.is_empty() {
+        return;
+    }
+    DEFRAG_COUNTS[3].fetch_add(planned.len() as u64, Relaxed);
+    let mut d = DEFRAG.lock().unwrap_or_else(|e| e.into_inner());
+    d.planned_bytes += bytes;
+    d.planned.extend(planned);
+}
+
+/// Whether move `m` still holds: its title texture's copy is the one
+/// planned, held by no list, nothing asked for it since the plan, no upload
+/// waits for it. Its state when it does. Under the table's lock.
+fn defrag_still(m: &Move, all: &std::collections::BTreeSet<usize>) -> Option<u32> {
+    if !all.contains(&m.at) {
+        return None;
+    }
+    // SAFETY: in the table, under its lock.
+    let r = unsafe { &*(m.at as *const Resource) };
+    if r.host.used.load(Relaxed) != m.used || r.host.small.load(Relaxed) != 0 {
+        return None;
+    }
+    let made = r.host.made.try_lock().ok()?;
+    let (h, twin) = made.as_ref()?;
+    let same = twin.is_none()
+        && std::sync::Arc::strong_count(h) == 1
+        && windows::core::Interface::as_raw(&h.texture) as usize == m.raw
+        && !h.grown.load(Relaxed);
+    (same && crate::texture::staged_memory(m.at as This).is_none()).then(|| h.state.load(Relaxed))
+}
+
+/// At the present: moves whose copy ran are made the title textures'
+/// copies; this frame's planned moves are copied in `list`.
+pub(super) fn defrag_on_present(
+    host: &crate::host::Host,
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    _frame: u64,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if !defrag_on() {
+        return false;
+    }
+    let _ = host;
+    let Ok(mut d) = DEFRAG.try_lock() else { return false };
+    if d.planned.is_empty() {
+        return false;
+    }
+    let Ok(all) = super::TEXTURES.try_lock() else { return false };
+    // This frame's copies. (The new textures take the old ones' place on
+    // the residency thread once they ran, [`defrag_land`]: never here,
+    // under the presenter's lock.)
+    let transition = |resource: &ID3D12Resource, before: u32, after: u32| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed for the call; the barrier does not own it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATES(before as i32),
+                StateAfter: D3D12_RESOURCE_STATES(after as i32),
+            }),
+        },
+    };
+    let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+    let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+    let mut bytes = 0u64;
+    let mut recorded = Vec::new();
+    while let Some(mut m) = d.planned.pop_front() {
+        if recorded.len() >= DEFRAG_FRAME_MOVES || !recorded.is_empty() && bytes + m.bytes > DEFRAG_FRAME_BYTES {
+            d.planned.push_front(m);
+            break;
+        }
+        d.planned_bytes = d.planned_bytes.saturating_sub(m.bytes);
+        let Some(state) = defrag_still(&m, &all) else {
+            DEFRAG_COUNTS[2].fetch_add(1, Relaxed);
+            continue;
+        };
+        m.state = state;
+        let mut before = Vec::with_capacity(1);
+        if state != copy_source {
+            before.push(transition(&m.old, state, copy_source));
+        }
+        let mut after = vec![transition(&m.new, copy_dest, state)];
+        if state != copy_source {
+            after.push(transition(&m.old, copy_source, state));
+        }
+        // SAFETY: `list` is open on the direct queue; both textures are
+        // alive (held by `m`) and alike (the new one made from the old
+        // one's description).
+        unsafe {
+            if !before.is_empty() {
+                list.ResourceBarrier(&before);
+            }
+            list.CopyResource(&m.new, &m.old);
+            if state != copy_dest {
+                list.ResourceBarrier(&after[..]);
+            } else if after.len() > 1 {
+                list.ResourceBarrier(&after[1..]);
+            }
+        }
+        bytes += m.bytes;
+        recorded.push(m);
+    }
+    if recorded.is_empty() {
+        return false;
+    }
+    d.recorded.extend(recorded);
+    true
+}
+
+/// The present's list with this frame's copies was submitted (`fence`; 0:
+/// it ran and was waited for).
+pub(super) fn defrag_sent(fence: u64) {
+    let mut d = DEFRAG.lock().unwrap_or_else(|e| e.into_inner());
+    let recorded = std::mem::take(&mut d.recorded);
+    if !recorded.is_empty() {
+        d.flying.push((fence, recorded));
+    }
+}
+
+/// On the residency thread: the moves whose copy ran (their list's fence
+/// reached; 0: run and waited for) take their textures' place.
+fn defrag_land(host: &crate::host::Host) {
+    let landed: Vec<Move> = {
+        let mut d = DEFRAG.lock().unwrap_or_else(|e| e.into_inner());
+        let mut landed = Vec::new();
+        let mut i = 0;
+        while i < d.flying.len() {
+            let fence = d.flying[i].0;
+            if fence != 0 && !host.fence_reached(fence) {
+                i += 1;
+                continue;
+            }
+            landed.extend(d.flying.swap_remove(i).1);
+        }
+        landed
+    };
+    if landed.is_empty() {
+        return;
+    }
+    let all = textures();
+    for m in landed {
+        defrag_swap(m, &all);
+    }
+}
+
+/// On the residency thread, every look: what ran lands, and near or over
+/// the target, the emptiest blocks' textures are planned to move.
+fn defrag_tick(host: &crate::host::Host, frame: u64, now_ms: u64) {
+    defrag_land(host);
+    let Some(memory) = host.video_memory() else { return };
+    let weighed = super::queue_use(Some(memory), memory[1]);
+    if weighed <= target(memory[0]).saturating_sub(settings().band) {
+        return;
+    }
+    let skip: HashSet<usize> = {
+        let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.evicted.keys().chain(st.coming.keys()).copied().collect()
+    };
+    defrag_plan(&skip, frame, now_ms);
+}
+
+/// The copy of move `m` ran: its new texture becomes its title texture's
+/// copy if nothing used that since the plan; the old one is retired as an
+/// evicted one is (`super::REPLACED`), its slots made again at the next
+/// pass and showing it until then. Under the table's lock.
+fn defrag_swap(m: Move, all: &std::collections::BTreeSet<usize>) {
+    if defrag_still(&m, all).is_none() {
+        DEFRAG_COUNTS[2].fetch_add(1, Relaxed);
+        return;
+    }
+    // SAFETY: in the table, under its lock (`defrag_still`).
+    let r = unsafe { &*(m.at as *const Resource) };
+    let Ok(mut made) = r.host.made.try_lock() else {
+        DEFRAG_COUNTS[2].fetch_add(1, Relaxed);
+        return;
+    };
+    let Some((old, twin)) = made.take() else { return };
+    let mut new = super::HostTexture::new(m.new.clone(), m.state);
+    new.base = old.base;
+    new.filled = old.filled;
+    if new.filled {
+        super::KINDS[0].fetch_add(1, Relaxed);
+        super::KINDS[1].fetch_add(new.bytes, Relaxed);
+    }
+    new.holds = std::sync::Arc::new(Mutex::new(*old.holds.lock().unwrap_or_else(|e| e.into_inner())));
+    new.ahead.store(old.ahead.load(Relaxed), Relaxed);
+    *made = Some((std::sync::Arc::new(new), twin));
+    drop(made);
+    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), (old, None)));
+    // Its slots are made again from the new copy at the next pass.
+    super::remade_due(r);
+    DEFRAG_COUNTS[0].fetch_add(1, Relaxed);
+    DEFRAG_COUNTS[1].fetch_add(m.bytes, Relaxed);
 }
 
 #[cfg(test)]
@@ -892,6 +1856,94 @@ mod tests {
         let mut m = LastUse::default();
         m.add(true, Some(100), None);
         assert!(m.unknown);
+    }
+
+    #[test]
+    fn mode_two_waits_longer_keeps_a_larger_tiny_copy_and_looks_at_neighbours() {
+        let none = |_: &str| None;
+        let one = Settings::read(1, none);
+        let two = Settings::read(2, none);
+        assert_eq!((one.idle_ms, one.idle_frames, one.tiny, one.least, one.near), (8_000, 240, 16 << 10, 256 << 10, 0));
+        assert_eq!((two.idle_ms, two.idle_frames, two.tiny, two.least, two.near), (30_000, 450, 64 << 10, 128 << 10, 8));
+        // The switches still rule.
+        let set = |k: &str| (k == "VICTORY_TEX_RESIDENCY_IDLE_MS").then_some(60_000);
+        assert_eq!(Settings::read(2, set).idle_ms, 60_000);
+        assert_eq!(Settings::read(1, set).idle_ms, 60_000);
+    }
+
+    #[test]
+    fn use_is_what_samples_not_what_spans_or_makes_a_slot() {
+        use crate::descriptor::LastUse;
+        let cut = 1_000;
+        // A table spanned its slot lately; no shader marked it, no draw read it.
+        let mut spanned = LastUse::default();
+        spanned.add_read(true, Some(1_500), None, Some(None));
+        assert_eq!(spanned.last, 1_500, "mode 1 counted it");
+        assert_eq!(spanned.sampled(), 0);
+        assert_eq!(why(Some(&spanned), 0, 0, cut), Why::Spanned);
+        // The texture pass asked for its copy lately to make a slot: no use.
+        let mut quiet = LastUse::default();
+        quiet.add_read(true, None, None, Some(None));
+        assert_eq!(why(Some(&quiet), 0, 1_400, cut), Why::MadeSlot);
+        // A shader marked it, a draw read it through its table, a list asked.
+        let mut marked = LastUse::default();
+        marked.add_read(true, Some(1_500), None, Some(Some(1_200)));
+        assert_eq!(why(Some(&marked), 0, 1_400, cut), Why::Marked);
+        let mut read = LastUse::default();
+        read.add_read(true, Some(1_500), Some(1_300), Some(None));
+        assert_eq!(read.sampled(), 1_300);
+        assert_eq!(why(Some(&read), 0, 0, cut), Why::TableRead);
+        assert_eq!(why(Some(&quiet), 1_100, 1_100, cut), Why::Asked);
+        // Marked long ago: idle.
+        let mut old = LastUse::default();
+        old.add_read(true, None, Some(400), Some(Some(900)));
+        assert_eq!(why(Some(&old), 500, 900, cut), Why::Idle);
+        // No slot at all.
+        assert_eq!(why(None, 0, 0, cut), Why::NoSlot);
+        assert_eq!(why(None, 2_000, 0, cut), Why::Asked);
+        // A slot the marks cannot speak for: never evicted.
+        let mut unknown = LastUse::default();
+        unknown.add_read(true, None, None, None);
+        assert_eq!(why(Some(&unknown), 0, 0, cut), Why::Unknown);
+    }
+
+    #[test]
+    fn mode_two_passes_over_textures_whose_neighbours_were_just_sampled() {
+        let found = vec![c(10, 100, 8 * MIB, false), c(20, 200, 8 * MIB, false), c(30, 300, 8 * MIB, false), c(40, 5_000, 8 * MIB, false)];
+        // 20's neighbours were just sampled: kept; 10 and 30 go.
+        let (chosen, kept) = choose_two(found.clone(), 1_000, 1_000, 16 * MIB, |c| c.at == 20);
+        assert_eq!(chosen.iter().map(|c| c.at).collect::<Vec<_>>(), [10, 30]);
+        assert_eq!(kept, 1);
+        // Never one used after the cutoff, whatever its neighbours.
+        let (chosen, _) = choose_two(found.clone(), 1_000, 1_000, u64::MAX, |_| false);
+        assert_eq!(chosen.iter().map(|c| c.at).collect::<Vec<_>>(), [10, 20, 30]);
+        // Nothing needed: nothing looked at.
+        let mut asked = 0;
+        let (chosen, _) = choose_two(found, 1_000, 1_000, 0, |_| {
+            asked += 1;
+            false
+        });
+        assert!(chosen.is_empty());
+        assert_eq!(asked, 0);
+    }
+
+    #[test]
+    fn urgent_slots_are_taken_by_their_heap_and_asked_again_a_while() {
+        let w = |heap_id, index| WatchSlot { heap: 1, heap_id, index };
+        // (Heap ids no other test uses.)
+        urgent_add(&[w(9_001, 5), w(9_001, 6), w(9_002, 7), w(9_001, 5)]);
+        let mut first = urgent(9_001);
+        first.sort_unstable();
+        assert_eq!(first, [5, 6]);
+        assert!(urgent(9_001).is_empty());
+        assert_eq!(urgent(9_002), [7]);
+        // Not found due: asked again, up to the tries.
+        for _ in 0..URGENT_TRIES {
+            urgent_again(9_003, vec![8]);
+            assert_eq!(urgent(9_003), [8]);
+        }
+        urgent_again(9_003, vec![8]);
+        assert!(urgent(9_003).is_empty());
     }
 
     #[test]

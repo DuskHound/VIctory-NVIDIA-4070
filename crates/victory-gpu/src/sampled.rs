@@ -61,6 +61,13 @@ const fn sweep_cadence(any_held: bool) -> u64 {
     if any_held { HELD_SWEEP_EVERY } else { SWEEP_EVERY }
 }
 
+/// Readback cadence while texture residency mode 2 (`VICTORY_TEX_RESIDENCY=2`)
+/// watches textures evicted to their tiny copies: a tiny copy sampled is
+/// seen within two frames (and the fence), not four. The copy is the marks'
+/// words a view heap uses (some 128 KiB) and a clear: a few microseconds of
+/// the card, against the frames a tiny copy is shown.
+const RESIDENCY_SWEEP_EVERY: u64 = 2;
+
 /// Last time the 5-second telemetry summary was logged (ms).
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -224,7 +231,11 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
     }
     // (Texture residency watching textures evicted to their tiny copies:
     // the quick cadence, so that one read again is back within frames.)
-    let cadence = sweep_cadence(crate::descriptor::host::any_held_textures() || crate::resource::tex_residency_watching());
+    let cadence = if crate::resource::tex_residency_two() && crate::resource::tex_residency_watching() {
+        RESIDENCY_SWEEP_EVERY
+    } else {
+        sweep_cadence(crate::descriptor::host::any_held_textures() || crate::resource::tex_residency_watching())
+    };
     let last = m.last_copy_frame.load(Relaxed);
     if frame < last.saturating_add(cadence) {
         return false;
