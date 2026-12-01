@@ -3851,6 +3851,7 @@ fn new_chunk(host: &Host, size: u64, wb: bool, shared: bool) -> Option<Chunk> {
     } else {
         host.upload_buffer_maybe_wb(size, wb)?
     };
+    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::ListScratch);
     name(&buffer, || if shared { "list shared scratch" } else { "list scratch" }.into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -9373,7 +9374,10 @@ impl Host {
                 // failed growth keeps the caller's allocation-failure path.
                 *buffer = None;
                 *buffer = self.fetch_buffer(needed);
-            } else if let Some(replacement) = self.shared_buffer(wanted).map(|(b, p)| (b, p as usize, wanted)) {
+            } else if let Some(replacement) = self.shared_buffer(wanted).map(|(b, p)| {
+                crate::cardledger::shared_use(&b, crate::cardledger::Use::Fetch);
+                (b, p as usize, wanted)
+            }) {
                 // Failed shrinking leaves a usable old allocation.
                 *buffer = Some(replacement);
             }
@@ -13123,6 +13127,7 @@ impl HostList {
                 Some(chunk) => chunk,
                 None => {
                     let (buffer, data) = if shared { host.shared_buffer(class)? } else { host.upload_buffer(class)? };
+                    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::ListUpload);
                     name(&buffer, || format!("list upload, pooled {class:#x}"));
                     {
                         // SAFETY: a live buffer.
@@ -13141,6 +13146,7 @@ impl HostList {
         } else {
             recycled(recycle::Kind::Upload, size, |size| host.upload_buffer(size))?
         };
+        crate::cardledger::shared_use(&buffer, crate::cardledger::Use::ListUpload);
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -13188,6 +13194,7 @@ impl HostList {
             drop(s);
             // One-shot streaming allocation (>4 MiB): stay write-combined for upload scratch to avoid L3 eviction.
             let (buffer, data) = if shared { host.shared_buffer(len)? } else { host.upload_buffer(len)? };
+            crate::cardledger::shared_use(&buffer, crate::cardledger::Use::ListScratch);
             name(&buffer, || format!("list {}scratch {len:#x}", if shared { "shared " } else { "" }));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -19113,7 +19120,10 @@ impl Host {
             |size| self.shared_buffer(size),
             || std::thread::sleep(std::time::Duration::from_millis(5)),
         )
-        .map(|((buffer, data), size)| (buffer, data as usize, size))
+        .map(|((buffer, data), size)| {
+            crate::cardledger::shared_use(&buffer, crate::cardledger::Use::Fetch);
+            (buffer, data as usize, size)
+        })
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading

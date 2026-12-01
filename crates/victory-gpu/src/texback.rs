@@ -206,6 +206,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
         return Some(ReadBack(Some(raw)));
     }
     let buffer = host.read_back_buffer(capacity)?;
+    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TexBack);
     let mut data = std::ptr::null_mut();
     // SAFETY: a fresh `D3D12_HEAP_TYPE_READBACK` buffer of `capacity` bytes,
     // mapped once for its lifetime.
