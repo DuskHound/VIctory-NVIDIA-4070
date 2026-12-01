@@ -1045,6 +1045,28 @@ impl Section {
         })
     }
 
+    /// A section kept when it was let go ([`kept`]), as a new one shows it:
+    /// its committed pages zeroed through its window.
+    fn reused(k: kept::Kept) -> Self {
+        let mut zeroed = 0;
+        for (first, n) in kept::runs(&k.committed, k.pages) {
+            // SAFETY: committed pages of the section's own view, which no
+            // one else names (it was kept once nothing held it).
+            unsafe { std::ptr::write_bytes((k.window + first * PAGE) as *mut u8, 0, n * PAGE) };
+            zeroed += n * PAGE;
+        }
+        victory_gpu::memcalls::fix(victory_gpu::memcalls::Fix::SectionReused, 1);
+        victory_gpu::memcalls::fix(victory_gpu::memcalls::Fix::SectionZeroed, zeroed as u64);
+        Self {
+            handle: k.handle,
+            pages: k.pages,
+            backing: None,
+            reserved: true,
+            window: OnceLock::from(k.window),
+            committed: k.committed,
+        }
+    }
+
     /// File-backed sections are deliberately not eligible for native GPU
     /// heap imports: a successful host API call is not proof that this
     /// backing preserves GPU-visible bytes under Wine.
@@ -1137,6 +1159,24 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use victory_gpu::memcalls::sys::UnmapViewOfFile;
+        // Kept for the next allocation of as many pages (`VICTORY_SECTION_KEEP`):
+        // what the GPU side noted of it goes now, as for a section let go.
+        if kept::limit() != 0
+            && self.backing.is_none()
+            && self.reserved
+            && let Some(&base) = self.window.get()
+            && base != 0
+        {
+            victory_gpu::title_memory_section_gone(self.handle as usize);
+            kept::put(kept::Kept {
+                handle: std::mem::replace(&mut self.handle, std::ptr::null_mut()),
+                pages: self.pages,
+                window: base,
+                committed: std::mem::take(&mut self.committed),
+                at: std::time::Instant::now(),
+            });
+            return;
+        }
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -1154,6 +1194,187 @@ impl Drop for Section {
         // SAFETY: our handle. `backing` drops after this method, requesting
         // deletion only after this section and its Arc-owned views are gone.
         unsafe { CloseHandle(self.handle) };
+    }
+}
+
+/// Freed physical-page sections kept for the next allocation of as many
+/// pages (`VICTORY_SECTION_KEEP=<MB>`; off by default, 0: off).
+///
+/// Why: every `XMemAllocatePhysicalPages` made a section, a view of all of it
+/// for DirectStorage's writes ([`Section::window`]), committed its pages and
+/// faulted each in (the kernel zeroing it); the last
+/// `XMemFreePhysicalPages` of its pages unmapped that view, tearing down
+/// every page of it and flushing every core's TLB, all under the process's
+/// address-space and working-set locks the submitting thread's write-watch
+/// asks wait for. A title that streams frees and allocates pages of the same
+/// sizes over and over.
+///
+/// Why it is safe: a section is kept only once nothing holds it (the last
+/// [`Slice`] went: no page number, title view, lazy view or write window of
+/// ours names it), and the GPU side is told it is gone then, as when it is
+/// let go (a handle's number given again is what it already expects of
+/// Windows; `victory_gpu::title_memory_section` draws a new generation). A
+/// kept one given out again is zeroed first, as far as it was committed,
+/// through its own view: what a new section shows (the rest stays
+/// uncommitted, zeros when committed). Only pagefile sections with a window
+/// (not Wine's file-backed ones) are kept; at most the limit's bytes, the
+/// oldest let go first, none older than [`kept::MOST_AGE`].
+mod kept {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use victory_gpu::memcalls::{Fix, fix};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+
+    use super::PAGE;
+
+    pub(super) struct Kept {
+        pub handle: HANDLE,
+        pub pages: usize,
+        /// The view of the whole section, mapped.
+        pub window: usize,
+        /// Its committed pages, a bit each.
+        pub committed: Box<[AtomicU64]>,
+        pub at: Instant,
+    }
+
+    // SAFETY: a section handle and a view of ours, usable from any thread.
+    unsafe impl Send for Kept {}
+
+    impl Kept {
+        /// Lets it go: the view, the handle.
+        fn release(self) {
+            use victory_gpu::memcalls::sys::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            // SAFETY: our view and handle, named by nothing else any more.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.window as *mut _ });
+                CloseHandle(self.handle);
+            }
+            fix(Fix::SectionLetGo, 1);
+        }
+    }
+
+    /// A kept one older than this is let go at the next look.
+    pub(super) const MOST_AGE: Duration = Duration::from_secs(20);
+
+    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+    /// The bytes kept at most; 0: none are.
+    pub(super) fn limit() -> usize {
+        static LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+        let mut l = LIMIT.load(Ordering::Relaxed);
+        if l == u64::MAX {
+            l = std::env::var("VICTORY_SECTION_KEEP").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20;
+            if LIMIT.swap(l, Ordering::Relaxed) == u64::MAX && l != 0 {
+                tracing::info!(
+                    mb = l >> 20,
+                    "freed physical-page sections are kept for the next allocation of as many pages (VICTORY_SECTION_KEEP)"
+                );
+            }
+        }
+        l as usize
+    }
+
+    /// Which of `kept` go (too old, or to make room for `add` bytes under
+    /// `limit`): their indices, oldest first. `kept`: (bytes, age) in the
+    /// order they were kept, oldest first.
+    pub(super) fn to_let_go(kept: &[(usize, Duration)], add: usize, limit: usize) -> Vec<usize> {
+        let mut total: usize = kept.iter().map(|k| k.0).sum::<usize>() + add;
+        let mut out = Vec::new();
+        for (i, &(bytes, age)) in kept.iter().enumerate() {
+            if age > MOST_AGE || total > limit {
+                total -= bytes;
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// Takes out what goes, by [`to_let_go`].
+    fn trim(kept: &mut Vec<Kept>, add: usize) -> Vec<Kept> {
+        let now = Instant::now();
+        let shape: Vec<(usize, Duration)> = kept.iter().map(|k| (k.pages * PAGE, now - k.at)).collect();
+        let mut gone = Vec::new();
+        for i in to_let_go(&shape, add, limit()).into_iter().rev() {
+            gone.push(kept.remove(i));
+        }
+        gone
+    }
+
+    /// Keeps `section` (or lets it go, if it alone is over the limit).
+    pub(super) fn put(section: Kept) {
+        let bytes = section.pages * PAGE;
+        if bytes > limit() {
+            section.release();
+            return;
+        }
+        let gone = {
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            let gone = trim(&mut kept, bytes);
+            kept.push(section);
+            gone
+        };
+        fix(Fix::SectionKept, 1);
+        // (Without the lock: an unmapping is long.)
+        gone.into_iter().for_each(Kept::release);
+    }
+
+    /// A kept section of `pages` pages, the newest; `None` if there is none.
+    pub(super) fn take(pages: usize) -> Option<Kept> {
+        let (found, gone) = {
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            let gone = trim(&mut kept, 0);
+            let found = kept.iter().rposition(|k| k.pages == pages).map(|i| kept.remove(i));
+            (found, gone)
+        };
+        gone.into_iter().for_each(Kept::release);
+        if found.is_none() {
+            fix(Fix::SectionMissed, 1);
+        }
+        found
+    }
+
+    /// The runs of set bits among the first `pages` of `bits`: (first, count).
+    pub(super) fn runs(bits: &[AtomicU64], pages: usize) -> Vec<(usize, usize)> {
+        let set = |p: usize| bits[p / 64].load(Ordering::Acquire) >> (p % 64) & 1 != 0;
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for p in 0..pages.min(bits.len() * 64) {
+            if set(p) {
+                match out.last_mut() {
+                    Some((first, n)) if *first + *n == p => *n += 1,
+                    _ => out.push((p, 1)),
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_oldest_go_to_make_room_and_the_too_old_always() {
+            let s = Duration::from_secs(1);
+            // 3 kept of 10 bytes each, under a limit of 30: adding 10 lets the oldest go.
+            assert_eq!(to_let_go(&[(10, 3 * s), (10, 2 * s), (10, s)], 10, 30), vec![0]);
+            // Adding nothing: all stay.
+            assert!(to_let_go(&[(10, 3 * s), (10, 2 * s), (10, s)], 0, 30).is_empty());
+            // Adding 15: the two oldest go.
+            assert_eq!(to_let_go(&[(10, 3 * s), (10, 2 * s), (10, s)], 15, 30), vec![0, 1]);
+            // Too old goes, whatever the room.
+            assert_eq!(to_let_go(&[(10, MOST_AGE + s), (10, s)], 0, 1000), vec![0]);
+        }
+
+        #[test]
+        fn runs_follow_the_committed_bits() {
+            let bits: Vec<AtomicU64> = vec![AtomicU64::new(0b1011 | 1 << 63), AtomicU64::new(0b1)];
+            assert_eq!(runs(&bits, 128), vec![(0, 2), (3, 1), (63, 2)]);
+            // Only the section's pages count.
+            assert_eq!(runs(&bits, 2), vec![(0, 2)]);
+            assert!(runs(&[AtomicU64::new(0)], 64).is_empty());
+        }
     }
 }
 
@@ -1442,7 +1663,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // retains its existing pagefile sections even if it reads the same
     // cross-platform configuration.
     let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
-    let section = match Section::new(size, n, dir) {
+    let reused = (dir.is_none() && !on_wine() && kept::limit() != 0).then(|| kept::take(n)).flatten();
+    let section = match reused.map_or_else(|| Section::new(size, n, dir), |k| Ok(Section::reused(k))) {
         Ok(section) => Arc::new(section),
         Err(error) => {
             tracing::warn!(n, file_backed = dir.is_some(), %error, "XMemAllocatePhysicalPages failed");
