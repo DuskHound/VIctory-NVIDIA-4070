@@ -2492,6 +2492,24 @@ pub(crate) fn watched_use(watch: &[WatchSlot], raws: &[usize], since: u64, frame
     best
 }
 
+/// For texture residency mode 3: whether one of the slots `watch` shows the
+/// host texture `raw` now (a texture back from its tiny copy is whole on
+/// screen once a slot of it shows its whole copy). Only looks.
+#[cfg(windows)]
+pub(crate) fn watched_shows(watch: &[WatchSlot], raw: usize) -> bool {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    watch.iter().any(|slot| {
+        if !heaps.iter().any(|&(_, _, h)| h == slot.heap) {
+            return false;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = (unsafe { &*(slot.heap as *const Heap) }).host.get() else {
+            return false;
+        };
+        host.id() == slot.heap_id && host.slot_stamped(slot.index).0 == Some(raw)
+    })
+}
+
 /// For texture residency mode 2: whether a slot within `radius` of one of
 /// `watch` (in the same heap, not one of them) was used after frame `since`:
 /// marked by a shader, or read by a draw through its table. The title lays

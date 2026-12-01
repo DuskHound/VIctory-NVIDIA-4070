@@ -5000,6 +5000,26 @@ impl HostHeap {
         self.queue(super::queue_site::WRITE).written(index, frame, 0, false);
     }
 
+    /// Texture residency mode 3: title slots `slots`, whose texture came back
+    /// from its tiny copy, are due in this very pass (as one whose memory was
+    /// mapped, [`TextureQueue::changed`], but due at `frame`, not the next):
+    /// the pass that asked for them and did not find them due takes them at
+    /// once, as (slot, write), rather than up to 32 passes later.
+    pub(crate) fn texture_slots_due_now(&self, slots: &[u32], frame: u64) -> Vec<(u32, u64)> {
+        if self.sampler || slots.is_empty() {
+            return Vec::new();
+        }
+        let mut textures = self.queue(super::queue_site::MADE_DUE);
+        slots
+            .iter()
+            .filter(|&&index| index < self.count)
+            .map(|&index| {
+                textures.changed(index, frame, frame);
+                (index, textures.writes)
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn lock_made_for_test(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
         self.made.lock(index)

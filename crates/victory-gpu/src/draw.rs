@@ -4344,7 +4344,16 @@ impl State {
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
-            if room && crate::resource::tex_residency_on() {
+            if crate::resource::tex_residency_three() {
+                // Texture residency mode 3: the textures made small for
+                // want of room grow by the room eviction made (below the
+                // target, which `room` does not see until the line), a
+                // byte budget a frame, the most recently sampled first.
+                crate::resource::tex_residency_grow(memory, frame);
+                if room {
+                    host.texture_slots_room(frame);
+                }
+            } else if room && crate::resource::tex_residency_on() {
                 // Texture residency made the room: the textures made small
                 // for want of room grow first, and more of them a pass,
                 // then the slots held back are due.
@@ -4426,7 +4435,27 @@ impl State {
                 first_known.extend(rest_known);
                 (due, known) = (first, first_known);
                 let missed: Vec<u32> = wanted.into_iter().filter(|index| !urgent.contains(index)).collect();
-                if !missed.is_empty() {
+                if !missed.is_empty() && crate::resource::tex_residency_three() {
+                    // Mode 3: not found due (the remapping makes them due
+                    // from the next frame, and a full queue may not hand
+                    // them out at all): due now, and first.
+                    let now = host.texture_slots_due_now(&missed, frame);
+                    if !now.is_empty() {
+                        let n = now.len();
+                        for &(index, _) in &now {
+                            urgent.insert(index);
+                        }
+                        let mut first: Vec<(u32, u64)> = now;
+                        first.append(&mut due);
+                        let mut first_known: Vec<_> = (0..n).map(|_| None).collect();
+                        first_known.append(&mut known);
+                        (due, known) = (first, first_known);
+                    }
+                    let still: Vec<u32> = missed.into_iter().filter(|index| !urgent.contains(index)).collect();
+                    if !still.is_empty() {
+                        crate::resource::tex_residency_urgent_again(host.id(), still);
+                    }
+                } else if !missed.is_empty() {
                     crate::resource::tex_residency_urgent_again(host.id(), missed);
                 }
             }

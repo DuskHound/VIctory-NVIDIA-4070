@@ -54,6 +54,37 @@ pub(crate) fn tex_residency_two() -> bool {
     texres::two()
 }
 
+/// Whether texture residency runs in mode 3 (`VICTORY_TEX_RESIDENCY=3`).
+#[cfg(windows)]
+pub(crate) fn tex_residency_three() -> bool {
+    texres::three()
+}
+
+/// Texture residency mode 3: a texture pass of a view heap lets the
+/// textures made small for want of room grow, by the room eviction made
+/// and a byte budget a frame, the most recently sampled first.
+#[cfg(windows)]
+pub(crate) fn tex_residency_grow(memory: Option<[u64; 4]>, frame: u64) {
+    texres::grow_three(memory, frame);
+}
+
+/// Texture residency mode 3: the frames between two readbacks of the
+/// sampled marks (full rate for a while after a large camera move, an
+/// eviction or a return; else one in `VICTORY_TEX_RESIDENCY_MARKS_EVERY`).
+/// `None`: not mode 3.
+#[cfg(windows)]
+pub(crate) fn tex_residency_marks_cadence(frame: u64) -> Option<u64> {
+    texres::marks_cadence(frame)
+}
+
+/// Texture residency mode 3: a readback of the marks copied in frame
+/// `copied` was consumed in frame `frame`: `marked` slots, `fresh` of them
+/// not marked in the readback before, the consuming took `nanos`.
+#[cfg(windows)]
+pub(crate) fn tex_residency_marks_read(copied: u64, frame: u64, marked: u64, fresh: u64, nanos: u64) {
+    texres::marks_read(copied, frame, marked, fresh, nanos);
+}
+
 /// Texture residency mode 2: the title slots of heap `heap_id` whose
 /// texture came back from its tiny copy, for the texture pass to serve
 /// first, whatever its time, bytes and the card's room.
@@ -1920,10 +1951,39 @@ pub(crate) fn make_small(this: This) -> bool {
 /// loses the mark. Returns how many grew.
 #[cfg(windows)]
 pub(crate) fn grow_small(most: u64) -> usize {
+    grow_small_ranked(None, most).0
+}
+
+/// Texture residency mode 3: whether title texture `at` was made small for
+/// want of room and waits to grow; if so it is taken off that list (texture
+/// residency keeps it as evicted to its small copy instead).
+#[cfg(windows)]
+fn small_adopt(at: usize) -> bool {
+    let mut list = SMALL.lock().unwrap_or_else(|e| e.into_inner());
+    match list.iter().position(|&a| a == at) {
+        Some(pos) => {
+            list.remove(pos);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The textures made small for want of room and waiting to grow, as a set.
+#[cfg(windows)]
+fn small_set() -> std::collections::HashSet<usize> {
+    SMALL.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect()
+}
+
+/// [`grow_small`], those of `rank` first, the highest rank first (texture
+/// residency mode 3: the frame a shader last sampled them), then the rest
+/// oldest first. How many grew, and their whole console layouts' bytes.
+#[cfg(windows)]
+fn grow_small_ranked(rank: Option<&std::collections::HashMap<usize, u64>>, most: u64) -> (usize, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let list = std::mem::take(&mut *SMALL.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut list = std::mem::take(&mut *SMALL.lock().unwrap_or_else(|e| e.into_inner()));
     if list.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let mut keep = Vec::new();
     let mut grew = 0;
@@ -1933,8 +1993,12 @@ pub(crate) fn grow_small(most: u64) -> usize {
         // `copy_state_now`.)
         let Some(all) = textures_now() else {
             SMALL.lock().unwrap_or_else(|e| e.into_inner()).extend(list);
-            return 0;
+            return (0, 0);
         };
+        if let Some(rank) = rank.filter(|r| !r.is_empty()) {
+            // (Stable: among the unranked, the oldest first as before.)
+            list.sort_by_key(|at| std::cmp::Reverse(rank.get(at).copied().unwrap_or(0)));
+        }
         for at in list {
             if !all.contains(&at) {
                 SMALL_COUNTS[2].fetch_add(1, Relaxed);
@@ -1987,7 +2051,7 @@ pub(crate) fn grow_small(most: u64) -> usize {
         }
     }
     SMALL.lock().unwrap_or_else(|e| e.into_inner()).extend(keep);
-    grew
+    (grew, bytes)
 }
 
 /// The slots of title texture `r`, whose host copy was taken out to be made

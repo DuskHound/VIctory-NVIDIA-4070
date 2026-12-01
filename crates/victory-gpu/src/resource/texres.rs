@@ -103,6 +103,11 @@
 //! the slots are made again from the new copy after that list has run, the
 //! old copy retired as an evicted one is. A texture used since the move was
 //! planned is not moved.
+//!
+//! Mode 3 (`VICTORY_TEX_RESIDENCY=3`): mode 2's ways of knowing use with a
+//! policy that clears what is evictable promptly, drains the textures made
+//! small for want of room, brings a sampled tiny copy back within frames
+//! and reads the marks back at a lower rate when nothing moves ([`three`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -160,19 +165,31 @@ pub(super) struct Settings {
 impl Settings {
     /// The switches as mode `mode` reads them (`num`: a switch's number).
     fn read(mode: u8, num: impl Fn(&str) -> Option<u64>) -> Settings {
-        let two = mode == 2;
+        // (Mode 3 is mode 2's ways of knowing use with its own policy:
+        // sampled in the last minute kept, no size floor, no step to speak
+        // of, neighbours a tier of their own rather than a bar.)
+        let two = mode >= 2;
+        let three = mode == 3;
         Settings {
             headroom: num("VICTORY_TEX_RESIDENCY_HEADROOM_MB").unwrap_or(700).clamp(128, 4096) * MIB,
             most: num("VICTORY_TEX_RESIDENCY_MAX_MB").unwrap_or(10_000).clamp(1024, 1 << 20) * MIB,
             band: num("VICTORY_TEX_RESIDENCY_BAND_MB").unwrap_or(256).clamp(32, 2048) * MIB,
-            step: num("VICTORY_TEX_RESIDENCY_STEP_MB").unwrap_or(1024).clamp(64, 8192) * MIB,
-            idle_ms: num("VICTORY_TEX_RESIDENCY_IDLE_MS").unwrap_or(if two { 30_000 } else { 8_000 }).clamp(1_000, 600_000),
-            idle_frames: num("VICTORY_TEX_RESIDENCY_IDLE_FRAMES").unwrap_or(if two { 450 } else { 240 }).clamp(60, 100_000),
+            step: num("VICTORY_TEX_RESIDENCY_STEP_MB").unwrap_or(if three { 4096 } else { 1024 }).clamp(64, 8192) * MIB,
+            idle_ms: num("VICTORY_TEX_RESIDENCY_IDLE_MS")
+                .unwrap_or(if three { 60_000 } else if two { 30_000 } else { 8_000 })
+                .clamp(1_000, 600_000),
+            idle_frames: num("VICTORY_TEX_RESIDENCY_IDLE_FRAMES")
+                .unwrap_or(if three { 120 } else if two { 450 } else { 240 })
+                .clamp(60, 100_000),
             // (Mode 2: one more level than mode 1's 16 KiB: a texture's
             // next level is four times the bytes.)
             tiny: num("VICTORY_TEX_RESIDENCY_TINY_KB").unwrap_or(if two { 64 } else { 16 }).clamp(1, 1024) << 10,
-            least: num("VICTORY_TEX_RESIDENCY_LEAST_KB").unwrap_or(if two { 128 } else { 256 }).clamp(16, 1 << 20) << 10,
-            near: if two { num("VICTORY_TEX_RESIDENCY_NEAR").unwrap_or(8).min(256) as u32 } else { 0 },
+            least: if three {
+                num("VICTORY_TEX_RESIDENCY_LEAST_KB").unwrap_or(0).min(1 << 20) << 10
+            } else {
+                num("VICTORY_TEX_RESIDENCY_LEAST_KB").unwrap_or(if two { 128 } else { 256 }).clamp(16, 1 << 20) << 10
+            },
+            near: if two { num("VICTORY_TEX_RESIDENCY_NEAR").unwrap_or(if three { 4 } else { 8 }).min(256) as u32 } else { 0 },
             near_ms: num("VICTORY_TEX_RESIDENCY_NEAR_MS").unwrap_or(2_000).clamp(250, 60_000),
         }
     }
@@ -183,22 +200,34 @@ fn settings() -> &'static Settings {
     S.get_or_init(|| Settings::read(mode(), |k| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok())))
 }
 
-/// `VICTORY_TEX_RESIDENCY`: 1 or 2, else 0.
+/// `VICTORY_TEX_RESIDENCY`: 1, 2 or 3, else 0.
 fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_TEX_RESIDENCY").as_deref().map(str::trim) {
         Ok("1") => 1,
         Ok("2") => 2,
+        Ok("3") => 3,
         _ => 0,
     })
 }
 
-/// Whether texture residency runs in mode 2 (`VICTORY_TEX_RESIDENCY=2` with
-/// the marks).
+/// Whether texture residency knows use as mode 2 does
+/// (`VICTORY_TEX_RESIDENCY=2`, or 3, which builds on it, with the marks).
 pub(crate) fn two() -> bool {
     static TWO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TWO.get_or_init(|| on() && mode() == 2)
+    *TWO.get_or_init(|| on() && mode() >= 2)
 }
+
+/// Whether texture residency runs in mode 3 (`VICTORY_TEX_RESIDENCY=3` with
+/// the marks; [`three`]).
+pub(crate) fn three() -> bool {
+    static THREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *THREE.get_or_init(|| on() && mode() == 3)
+}
+
+mod three;
+
+pub(super) use three::{grow_three, marks_cadence, marks_read};
 
 /// Whether the texture blocks are compacted (`VICTORY_TEX_DEFRAG=1`, with
 /// mode 2; not with the page map, which follows each host copy).
@@ -229,6 +258,10 @@ pub(crate) fn on() -> bool {
             return false;
         }
         let s = settings();
+        if mode() == 3 {
+            three::announce(s);
+            return true;
+        }
         if mode() == 2 {
             tracing::info!(
                 "texture residency mode 2 (VICTORY_TEX_RESIDENCY=2): the card is kept at or under its budget less {} MB (never above {} MB); over it, \
@@ -361,12 +394,22 @@ struct Evicted {
 }
 
 /// A texture made whole again on use, until its whole copy is shown.
+#[derive(Default)]
 struct Coming {
     /// The level the tiny copy began at.
     base: u32,
     /// The frame a slot showing its tiny copy was used (0: it came back
     /// before its tiny copy was shown).
     sampled: u64,
+    /// Mode 3, the stages ([`three`]): the frame the thread saw the mark
+    /// and made it whole; the frame its whole copy was first found made,
+    /// and that copy; the frame its upload was first found recorded; its
+    /// slots, to see the whole copy shown.
+    seen: u64,
+    made: u64,
+    whole: usize,
+    recorded: u64,
+    watch: Vec<WatchSlot>,
 }
 
 #[derive(Default)]
@@ -460,6 +503,10 @@ pub(crate) fn start() {
         return;
     }
     STARTED.call_once(|| {
+        if three() {
+            three::start();
+            return;
+        }
         if two() {
             start_two();
             return;
@@ -589,25 +636,62 @@ fn targets() -> HashSet<u64> {
 /// for its slots: the copy's bytes, raw pointer, and the level its tiny copy
 /// begins at.
 fn may_evict(at: usize, r: &Resource, targets: &HashSet<u64>, s: &Settings) -> Option<(u64, usize, u32)> {
-    if !fills(&r.desc)
-        || !r.host.placed.load(Relaxed)
-        || r.host.small.load(Relaxed) != 0
-        || crate::texture::host_wrote(at)
-        || targets.contains(&(r.data() as u64))
-    {
-        return None;
+    may_evict_why(at, r, targets, s).ok()
+}
+
+/// Why a texture may not be evicted ([`may_evict_why`]), for mode 3's
+/// census of what eviction cannot reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Not {
+    /// Not a texture the title fills, or made small, or no host copy.
+    Other = 0,
+    /// Not placed in a title heap.
+    NotPlaced = 1,
+    /// The host wrote it, or a render target lies where it is.
+    Written = 2,
+    /// Its copy's lock was held at the look.
+    Busy = 3,
+    /// A list holds its copy (in flight, or kept by a list).
+    Held = 4,
+    /// A tiled or aliased copy.
+    Tiled = 5,
+    /// Under the least size.
+    Small = 6,
+    /// No smaller level to keep as a tiny copy (one level, a layout not
+    /// cut so, or its copy begins there already).
+    NoTiny = 7,
+}
+
+pub(super) const NOTS: usize = 8;
+
+/// [`may_evict`], with why not.
+fn may_evict_why(at: usize, r: &Resource, targets: &HashSet<u64>, s: &Settings) -> Result<(u64, usize, u32), Not> {
+    if !fills(&r.desc) || r.host.small.load(Relaxed) != 0 {
+        return Err(Not::Other);
     }
-    let made = r.host.made.try_lock().ok()?;
-    let (host, _) = made.as_ref()?;
+    if !r.host.placed.load(Relaxed) {
+        return Err(Not::NotPlaced);
+    }
+    if crate::texture::host_wrote(at) || targets.contains(&(r.data() as u64)) {
+        return Err(Not::Written);
+    }
+    let made = r.host.made.try_lock().map_err(|_| Not::Busy)?;
+    let (host, _) = made.as_ref().ok_or(Not::Other)?;
     // (One a list holds is in flight: not ours.)
-    if std::sync::Arc::strong_count(host) != 1 || host.tiled.is_some() || host.aliased_rt.is_some() || host.bytes < s.least {
-        return None;
+    if std::sync::Arc::strong_count(host) != 1 {
+        return Err(Not::Held);
+    }
+    if host.tiled.is_some() || host.aliased_rt.is_some() {
+        return Err(Not::Tiled);
+    }
+    if host.bytes < s.least {
+        return Err(Not::Small);
     }
     let base = small_base(&r.desc, s.tiny);
     if base <= host.base {
-        return None;
+        return Err(Not::NoTiny);
     }
-    Some((host.bytes, windows::core::Interface::as_raw(&host.texture) as usize, base))
+    Ok((host.bytes, windows::core::Interface::as_raw(&host.texture) as usize, base))
 }
 
 /// The textures that may be evicted but for their slots, a part of the
@@ -766,6 +850,15 @@ fn regrow(st: &mut State, frame: u64) {
                 gone.push(at);
                 continue;
             }
+            // (Mode 3: the tiny copy once seen is not looked for again here,
+            // the look does that: no lock of each of thousands of copies
+            // under the table's every other frame.)
+            if three() && e.tiny != 0 {
+                if r.host.asked.load(Relaxed) > e.tiny_frame + three::ASKED_AFTER {
+                    asked.push((at, r.host.asked.load(Relaxed)));
+                }
+                continue;
+            }
             if let Ok(made) = r.host.made.try_lock()
                 && let Some((host, _)) = made.as_ref()
             {
@@ -778,7 +871,10 @@ fn regrow(st: &mut State, frame: u64) {
                 // making and upload ask too): in use. (Mode 2: not counting
                 // the making of slots, `Hosted::asked`.)
                 let used = if two() { r.host.asked.load(Relaxed) } else { r.host.used.load(Relaxed) >> 32 };
-                if used > e.tiny_frame + ASKED_AFTER {
+                // (Mode 3: the texture pass's making and upload are no
+                // ask, `Hosted::asked`: a few frames suffice.)
+                let after = if three() { three::ASKED_AFTER } else { ASKED_AFTER };
+                if used > e.tiny_frame + after {
                     asked.push((at, used));
                 }
             }
@@ -801,6 +897,8 @@ fn regrow(st: &mut State, frame: u64) {
         return;
     }
     let mut grew = 0u64;
+    // Mode 3: the bytes of those back, for room made at once.
+    let mut back_bytes = 0u64;
     // Mode 2: the slots of those back, queued now and served first.
     let mut requeue: Vec<WatchSlot> = Vec::new();
     {
@@ -838,6 +936,7 @@ fn regrow(st: &mut State, frame: u64) {
                 super::remade_due(r);
             }
             let tiny_shown = st.evicted.get(&at).is_some_and(|e| e.tiny != 0);
+            let e_watch = if three() { st.evicted.get(&at).map(|e| e.watch.clone()) } else { None };
             if two()
                 && let Some(e) = st.evicted.get(&at)
             {
@@ -846,9 +945,13 @@ fn regrow(st: &mut State, frame: u64) {
             st.evicted.remove(&at);
             set_evicted(at, false);
             st.back.insert(at, frame.max(1));
+            if three() {
+                back_bytes += super::footprint(&r.desc).map_or(0, |f| f.size);
+            }
             if sampled > 0 && tiny_shown {
                 COUNTS[N_TINY_USED].fetch_add(1, Relaxed);
-                st.coming.insert(at, Coming { base, sampled });
+                let watch = if three() { e_watch.unwrap_or_default() } else { Vec::new() };
+                st.coming.insert(at, Coming { base, sampled, seen: frame, watch, ..Coming::default() });
             } else {
                 COUNTS[N_BACK_EARLY].fetch_add(1, Relaxed);
             }
@@ -863,6 +966,9 @@ fn regrow(st: &mut State, frame: u64) {
     }
     if grew > 0 {
         crate::descriptor::hurry_residency();
+    }
+    if three() && grew > 0 {
+        three::came_back(back_bytes, frame);
     }
 }
 
@@ -1381,7 +1487,7 @@ fn report_two(st: &State, frame: u64) {
     let s = settings();
     let (slack, _) = crate::pool::texture_blocks_sparse(0, 0);
     tracing::info!(
-        "texture residency mode 2 (VICTORY_TEX_RESIDENCY=2), census of frame {} (frame {frame}): title textures with a whole host copy {} MB; \
+        "texture residency mode {m} (VICTORY_TEX_RESIDENCY={m}), census of frame {} (frame {frame}): title textures with a whole host copy {} MB; \
          used over the last {} s: sampled by a shader {}, read through a draw's table {}, asked for by a list {}, use not known {}; \
          not used: only spanned by a table {} and only asked for to make a slot {} (mode 1 counted both as used), no slot {}, idle {}; \
          THE SAMPLED SET: {} MB ({sampled_n} textures) over {} s, {} MB over 8 s; kept as used {} MB; evictable but under {} KiB {} MB ({}); \
@@ -1414,6 +1520,7 @@ fn report_two(st: &State, frame: u64) {
         defrag[0].wrapping_sub(d0[0]),
         mb(defrag[1].wrapping_sub(d0[1])),
         defrag[2].wrapping_sub(d0[2]),
+        m = mode(),
     );
 }
 
