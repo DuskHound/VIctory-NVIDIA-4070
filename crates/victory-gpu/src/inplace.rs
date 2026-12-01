@@ -893,6 +893,33 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
 }
 
+/// The view of physical pages that holds `at`: its address and bytes, as
+/// the runtime told of it ([`title_memory_view`]). One view is one mapping
+/// of the host's (or one in the runtime's books alone), so a change of
+/// protection over pages of one view is one call, and over two it fails.
+/// `None`: no view holds it, or (`wait` false) the views are being changed
+/// right now and were not waited for (a fault handler's question).
+pub(crate) fn view_span(at: usize, wait: bool) -> Option<(usize, usize)> {
+    if at < VIEWS_MIN.load(Ordering::Acquire) || at >= VIEWS_MAX.load(Ordering::Acquire) {
+        return None;
+    }
+    let v = if wait {
+        views()
+    } else {
+        match VIEWS.try_read() {
+            Ok(v) => v,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    };
+    v.views.range(..=at).next_back().filter(|(base, view)| at < **base + view.0).map(|(&base, view)| (base, view.0))
+}
+
+/// The address of the first view the runtime told of that begins after `at`.
+pub(crate) fn view_after(at: usize) -> Option<usize> {
+    views().views.range(at.saturating_add(1)..).next().map(|(&base, _)| base)
+}
+
 /// The title views that show any of the physical bytes `[offset, offset +
 /// len)` of `section`, as `(address, bytes)` ranges in address order; not
 /// those of a page shown in very many views (`MANY_VIEWS`).

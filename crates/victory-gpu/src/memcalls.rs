@@ -749,21 +749,95 @@ pub enum Fix {
     SectionLetGo,
     /// Allocations that found none of their size.
     SectionMissed,
+    /// `VICTORY_GUARD_STREAK`: guarded blocks kept writable after write
+    /// faults in that many frames in a row (`crate::watch`).
+    GuardKept,
+    /// Of those, kept again at the first fault after their keep ran out
+    /// (the re-try found them written in the very next frame).
+    GuardKeptAgain,
+    /// Askings that found a kept block and left it open (told as written,
+    /// no `VirtualProtect`, and no fault to open it again).
+    GuardKeptAsked,
+    /// Host views mapped for the title's own mapping calls
+    /// (`XMemMapPhysicalPages`, its streaming pool): real views, each a
+    /// `MapViewOfFile3` now and an `UnmapViewOfFile2` later.
+    ViewsMappedTitle,
+    /// Views the title's mapping calls kept in the books alone
+    /// (`VICTORY_SOFT_VIEWS=1` or `pool`): no host call.
+    ViewsNotedTitle,
+    /// Host views mapped again for what stays of a larger view that an
+    /// unmap cut (the neighbours of the page that changed).
+    ViewsRemainder,
+    /// Host views unmapped (`UnmapViewOfFile2`).
+    ViewsUnmapped,
+    /// `VICTORY_VIEW_READ_WINDOW`: reads of the GPU side from the title's
+    /// host views served from the section's own view, no first-touch fault.
+    ViewsReadWindow,
+    /// Their bytes.
+    ViewsReadWindowBytes,
+    /// Views the title's mapping calls or the page-mapping copies were to
+    /// keep in the books alone and mapped on the host after all (the
+    /// section had no view of ours, or the addresses were no placeholder of
+    /// their own).
+    ViewsLazyFellBack,
+    /// `VICTORY_GUARD_MERGE`: runs of other views of guarded pages made
+    /// read-only in one `VirtualProtect` each (`crate::watch::cover`).
+    GuardMergedRuns,
+    /// The blocks of those runs (a call a block before).
+    GuardMergedBlocks,
+    /// Runs to guard that lay over more than one view, cut at the views'
+    /// ends first (one call a view; before, one call that failed and then
+    /// one a block).
+    GuardRunsCut,
+    /// The pieces they were cut into.
+    GuardRunsCutPieces,
+    /// `VICTORY_GUARD_WIDEN`: write faults that opened guarded blocks after
+    /// theirs as well, in the same `VirtualProtect`.
+    GuardWidened,
+    /// The blocks opened so (each a fault and a call spared when the title
+    /// goes on to write it).
+    GuardWidenedBlocks,
+    /// Widened openings the host refused (the faulting block opened alone
+    /// after, as before).
+    GuardWidenRefused,
 }
 
-const FIXES: usize = Fix::SectionMissed as usize + 1;
+const FIXES: usize = Fix::GuardWidenRefused as usize + 1;
 const FIX_NAMES: [&str; FIXES] = [
     "freed sections kept (VICTORY_SECTION_KEEP)",
     "allocations served by a kept one",
     "MB zeroed for them",
     "kept ones let go",
     "allocations with none of their size kept",
+    "guarded blocks kept writable (VICTORY_GUARD_STREAK)",
+    "kept again at once after a re-try",
+    "askings that left a kept block open, told as written",
+    "title page views mapped on the host",
+    "title page views kept in the books alone",
+    "views mapped again for the rest of a cut view",
+    "host views unmapped",
+    "reads of title views from the sections' own views (VICTORY_VIEW_READ_WINDOW)",
+    "MB read so",
+    "views to keep in the books mapped on the host after all",
+    "runs of other views guarded in one call (VICTORY_GUARD_MERGE)",
+    "blocks in them",
+    "runs to guard over several views, cut at the views' ends",
+    "pieces they were cut into",
+    "write faults that opened the blocks after theirs too (VICTORY_GUARD_WIDEN)",
+    "blocks opened so",
+    "widened openings the host refused",
 ];
 static FIX_N: [AtomicU64; FIXES] = [const { AtomicU64::new(0) }; FIXES];
 
 /// Counts `n` for a fix.
 pub fn fix(what: Fix, n: u64) {
     FIX_N[what as usize].fetch_add(n, Relaxed);
+}
+
+/// What is counted for a fix since the last line (for tests).
+#[cfg(test)]
+pub(crate) fn fixed(what: Fix) -> u64 {
+    FIX_N[what as usize].load(Relaxed)
 }
 
 /// Frames since the last report.
@@ -788,7 +862,8 @@ pub fn line(frames: f64) {
         let mut said = String::new();
         for (i, n) in fixes.iter().enumerate() {
             use std::fmt::Write;
-            let n = if i == Fix::SectionZeroed as usize { *n as f64 / (1u64 << 20) as f64 } else { *n as f64 };
+            let mb = i == Fix::SectionZeroed as usize || i == Fix::ViewsReadWindowBytes as usize;
+            let n = if mb { *n as f64 / (1u64 << 20) as f64 } else { *n as f64 };
             let _ = write!(said, "{}{}: {:.2} a frame", if said.is_empty() { "" } else { "; " }, FIX_NAMES[i], n / all);
         }
         tracing::info!("mem fixes, over {all:.0} frames: {said}");

@@ -2404,9 +2404,18 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
             return std::ptr::null_mut();
         }
+        views_counted(if lazy { victory_gpu::memcalls::Fix::ViewsNotedTitle } else { victory_gpu::memcalls::Fix::ViewsMappedTitle });
         i += run;
     }
     address
+}
+
+/// Counts a view mapped, noted or unmapped for the memory-call meter's line
+/// of fixes (`VICTORY_MEM_CALLS=1`; nothing counted without it).
+fn views_counted(what: victory_gpu::memcalls::Fix) {
+    if victory_gpu::memcalls::on() {
+        victory_gpu::memcalls::fix(what, 1);
+    }
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -3102,6 +3111,7 @@ impl Op {
             if gone == 0 {
                 return false;
             }
+            views_counted(victory_gpu::memcalls::Fix::ViewsUnmapped);
         }
         let Some(slice) = &self.slice else {
             return true;
@@ -3127,6 +3137,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
                 }
+                real_gone(op.at);
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
                 if unlazy(op.at) {
@@ -3167,6 +3178,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 shown_mut().note(op.at, PAGE, &slice);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
                 victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                real_noted(op.at, PAGE, &slice);
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
@@ -3318,6 +3330,7 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    real_noted(base, len, &slice);
     physical.views.insert(base, (len, slice));
     true
 }
@@ -3518,6 +3531,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        real_gone(at);
         shown_mut().forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
@@ -3551,13 +3565,18 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        if gone != 0 {
+            views_counted(victory_gpu::memcalls::Fix::ViewsUnmapped);
+        }
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
         if at < base {
+            views_counted(victory_gpu::memcalls::Fix::ViewsRemainder);
             map(physical, at, base - at, slice.clone());
         }
         if at + size > end {
+            views_counted(victory_gpu::memcalls::Fix::ViewsRemainder);
             let index = slice.index + (end - at) / PAGE;
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
@@ -3863,12 +3882,14 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // section's view, once a page ([`Section::window`]); without that view
     // (`VICTORY_SECTION_WINDOW=0`) a view of the host's, as before.
     if slice.section.window(slice.index, len / PAGE).is_none() {
+        views_counted(victory_gpu::memcalls::Fix::ViewsLazyFellBack);
         return map(physical, base, len, slice);
     }
     let own = physical.holes.remove(&base) == Some(len);
     if !own {
         split(base, len);
         if !one_placeholder_there(base, len) {
+            views_counted(victory_gpu::memcalls::Fix::ViewsLazyFellBack);
             return map(physical, base, len, slice);
         }
     }
@@ -3910,7 +3931,19 @@ fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, lazy: O
 /// (A view whose section has no view of ours, [`Section::window`], is made
 /// a mapping of the host's and answered as the second.)
 fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
-    if len == 0 || !maybe_lazy(at, len) {
+    if len == 0 {
+        return (false, len);
+    }
+    // Views of the host's, from the section's view ([`window_reads`]); then
+    // those in the books, up to the next of these.
+    let mut len = len;
+    if window_reads() {
+        match real_read(at, to, len) {
+            (true, n) => return (true, n),
+            (false, n) => len = n.max(1),
+        }
+    }
+    if !maybe_lazy(at, len) {
         return (false, len);
     }
     let found = {
@@ -3938,6 +3971,105 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
     count(Soft::Reads, 1);
     count(Soft::ReadBytes, n as u64);
+    (true, n)
+}
+
+/// Whether the GPU side reads the title's page views that are mappings of
+/// the host's from the section's own view of their pages
+/// ([`Section::window`]), as it reads those in the books alone
+/// (`VICTORY_VIEW_READ_WINDOW=1`; off unless asked for; needs
+/// `VICTORY_SOFT_VIEWS`, whose read hook it goes through).
+///
+/// Why: the title maps ~155 fresh 64 KiB views a frame while moving through
+/// the city (log n11-memcalls: 9.7 MB a frame newly mapped). Every 4 KiB page
+/// of a fresh view faults on its first touch, whoever touches it, and the
+/// GPU side's copies of the title's streamed buffers and textures read them
+/// at the title's addresses: a soft fault each, every one taking the
+/// process's working-set lock that the submitting thread's `GetWriteWatch`
+/// waits for (4,192 page faults a frame, 1,556 of them during its long asks
+/// with no memory call of ours running). The section's view is mapped once
+/// and stays: its pages are in the working set already (DirectStorage
+/// writes through it), so the same bytes are read with no fault.
+///
+/// Same bytes: both are views of the same pages; what the title writes
+/// through its view is in the section's at once. A view the title unmaps is
+/// taken out of the table before it goes, under the views' lock, as a view
+/// in the books is ([`unlazy`]).
+fn window_reads() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("VICTORY_VIEW_READ_WINDOW").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                soft_views = soft_views() != 0,
+                "the GPU side reads the title's page views through the sections' own views (VICTORY_VIEW_READ_WINDOW=1; works with VICTORY_SOFT_VIEWS set)"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// The title's page views that are mappings of the host's, for
+/// [`window_reads`]: address, bytes and what they show. Written with
+/// [`PHYSICAL`] held, read without it, as [`LAZY`].
+static REAL: LazyLock<RwLock<BTreeMap<usize, (usize, Slice)>>> = LazyLock::new(Default::default);
+
+/// How many views [`REAL`] holds.
+static REAL_N: AtomicUsize = AtomicUsize::new(0);
+
+/// A view of the host's was mapped at `[base, base + len)` ([`window_reads`]).
+fn real_noted(base: usize, len: usize, slice: &Slice) {
+    if !window_reads() || len == 0 {
+        return;
+    }
+    let before = REAL.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone()));
+    if before.is_none() {
+        REAL_N.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The view at `at` goes ([`window_reads`]); before it is unmapped.
+fn real_gone(at: usize) {
+    if REAL_N.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if REAL.write().unwrap_or_else(|e| e.into_inner()).remove(&at).is_some() {
+        REAL_N.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// [`soft_read`] for the views of [`REAL`]: `(true, n)` if one holds `at`
+/// and `n` of its bytes were copied from the section's view; `(false, n)`:
+/// the next `n` bytes are to be read at the title's
+/// address (in no such view, or the section has no view of ours).
+fn real_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
+    if REAL_N.load(Ordering::Acquire) == 0 {
+        return (false, len);
+    }
+    let (base, size, slice) = {
+        let real = REAL.read().unwrap_or_else(|e| e.into_inner());
+        match real.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
+            Some((&base, (size, slice))) => (base, *size, slice.clone()),
+            None => return (false, real.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
+        }
+    };
+    let n = (base + size - at).min(len);
+    // Left on the card, no-access at the title's address: only a touch
+    // there brings its bytes back (`VICTORY_GPU_OWNED`).
+    if victory_gpu::title_memory_card_owned(at, n) {
+        return (false, n);
+    }
+    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
+    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
+        // (No view of ours of the section: at the title's address.)
+        return (false, n);
+    };
+    // SAFETY: `n` committed bytes of the section's view (held by `slice`);
+    // the caller's `to` holds as many. The title's writes race as they do at
+    // its own view.
+    unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
+    victory_gpu::memcalls::fix(victory_gpu::memcalls::Fix::ViewsReadWindow, 1);
+    victory_gpu::memcalls::fix(victory_gpu::memcalls::Fix::ViewsReadWindowBytes, n as u64);
     (true, n)
 }
 
@@ -4047,6 +4179,10 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
         // Its own placeholder is there ([`map_lazy`]).
         let made = show(base, size, &slice, true);
         unlazy(base);
+        if made {
+            // A view of the host's from now on ([`window_reads`]).
+            real_noted(base, size, &slice);
+        }
         // Read-write, and there: the title writes through it from now on
         // with no fault. What the GPU side guarded of it in its books, and
         // the other views of its pages with it, counts as written.
