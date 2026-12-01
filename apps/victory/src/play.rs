@@ -77,14 +77,22 @@ const SETTINGS: &[(&str, &str)] = &[
     // Windows (views of title memory outside buffers) are held page by page: only 64 KiB pages
     // that hold something take memory, and the CPU writes them in place. Downtown fly-through,
     // RTX 5070, 2026-12-01: commit 29.4-29.6 GB against 33.3 GB, same fps and card time.
-    ("VICTORY_PAGE_BUFFERS", "3"),
+    // USER TEST BUILD 2026-12-01: the texture park on (no small copies).
+    ("VICTORY_TEX_PARK", "1"),
+    // USER TEST BUILD 2026-12-01: shared render targets (about 0.8 GB of the card).
+    ("VICTORY_ALIAS_TARGETS", "2"),
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // ("VICTORY_PAGE_BUFFERS", "3"),
     // The card-side hashes of copies share one buffer instead of 64 KiB each (196 MB -> 4 MB).
-    ("VICTORY_PACK_SMALL", "1"),
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // ("VICTORY_PACK_SMALL", "1"),
     // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
     // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
     // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
-    ("VICTORY_SUBMIT_SPLIT", "2"),
-    ("VICTORY_OFF_LINE", "1"),
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // ("VICTORY_SUBMIT_SPLIT", "2"),
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // ("VICTORY_OFF_LINE", "1"),
     ("VICTORY_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
@@ -591,6 +599,172 @@ const ULTRA_OFF: &[&str] = &[
 const ULTRA_MEMORY: &[(&str, &str)] = &[("VICTORY_VRAM_BUDGET_MB", "6144"), ("VICTORY_MEMORY_CARD_MB", "1536")];
 /// ... and the passes it leaves out: face relocation and heat haze (as the default does).
 const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
+
+/// The saved choices a safe start leaves out ([`safe_start`]).
+const SAFE_START_LEAVES_OUT: &[&str] = &[
+    "VICTORY_MENU_RES",
+    "VICTORY_MENU_RT",
+    "VICTORY_MENU_PRESET",
+    "VICTORY_MENU_ULTRA",
+    "VICTORY_MENU_FRAMEGEN",
+    "VICTORY_HW_RT",
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_PAINTED_EVERY",
+    "VICTORY_VRAM_BUDGET_MB",
+    "VICTORY_TEXTURE_QUALITY",
+    "VICTORY_FULLSCREEN",
+];
+
+/// Whether a Shift key is held as the program starts.
+fn safe_start() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+        // SAFETY: reads the key's state; no pointers.
+        (unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) } as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// The version of the settings file this build writes (`SETTINGS_VERSION_KEY`).
+const SETTINGS_VERSION: u32 = 1;
+/// A `VICTORY_MENU_` name: kept in the file by the menu, never a switch of the run.
+const SETTINGS_VERSION_KEY: &str = "VICTORY_MENU_SETTINGS_VERSION";
+/// The switches a file older than version 1 loses once, so this build's own
+/// defaults apply: how textures and the card's memory are handled. A line for
+/// one of them (set by hand from the list of switches, or by an older build)
+/// would keep the old behaviour, with its pop-in, blinking surfaces and wrong
+/// textures. Picture choices (resolution, ray tracing, presets) are never here.
+const RESET_AT_1: &[&str] = &[
+    "VICTORY_TEX_PARK",
+    "VICTORY_TEX_PARK_CARD_MB",
+    "VICTORY_ALIAS_TARGETS",
+    "VICTORY_SMALL_WHEN_FULL",
+    "VICTORY_TEX_COMPACT",
+    "VICTORY_TEX_DEFRAG",
+    "VICTORY_TEX_RESIDENCY",
+    "VICTORY_KEEP_SHOWN",
+    "VICTORY_PAGE_BUFFERS",
+    "VICTORY_PACK_SMALL",
+    "VICTORY_SUBMIT_SPLIT",
+    "VICTORY_OFF_LINE",
+    "VICTORY_SWAP_BUFFERS",
+    "VICTORY_AHEAD_CARD_KEEP",
+    "VICTORY_INDIRECT_GIVE_BACK",
+    "VICTORY_DEAD_RT_FAST",
+    "VICTORY_ROOM_REAL",
+    "VICTORY_TEXTURE_ROOM_PERCENT",
+    "VICTORY_SAMPLED_EVICT",
+    "VICTORY_SLOT_EVICT",
+    "VICTORY_POOL_TRIM",
+];
+
+/// What a settings file of `text` becomes for this build, and the lines taken
+/// out: `None` when it is of this version already (or newer). Every other
+/// line stays as it is, in its place; the version line goes last.
+fn migrated(text: &str) -> Option<(String, Vec<String>)> {
+    let key_of = |l: &str| l.split_once('=').map(|(k, _)| k.trim().to_owned());
+    let version = text
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim() == SETTINGS_VERSION_KEY)
+        .filter_map(|(_, v)| v.trim().parse::<u32>().ok())
+        .next_back()
+        .unwrap_or(0);
+    if version >= SETTINGS_VERSION {
+        return None;
+    }
+    let (mut kept, mut gone) = (String::new(), Vec::new());
+    for line in text.lines() {
+        match key_of(line) {
+            Some(k) if k == SETTINGS_VERSION_KEY => {}
+            Some(k) if RESET_AT_1.contains(&k.as_str()) => gone.push(line.trim().to_owned()),
+            _ => {
+                kept.push_str(line);
+                kept.push_str("\r\n");
+            }
+        }
+    }
+    kept.push_str(&format!("{SETTINGS_VERSION_KEY}={SETTINGS_VERSION}\r\n"));
+    Some((kept, gone))
+}
+
+/// Brings the settings file up to this build's version, once: the switches of
+/// `RESET_AT_1` a player (or an older build) wrote are taken out, if the
+/// player says yes ([`ask_reset`]), so the build's defaults apply, the file as it was kept beside it
+/// (`victory-settings.txt.before-v1`). What to tell the player. A file that
+/// cannot be read or written is left alone.
+fn migrate_settings(file: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
+    let Some((new, gone)) = migrated(&text) else { return Vec::new() };
+    // The player decides: asked once, with the lines named. "No" keeps every
+    // line and only notes the version, so the question does not come again.
+    if !gone.is_empty() && !ask_reset(&gone) {
+        let mut same = text.clone();
+        if !same.is_empty() && !same.ends_with('\n') {
+            same.push_str("\r\n");
+        }
+        same.push_str(&format!("{SETTINGS_VERSION_KEY}={SETTINGS_VERSION}\r\n"));
+        let _ = std::fs::write(file, same);
+        return vec!["Settings kept as they are (the recommended defaults of this version were declined).".to_owned()];
+    }
+    if !gone.is_empty() {
+        let backup = file.with_file_name(format!("victory-settings.txt.before-v{SETTINGS_VERSION}"));
+        if !backup.exists() && std::fs::write(&backup, &text).is_err() {
+            return Vec::new();
+        }
+    }
+    if std::fs::write(file, new).is_err() {
+        return Vec::new();
+    }
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let mut said = vec![format!(
+        "Settings updated for this version: {} line(s) about texture and video memory handling were removed so the new defaults apply (your file as it was: victory-settings.txt.before-v{SETTINGS_VERSION}):",
+        gone.len()
+    )];
+    said.extend(gone.iter().map(|l| format!("  {l}")));
+    said
+}
+
+/// Asks the player whether the lines of `gone` may be taken out of the
+/// settings file for this version's recommended defaults: a Yes/No box (a
+/// start by double click or from a launcher has no console to answer in).
+/// No box could be shown: no.
+fn ask_reset(gone: &[String]) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MessageBoxW};
+        let mut text = String::from(
+            "This version of VIctory handles textures and video memory in a new way that fixes texture pop-in, blinking surfaces and wrong textures.\n\nYour settings file has lines from an earlier version, or set by hand, that would keep the old behaviour:\n\n",
+        );
+        for line in gone.iter().take(24) {
+            text.push_str("    ");
+            text.push_str(line);
+            text.push('\n');
+        }
+        if gone.len() > 24 {
+            text.push_str(&format!("    ... and {} more\n", gone.len() - 24));
+        }
+        text.push_str(
+            "\nRecommended: remove these lines so the new defaults apply. Nothing else in your settings changes, and your file is kept as victory-settings.txt.before-v1.\n\nYes: use the recommended settings.\nNo: keep my lines as they are.\n\nYou are asked this once.",
+        );
+        let wide = |t: &str| t.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (text, caption) = (wide(&text), wide("VIctory: recommended settings"));
+        // SAFETY: both strings are NUL-terminated and live through the call; no owner window.
+        let answer = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) };
+        answer == IDYES
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = gone;
+        false
+    }
+}
 
 /// The lines `NAME=value` of the menu's file.
 fn parse_menu(text: &str) -> Vec<(String, String)> {
@@ -1536,7 +1710,17 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    for line in migrate_settings(&menu_file) {
+        println!("{line}");
+    }
+    let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // Safe start: Shift held while starting leaves the saved picture choices out of this
+    // start (the file is not changed), so a choice the PC cannot run (4K with hardware
+    // ray tracing stopped before F1 could be opened, 2026-12-01) can be put right in F1.
+    if safe_start() {
+        menu.retain(|(k, _)| !SAFE_START_LEAVES_OUT.contains(&k.as_str()));
+        println!("Safe start (Shift held): resolution, ray tracing, preset, frame generation, texture quality and the video memory limit are the defaults for this start. Change them in F1.");
+    }
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
@@ -1771,6 +1955,22 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An older settings file loses the texture and memory switches once and
+    /// keeps every other line; a file of this version is left as it is.
+    #[test]
+    fn an_older_settings_file_loses_the_memory_switches_once() {
+        let old = "# Saved\r\nVICTORY_MENU_RES=1440\r\nVICTORY_ALIAS_TARGETS=0\r\nVICTORY_TEX_PARK=\r\nVICTORY_AMBIENT=0.8\r\n";
+        let (new, gone) = migrated(old).unwrap();
+        assert_eq!(new, "# Saved\r\nVICTORY_MENU_RES=1440\r\nVICTORY_AMBIENT=0.8\r\nVICTORY_MENU_SETTINGS_VERSION=1\r\n");
+        assert_eq!(gone, ["VICTORY_ALIAS_TARGETS=0", "VICTORY_TEX_PARK="]);
+        assert!(migrated(&new).is_none());
+        // Set by hand again afterwards: the player's line stays.
+        assert!(migrated(&format!("{new}VICTORY_ALIAS_TARGETS=0\r\n")).is_none());
+        // Nothing to take out: only the version is added.
+        let (plain, none) = migrated("VICTORY_MENU_RES=1440\r\n").unwrap();
+        assert_eq!((plain.as_str(), none.len()), ("VICTORY_MENU_RES=1440\r\nVICTORY_MENU_SETTINGS_VERSION=1\r\n", 0));
+    }
 
     /// RAY TRACING goes to the card's ray tracing cores where it has them, unless the switch
     /// was given or `VICTORY_RT_HARDWARE=0`; the card is asked only when it could apply.
