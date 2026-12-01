@@ -58,9 +58,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
     // `VICTORY_POOL_TRIM`: no empty texture block is kept while the card is
-    // over its target; the textures waiting for room get its bytes.
-    let texture_limit = if trim_on() && card_over_target(memory) { 0 } else { texture_limit };
-    if trim_on() {
+    // over its target; the textures waiting for room get its bytes. So too
+    // with `VICTORY_TEXTURE_QUALITY` below full: the blocks its smaller
+    // copies empty are given back, not kept as spares.
+    let texture_trim = trim_on() || quality_trim();
+    let texture_limit = if texture_trim && card_over_target(memory) { 0 } else { texture_limit };
+    if texture_trim {
         SPARES.store(texture_limit, Ordering::Relaxed);
     }
     let tick = now();
@@ -85,6 +88,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             stats();
         }
     }
+}
+
+/// Whether empty texture blocks go while the card is over its target for
+/// `VICTORY_TEXTURE_QUALITY` below full ([`room`]).
+#[cfg(windows)]
+fn quality_trim() -> bool {
+    crate::resource::quality::mode() != crate::resource::quality::Quality::Full
+}
+
+#[cfg(not(windows))]
+fn quality_trim() -> bool {
+    false
 }
 
 fn reclaim_outside_lock<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) {
