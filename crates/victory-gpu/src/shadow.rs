@@ -224,7 +224,7 @@ impl CardCpu {
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         if Self::private_enabled() {
             if let Some(folder) = CPU_MIRROR_FILES.get() {
                 match crate::fileback::MappedStorage::new(folder, usize::try_from(size).ok()?) {
@@ -262,7 +262,7 @@ impl CardCpu {
     /// zeros), else [`CardCpu::Lazy`]. Either is counted as a mirror not kept ([`NO_MIRROR_NOW`])
     /// until the window leaves the direct way.
     fn lazy(size: u64) -> Option<(Self, *mut u8)> {
-        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use crate::memcalls::sys::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         if Self::private_enabled()
             && let Some(folder) = CPU_MIRROR_FILES.get()
             && let Ok(mut storage) = crate::fileback::MappedStorage::new(folder, usize::try_from(size).ok()?)
@@ -283,7 +283,7 @@ impl CardCpu {
     /// The pages of a [`CardCpu::Lazy`] mirror are committed (zeros); `false` if they could not
     /// be. Other mirrors have theirs.
     fn commit(&self) -> bool {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        use crate::memcalls::sys::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let Self::Lazy { address, size, committed } = self else {
             return true;
         };
@@ -327,7 +327,7 @@ impl CardCpu {
         };
         match self {
             Self::Private { .. } => {
-                use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_READWRITE, VirtualAlloc};
+                use crate::memcalls::sys::{DiscardVirtualMemory, MEM_RESET, PAGE_READWRITE, VirtualAlloc};
                 // SAFETY: the whole of this mirror's own VirtualAlloc region,
                 // committed; its bytes become undefined, the pages stay ours.
                 let failed = unsafe { DiscardVirtualMemory(data.cast(), size) } != 0;
@@ -337,7 +337,7 @@ impl CardCpu {
                 }
             }
             Self::File { .. } => {
-                use windows_sys::Win32::System::Memory::VirtualUnlock;
+                use crate::memcalls::sys::VirtualUnlock;
                 // SAFETY: this mirror's own mapped view. On pages that are not
                 // locked VirtualUnlock takes them out of the working set (and
                 // says ERROR_NOT_LOCKED); the view and its bytes stay.
@@ -486,14 +486,14 @@ fn release_idle_mirrors() {
 impl Drop for CardCpu {
     fn drop(&mut self) {
         if let Self::Private { address, size } = self {
-            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            use crate::memcalls::sys::{MEM_RELEASE, VirtualFree};
             // SAFETY: the base of this mirror's VirtualAlloc reservation, released once.
             unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
             PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
         } else if let Self::File { size, .. } = self {
             FILE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
         } else if let Self::Lazy { address, size, committed } = self {
-            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            use crate::memcalls::sys::{MEM_RELEASE, VirtualFree};
             // SAFETY: the base of this mirror's reservation, released once.
             unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
             if *committed.get_mut() {
@@ -6745,7 +6745,7 @@ mod merge_tests {
     /// changes a mapping; a page that stays away loses it, and nothing else.
     #[test]
     fn a_put_waits_for_a_change_of_mapping() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         // SAFETY: a reservation of ours, nothing of it committed.
@@ -9607,7 +9607,7 @@ impl Shadow {
 /// protections, to find who made it without write watching.
 #[cfg(feature = "diagnostics")]
 fn say_not_watched(from: usize, to: usize) {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use crate::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     // SAFETY: plain data the query fills in.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -11291,7 +11291,7 @@ mod land_tests {
     fn a_mirror_let_go_keeps_its_address() {
         use std::sync::atomic::Ordering;
         const LEN: usize = 4 << 16;
-        use windows_sys::Win32::System::Memory as mem;
+        use crate::memcalls::sys as mem;
         // SAFETY: a plain allocation, owned by the mirror below.
         let address = unsafe { mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as usize;
         assert_ne!(address, 0);
@@ -11320,7 +11320,7 @@ mod land_tests {
     /// Memory that stays (`crate::watch` knows its addresses): private, or a
     /// view noted as the runtime notes the title's.
     fn memory(len: usize, view: bool) -> usize {
-        use windows_sys::Win32::System::Memory as mem;
+        use crate::memcalls::sys as mem;
         // SAFETY: plain allocations of our own.
         unsafe {
             if !view {
@@ -13449,7 +13449,7 @@ mod gpu_readonly_tests {
     /// without disturbing a separate reservation.
     #[test]
     fn zero_length_release_clears_readonly_range_inside_reservation() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         let total = 0x4_0000usize;
@@ -14327,7 +14327,7 @@ mod arena_card_tests {
 #[cfg(test)]
 mod root_cbv_tests {
     use std::sync::Arc;
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
         VirtualFree,
     };

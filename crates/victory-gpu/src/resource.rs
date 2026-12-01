@@ -7396,7 +7396,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn idle_detach_keeps_a_mapped_middle_page() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE,
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE,
             PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         const PAGE: usize = 4096;
         // SAFETY: only operate on our own three-page test reservation.
@@ -9608,7 +9608,7 @@ float4 lit() : SV_Target { return 1.0; }
     #[cfg(windows)]
     #[test]
     fn a_placed_texture_is_kept_from_the_level_viewed() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         if crate::host::host().is_none() || !held_only() {
             return;
         }

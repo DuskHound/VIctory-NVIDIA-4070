@@ -6,7 +6,7 @@ use super::Shadow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 const TILE: usize = 64 << 10;
 const TILES: usize = 8;
@@ -164,7 +164,7 @@ fn a_copy_held_page_by_page_is_title_memory_on_the_card() {
 #[ignore = "on the adapter, with VICTORY_PAGE_BUFFERS=2: run it by name with --ignored --nocapture"]
 fn a_window_held_page_by_page_round_trip_in_mode_two() {
     use crate::pagebuf::{Class, NO_CARD, STATS};
-    use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+    use crate::memcalls::sys::MEM_DECOMMIT;
     let host = crate::host::host().expect("D3D12 host required");
     let (adapter, software) = host.adapter_name().unwrap_or_else(|| ("unknown".into(), false));
     assert!(!software, "the host is on a software adapter; this test is for the card");

@@ -1010,7 +1010,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut count = room;
         // One call: `flags` 1 resets what it finds, 0 only finds.
         let ask = |flags: u32, found: &mut Vec<usize>, count: &mut usize| -> bool {
-            use windows_sys::Win32::System::Memory::GetWriteWatch;
+            use crate::memcalls::sys::GetWriteWatch;
             let mut granularity = 0;
             let mut call = |found: &mut Vec<usize>, count: &mut usize| {
                 // SAFETY: the answer buffer holds `count` entries.
@@ -1229,7 +1229,7 @@ fn res_invalidate(at: usize, len: usize) {
 /// What `VirtualQuery` and a non-destructive `GetWriteWatch(0, ...)` say of
 /// `page`: the span, and whether it may be cached.
 fn res_probe_page(page: usize, want: usize) -> (usize, ResSpan, bool) {
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         GetWriteWatch, MEMORY_BASIC_INFORMATION, MEM_FREE, MEM_PRIVATE, VirtualQuery,
     };
     // SAFETY: plain data the query fills in.
@@ -3024,7 +3024,7 @@ static FAULTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::A
 /// protection could not be changed).
 fn open_unlocked(block: usize) -> bool {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use crate::memcalls::sys::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     if OPENING.swap_on(block) {
@@ -4310,7 +4310,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// copied a frame for them, 255 copies a frame reading around holes).
 /// `VICTORY_GUARD_HOLES=0` looks at the first address only, as before.
 fn is_view(start: usize, end: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     static HOLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4404,7 +4404,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 /// One that is clean stays so: had the page been written since its copies
 /// took it, [`open`] would have opened it. Whether it is read-only now.
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use crate::memcalls::sys::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     g.alias(block);
     // (After its `ALIASED` bit: a fault that did not see that one is seen
     // here.) Being opened: writable, whatever the notes say.
@@ -4464,7 +4464,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use crate::memcalls::sys::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
@@ -4539,7 +4539,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
 fn uncommitted_end(block: usize) -> usize {
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     // SAFETY: plain data filled in by the query.
@@ -4594,7 +4594,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
 
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use crate::memcalls::sys::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
@@ -5062,7 +5062,7 @@ fn came_back(at: usize, write: bool) -> bool {
 
 /// Whether `at` is in a committed page of a view that can be read.
 fn readable_view(at: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
     };
     // SAFETY: plain data filled in by the query.
@@ -5341,7 +5341,7 @@ pub(crate) fn res_bounded() -> bool {
 /// [`allocation_end`], the walk stopped once it reaches `upto` (bytes): the
 /// end of the last region walked, all of them of the allocation at `at`.
 fn allocation_end_upto(at: usize, inside: usize, upto: usize) -> usize {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use crate::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let ask = |address: usize| {
         PROBE_QUERIES.with(|q| q.set(q.get() + 1));
         // SAFETY: plain data filled in by the query.
@@ -5699,7 +5699,7 @@ pub(crate) fn install() {
 
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
     // SAFETY: plain data filled in by the query.
@@ -5830,7 +5830,7 @@ mod parts_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
@@ -5904,7 +5904,7 @@ mod tests {
     fn kernel_reads_into_guarded_blocks_after_opening() {
         let _one = crate::watch::one_view_test();
         use std::io::{Read, Seek, Write};
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
         };
         // SAFETY: a pagefile section of two blocks, mapped read-write.
@@ -5950,7 +5950,7 @@ mod tests {
         // SAFETY: our view.
         unsafe {
             UnmapViewOfFile(
-                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                crate::memcalls::sys::MEMORY_MAPPED_VIEW_ADDRESS {
                     Value: view as *mut _,
                 },
             )
@@ -5959,7 +5959,7 @@ mod tests {
 
     /// A placeholder of `blocks` blocks, each its own.
     fn placeholder(blocks: usize) -> usize {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_PRESERVE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -5987,7 +5987,7 @@ mod tests {
 
     /// Private memory of `protect` in place of the placeholder of one block.
     fn private_at(at: usize, protect: u32) {
-        use windows_sys::Win32::System::Memory::{MEM_REPLACE_PLACEHOLDER, VirtualAlloc2};
+        use crate::memcalls::sys::{MEM_REPLACE_PLACEHOLDER, VirtualAlloc2};
         // SAFETY: our placeholder.
         let got = unsafe {
             VirtualAlloc2(
@@ -6004,7 +6004,7 @@ mod tests {
     }
 
     fn protection(at: usize) -> u32 {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        use crate::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data the query fills in.
         unsafe {
             let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
@@ -6019,7 +6019,7 @@ mod tests {
     fn a_refresh_leaves_open_what_the_kernel_is_writing() {
         let _one = crate::watch::one_view_test();
         use std::io::{Read, Seek, Write};
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        use crate::memcalls::sys::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
         // SAFETY: a pagefile section of two blocks, mapped read-write.
         let view = unsafe {
             let section = CreateFileMappingW(
@@ -6111,7 +6111,7 @@ mod tests {
     #[test]
     fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping() {
         let _one = crate::watch::one_view_test();
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        use crate::memcalls::sys::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
         // SAFETY: a pagefile section of a block, mapped read-write.
         let view = unsafe {
             let section =
@@ -6141,7 +6141,7 @@ mod tests {
     #[test]
     fn other_memory_at_a_guarded_address_keeps_its_protection() {
         let _one = crate::watch::one_view_test();
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3, PAGE_EXECUTE_READ,
             PAGE_EXECUTE_READWRITE, UnmapViewOfFile2,
         };
@@ -6418,7 +6418,7 @@ mod tests {
     fn a_block_guarded_before_we_were_told_of_its_view_can_be_written() {
         let _one = crate::watch::one_view_test();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
         };
         // SAFETY: a pagefile section of two blocks, mapped read-write; the
@@ -6461,7 +6461,7 @@ mod tests {
     fn writes_in_partly_committed_view_blocks_are_reported() {
         let _one = crate::watch::one_view_test();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
             SEC_RESERVE, UnmapViewOfFile,
         };
@@ -6522,7 +6522,7 @@ mod tests {
     fn guarded_view_memory_asked_unguarded_asks_no_kernel() {
         let _one = crate::watch::one_view_test();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+        use crate::memcalls::sys::{CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
 
         const SIZE: usize = 2 * BLOCK;
         struct View(MEMORY_MAPPED_VIEW_ADDRESS);
@@ -6560,7 +6560,7 @@ mod tests {
     #[test]
     fn a_range_that_begins_in_an_unmapped_block_is_guarded() {
         let _one = crate::watch::one_view_test();
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
             VirtualAlloc2,
@@ -6652,7 +6652,7 @@ mod tests {
     #[test]
     fn unmapped_blocks_are_reported_once_until_mapped() {
         let _one = crate::watch::one_view_test();
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
             VirtualAlloc2,
@@ -6737,7 +6737,7 @@ mod tests {
     /// addresses.
     fn two_views(bytes: usize) -> (usize, usize, usize) {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile,
         };
         // SAFETY: a fresh pagefile section, mapped twice; the views keep
@@ -6766,7 +6766,7 @@ mod tests {
     /// guard is told they are gone first.
     fn drop_views(section: usize, views: &[usize], bytes: usize) {
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        use crate::memcalls::sys::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
         for &view in views {
             title_memory_remapped(view, bytes);
             // SAFETY: a view of the section mapped by `two_views`.
@@ -6829,7 +6829,7 @@ mod tests {
     #[test]
     fn a_view_in_the_books_alone_is_guarded_there() {
         let _one = crate::watch::one_view_test();
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
             MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile, VirtualAlloc2,
         };
@@ -7588,7 +7588,7 @@ mod tests {
         // the lock settles it.
         let mut old = 0;
         // SAFETY: a block we made read-only.
-        unsafe { windows_sys::Win32::System::Memory::VirtualProtect(two as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        unsafe { crate::memcalls::sys::VirtualProtect(two as *const _, BLOCK, PAGE_READWRITE, &mut old) };
         {
             let mut opened = OPENED.lock().unwrap();
             opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: true });
@@ -7843,7 +7843,7 @@ mod mapping_tests {
 #[cfg(test)]
 mod many_askers_tests {
     use super::{PAGE, writes};
-    use windows_sys::Win32::System::Memory::*;
+    use crate::memcalls::sys::*;
 
     /// Threads that write pages and ask about overlapping ranges at the same
     /// time: whoever wrote a page before asking is told of that write (by
@@ -8351,7 +8351,7 @@ mod ask_holds {
 
     #[test]
     fn asking_kept_fast_path_guards_ask_ahead_and_done() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
@@ -8689,7 +8689,7 @@ mod watch_pipe_epoch_tests {
 
     #[test]
     fn ask_once_delta_reask_direct_carves_refreshes_and_updates_page_epochs() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         const MEM_WRITE_WATCH: u32 = 0x20_0000;

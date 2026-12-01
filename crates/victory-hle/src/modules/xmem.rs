@@ -24,14 +24,14 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
-use windows_sys::Win32::System::Memory::{
+use victory_gpu::memcalls::sys::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
-use windows_sys::Win32::System::ProcessStatus::{
+use victory_gpu::memcalls::ps::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
 };
@@ -1068,7 +1068,7 @@ impl Section {
     /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        use victory_gpu::memcalls::sys::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
         if !*ON || index + n > self.pages {
@@ -1136,7 +1136,7 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        use victory_gpu::memcalls::sys::UnmapViewOfFile;
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -1548,7 +1548,7 @@ struct View {
 impl View {
     /// Maps `n` slices from `slice` on.
     fn map(slice: &Slice, n: usize) -> Option<View> {
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        use victory_gpu::memcalls::sys::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
@@ -1586,7 +1586,7 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        use victory_gpu::memcalls::sys::UnmapViewOfFile;
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(self.at) };
     }
@@ -3773,7 +3773,7 @@ fn title_code(code: usize) -> bool {
 
 /// Whether `[base, base + len)` is one placeholder, exactly (Windows asked).
 fn one_placeholder_there(base: usize, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::VirtualQuery;
+    use victory_gpu::memcalls::sys::VirtualQuery;
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -4081,7 +4081,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 /// ([`soft_views`]): such a view at the address is a view to the title, not
 /// the placeholder the host has.
 extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
-    use windows_sys::Win32::System::Memory::VirtualQuery;
+    use victory_gpu::memcalls::sys::VirtualQuery;
     materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title's own arguments.
     unsafe { VirtualQuery(address, out, size) }
@@ -4091,7 +4091,7 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// would make the call fail (the pages are pinned while it stands), so what is in place there is
 /// let go first, through the same path a mapping change uses.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
+    use victory_gpu::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
     victory_gpu::title_memory_freeing(address as usize, size.max(1));
     materialize_for(address as usize, size, Touch::TitleCall);
     // The console's GPU bits are no host CPU protection: forward the CPU part
@@ -4146,7 +4146,7 @@ pub extern "system" fn XMemPreallocateFreeSpace(_kind: u32, _large: BOOL) -> BOO
 /// knows (no serialization, exceptions, executable); the XMem memory type
 /// in the others and the base address are not used.
 pub extern "system" fn XMemCreateWin32Heap(flags: u64, _base: *mut c_void) -> HANDLE {
-    use windows_sys::Win32::System::Memory::{
+    use victory_gpu::memcalls::sys::{
         HEAP_CREATE_ENABLE_EXECUTE, HEAP_GENERATE_EXCEPTIONS, HEAP_NO_SERIALIZE, HeapCreate,
     };
     let known = HEAP_NO_SERIALIZE | HEAP_GENERATE_EXCEPTIONS | HEAP_CREATE_ENABLE_EXECUTE;
@@ -4157,7 +4157,7 @@ pub extern "system" fn XMemCreateWin32Heap(flags: u64, _base: *mut c_void) -> HA
 /// `XMemGetTitleHeap()`: the process heap.
 pub extern "system" fn XMemGetTitleHeap() -> *mut c_void {
     // SAFETY: a plain query.
-    unsafe { windows_sys::Win32::System::Memory::GetProcessHeap() }
+    unsafe { victory_gpu::memcalls::sys::GetProcessHeap() }
 }
 
 /// Heap names the title set, by heap.
@@ -4239,7 +4239,7 @@ pub extern "system" fn XMemGetWriteWatch(
 ) -> u32 {
     // SAFETY: the title's own arguments.
     unsafe {
-        windows_sys::Win32::System::Memory::GetWriteWatch(
+        victory_gpu::memcalls::sys::GetWriteWatch(
             flags,
             base,
             size,
@@ -4252,7 +4252,7 @@ pub extern "system" fn XMemGetWriteWatch(
 
 pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u32 {
     // SAFETY: the title's own arguments.
-    unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(base, size) }
+    unsafe { victory_gpu::memcalls::sys::ResetWriteWatch(base, size) }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -4449,7 +4449,7 @@ mod tests {
             let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
             // SAFETY: room for `count` addresses.
             let ok = unsafe {
-                windows_sys::Win32::System::Memory::GetWriteWatch(
+                victory_gpu::memcalls::sys::GetWriteWatch(
                     0,
                     p,
                     size,
@@ -4495,7 +4495,7 @@ mod tests {
 
     #[test]
     fn large_default_allocations_honour_write_watch_switch() {
-        use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_FREE};
+        use victory_gpu::memcalls::sys::{GetWriteWatch, MEM_FREE};
 
         let size = MIB + 17;
         let watched = std::env::var_os("VICTORY_WATCH_LARGE_XMEM").is_none_or(|v| v != "0");
@@ -4574,7 +4574,7 @@ mod tests {
         let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
         // SAFETY: room for `count` addresses.
         let watched = unsafe {
-            windows_sys::Win32::System::Memory::GetWriteWatch(
+            victory_gpu::memcalls::sys::GetWriteWatch(
                 0,
                 p,
                 4 * MIB,
@@ -4618,7 +4618,7 @@ mod tests {
 
     #[test]
     fn explicit_placeholder_reserves_splits_and_replaces() {
-        use windows_sys::Win32::System::Memory::MEM_FREE;
+        use victory_gpu::memcalls::sys::MEM_FREE;
 
         let asked = PAGE_READWRITE | PAGE_GRAPHICS_READWRITE;
         let base = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS, asked);
@@ -5085,7 +5085,7 @@ mod tests {
         let lazy = |p: *mut c_void| LAZY.read().unwrap().contains_key(&(p as usize));
         // What the host has there, not asking the runtime (which maps lazy views).
         let host = |p: *mut c_void| {
-            use windows_sys::Win32::System::Memory::VirtualQuery;
+            use victory_gpu::memcalls::sys::VirtualQuery;
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a valid out pointer of the right size.
@@ -5173,7 +5173,7 @@ mod tests {
         let lazy = |at: usize| LAZY.read().unwrap().contains_key(&at);
         // What the host has there, not asking the runtime.
         let host = |at: usize| {
-            use windows_sys::Win32::System::Memory::VirtualQuery;
+            use victory_gpu::memcalls::sys::VirtualQuery;
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a valid out pointer of the right size.
@@ -5967,7 +5967,7 @@ mod tests {
 
     /// The protection of the memory at `at`, as Windows says.
     fn protection(at: *mut c_void) -> u32 {
-        use windows_sys::Win32::System::Memory::VirtualQuery;
+        use victory_gpu::memcalls::sys::VirtualQuery;
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -5980,7 +5980,7 @@ mod tests {
     /// not); other pages, or a page moved, are mapped as before.
     #[test]
     fn a_mapping_of_the_same_pages_is_left_alone() {
-        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        use victory_gpu::memcalls::sys::{PAGE_READONLY, VirtualProtect};
         let pages = allocate(3);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         assert!(!a.is_null());
@@ -6228,7 +6228,7 @@ mod abi {
         assert_eq!(get(8, &mut name, &mut length), 1);
         assert_eq!(&name[..6], b"Audio\0");
         // SAFETY: the heap made above.
-        let destroyed = unsafe { windows_sys::Win32::System::Memory::HeapDestroy(heap) };
+        let destroyed = unsafe { victory_gpu::memcalls::sys::HeapDestroy(heap) };
         assert_ne!(destroyed, 0);
 
         assert!(!XMemGetTitleHeap().is_null());

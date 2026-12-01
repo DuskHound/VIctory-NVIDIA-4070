@@ -215,6 +215,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+pub mod memcalls;
+#[cfg(windows)]
 mod pairmiss;
 #[cfg(windows)]
 mod shadow;

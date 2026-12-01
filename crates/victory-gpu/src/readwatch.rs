@@ -46,7 +46,7 @@ use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
 };
-use windows_sys::Win32::System::Memory::{
+use crate::memcalls::sys::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualProtect, VirtualQuery,
 };
 
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn an_armed_page_opens_on_its_first_read_and_the_rest_stay_armed() {
-        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use crate::memcalls::sys::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         // SAFETY: fresh memory of our own, never let go; a block and a half so
         // the first page of a block is in it.
         let block = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;

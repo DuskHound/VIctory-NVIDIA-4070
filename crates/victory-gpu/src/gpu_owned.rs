@@ -48,7 +48,7 @@ use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
 };
-use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+use crate::memcalls::sys::{PAGE_NOACCESS, VirtualProtect};
 
 use crate::shadow::Shadow;
 
@@ -894,7 +894,7 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
     };
 

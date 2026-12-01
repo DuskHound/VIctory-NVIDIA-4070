@@ -3607,7 +3607,7 @@ mod tests {
 
     #[test]
     fn a_read_into_memory_guarded_for_a_moment_is_tried_again() {
-        use windows_sys::Win32::System::Memory::{
+        use victory_gpu::memcalls::sys::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, PAGE_READONLY, VirtualAlloc, VirtualProtect,
         };
         let plain = pattern(3 * 4096);

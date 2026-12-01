@@ -3148,7 +3148,7 @@ mod tests {
     /// `holder` refuses to serve stale `Shadow` bytes over `[from, to)`.
     #[test]
     fn flight_texture_back_ranges_refuse_stale_shadow_holder() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 64 << 10;
         // SAFETY: private committed test pages kept alive for the registered Shadow.
         let start = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
@@ -3245,7 +3245,7 @@ mod tests {
     #[test]
     #[ignore = "wants VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 and a process of its own"]
     fn a_copy_behind_a_flight_reads_what_the_flight_wrote() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 4 << 20;
         // Without it (`TEST_UNWATCHED=1`) the title's bytes cannot be put in
         // under a flight's writes: the flights that declared them are waited
@@ -3567,7 +3567,7 @@ void main() {
     /// under `VICTORY_RELAY=2 VICTORY_CARD_STEPS=2`.
     #[test]
     fn shared_scratch_eliminates_flight_settle_end_to_end() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const ENV_MODE: &str = "VICTORY_SCRATCH_E2E_CHILD";
         let Ok(mode) = std::env::var(ENV_MODE) else {
             let Some(_) = host() else {

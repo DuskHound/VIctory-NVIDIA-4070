@@ -1037,7 +1037,7 @@ fn textures_let_go() {
 /// memory in use (for the scene-change benchmark's table): whether they
 /// climb at scene changes, where residency waits pile up.
 fn memory_now(video: Option<[u64; 4]>) {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use crate::memcalls::ps::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure.
@@ -1540,7 +1540,7 @@ pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// The process's private bytes (diagnostics: around the making of lists).
 #[cfg(feature = "diagnostics")]
 fn private_bytes() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use crate::memcalls::ps::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
@@ -2243,7 +2243,7 @@ mod tests {
     /// counted, and zeros for the rest, whatever the buffer held.
     #[test]
     fn what_is_there_is_read_and_the_rest_is_zeros() {
-        use windows_sys::Win32::System::Memory::*;
+        use crate::memcalls::sys::*;
         const SIZE: usize = 0x8_0000;
         // SAFETY: a reservation of ours; only committed pages are written.
         unsafe {
@@ -2281,7 +2281,7 @@ mod tests {
     #[test]
     fn views_in_the_books_alone_are_read_from_their_pages() {
         use crate::watch::test_books::{IN_BOOKS, books};
-        use windows_sys::Win32::System::Memory::*;
+        use crate::memcalls::sys::*;
         const K: usize = 64 << 10;
         books();
         let (pages, more) = (vec![0x22u8; K], vec![0x33u8; K]);
@@ -2330,7 +2330,7 @@ mod tests {
     /// Zeros for a title destination that went meanwhile are no fault.
     #[test]
     fn zeros_where_nothing_is_are_lost() {
-        use windows_sys::Win32::System::Memory::*;
+        use crate::memcalls::sys::*;
         // SAFETY: a reservation of ours, its first page committed.
         unsafe {
             let at = VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
@@ -2345,7 +2345,7 @@ mod tests {
 
     #[test]
     fn sparse_copies_preserve_islands_and_observe_remaps() {
-        use windows_sys::Win32::System::Memory::*;
+        use crate::memcalls::sys::*;
         const N: usize = 5 << 16;
         // SAFETY: we reserve a private region, commit selected pages inside it,
         // and only directly access the pages while they are writable.
@@ -4160,9 +4160,9 @@ fn optimize_heaps(now: u64) {
     // SAFETY: a null heap handle asks for every heap of the process; the
     // structure is the documented version-1 HEAP_OPTIMIZE_RESOURCES_INFORMATION.
     unsafe {
-        windows_sys::Win32::System::Memory::HeapSetInformation(
+        crate::memcalls::sys::HeapSetInformation(
             std::ptr::null_mut(),
-            windows_sys::Win32::System::Memory::HeapOptimizeResources,
+            crate::memcalls::sys::HeapOptimizeResources,
             std::ptr::from_ref(&info).cast(),
             size_of::<Info>(),
         );
@@ -14596,6 +14596,7 @@ impl Split {
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
     crate::askline::line(frames);
+    crate::memcalls::line(frames);
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     // (Says nothing unless `VICTORY_BACKING_STATS=1`.)
     #[cfg(feature = "diagnostics")]
@@ -16151,7 +16152,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
     let mut offset = 0;
@@ -16330,7 +16331,9 @@ fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
-    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
+    crate::memcalls::metered(crate::memcalls::Api::ReadProcessMemory, len, || unsafe {
+        ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0
+    })
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -16378,13 +16381,15 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
             // SAFETY: as below; the kernel checks the destination and
             // writes nothing it cannot (the caller opened its guards:
             // `crate::watch::writing`).
-            return unsafe {
+            return crate::memcalls::metered(crate::memcalls::Api::NtWriteVirtualMemory, n, || unsafe {
                 NtWriteVirtualMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) >= 0
-            };
+            });
         }
         // SAFETY: the source is our mapped host copy; the kernel checks the
         // destination.
-        unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
+        crate::memcalls::metered(crate::memcalls::Api::WriteProcessMemory, n, || unsafe {
+            WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0
+        })
     };
     if len == 0 || write(dst as usize, len) {
         return;
@@ -20705,7 +20710,7 @@ mod refresh_tests {
     use super::Batch;
     use crate::shadow::Shadow;
     use std::sync::Arc;
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE,
         VirtualAlloc,
     };
@@ -20738,7 +20743,7 @@ mod refresh_tests {
     /// Title memory of `blocks` pages in a placeholder, one view to a page,
     /// and every fourth page not there: as a title that streams has it.
     fn with_holes(blocks: usize) -> usize {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS,
             VirtualAlloc2, VirtualFree,
         };

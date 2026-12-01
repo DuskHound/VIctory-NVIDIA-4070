@@ -9916,7 +9916,7 @@ mod root_cbv_tests {
         ID3D12RootSignature,
     };
     use windows::core::s;
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
         VirtualFree,
     };

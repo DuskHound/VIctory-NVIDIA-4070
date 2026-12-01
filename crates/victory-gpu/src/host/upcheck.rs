@@ -738,7 +738,7 @@ mod tests {
     }
 
     fn title_of(resource: usize, view: bool, len: usize) -> (&'static mut [u8], usize, std::sync::Arc<Shadow>) {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE, VirtualAlloc,
         };
         const WRITE_WATCH: u32 = 0x20_0000;

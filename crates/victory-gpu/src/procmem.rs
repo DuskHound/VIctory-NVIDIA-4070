@@ -170,7 +170,7 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
 
 /// The committed regions of this process, by a walk over the address space.
 fn committed_regions() -> Vec<Region> {
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE, VirtualQuery,
     };
     let mut out = Vec::new();
@@ -206,7 +206,7 @@ fn committed_regions() -> Vec<Region> {
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
 pub(crate) fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use crate::memcalls::ps::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure.
@@ -229,7 +229,7 @@ pub(crate) fn system_memory() -> (u64, u64) {
 /// What the process heaps hold: bytes allocated and bytes committed
 /// (the difference is free but kept), and how many heaps.
 fn heaps() -> (u64, u64, usize) {
-    use windows_sys::Win32::System::Memory::{GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
+    use crate::memcalls::sys::{GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
     // SAFETY: plain queries; the handle array is sized by the first call
     // (and some room for heaps made since).
     unsafe {
@@ -257,7 +257,7 @@ fn heaps() -> (u64, u64, usize) {
 /// and the C runtime's (Rust allocates there), the others mostly the
 /// driver's.
 fn heap_walk() -> Option<String> {
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         GetProcessHeap, GetProcessHeaps, HeapLock, HeapUnlock, HeapWalk, PROCESS_HEAP_ENTRY,
     };
     const PROCESS_HEAP_ENTRY_BUSY: u16 = 0x0004;

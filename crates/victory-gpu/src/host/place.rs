@@ -992,7 +992,7 @@ mod tests {
 
     #[test]
     fn place_constant_reads_what_place_copy_wrote() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let Some(host) = super::host() else {
             return;
         };
@@ -1052,7 +1052,7 @@ mod tests {
     fn placed_constants_buffers_go_back_to_the_card_pool_once_their_list_has_run() {
         use std::sync::atomic::Ordering;
         use windows::core::Interface;
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let Some(host) = super::host() else {
             return;
         };

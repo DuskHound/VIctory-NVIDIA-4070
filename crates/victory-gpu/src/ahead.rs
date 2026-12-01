@@ -146,7 +146,7 @@ fn card_pressure(was: bool, budget: u64, used: u64) -> bool {
 }
 
 fn system_commit_free() -> Option<u64> {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    use crate::memcalls::ps::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
     let mut info = PERFORMANCE_INFORMATION {
         cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
         ..Default::default()

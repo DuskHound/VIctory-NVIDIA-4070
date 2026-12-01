@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{HostList, host};
 use crate::object::This;
-use windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION;
+use crate::memcalls::ps::PSAPI_WORKING_SET_EX_INFORMATION;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -3408,7 +3408,7 @@ fn by_query() -> bool {
 const KERNEL_PAGE: usize = 4096;
 
 fn query_working_set(info: &mut [PSAPI_WORKING_SET_EX_INFORMATION]) -> bool {
-    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use crate::memcalls::ps::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: a valid nonempty slice of the structures the query fills, in our own process.
     unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(), size_of_val(info) as u32) != 0 }
@@ -3487,7 +3487,7 @@ fn mapped_blocks(start: usize, end: usize) -> u64 {
 }
 
 fn committed_by_query(at: *const u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use crate::memcalls::sys::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = at as usize;
     let end = p + len;
     while p < end {
@@ -3506,7 +3506,7 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// Proves the whole extent is absent, including views kept only in the
 /// runtime's books. The caller pins mappings until it detaches the host copy.
 pub(crate) fn wholly_unmapped(at: usize, len: usize, _reading: &crate::watch::Reading) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use crate::memcalls::sys::{MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let Some(end) = at.checked_add(len) else { return false };
     if at == 0 || len == 0 || crate::inplace::shown_bytes(at, len).is_some() {
         return false;
@@ -3534,7 +3534,7 @@ pub(crate) fn wholly_unmapped(at: usize, len: usize, _reading: &crate::watch::Re
 #[cfg(test)]
 #[test]
 fn a_committed_middle_page_is_not_wholly_unmapped() {
-    use windows_sys::Win32::System::Memory::{
+    use crate::memcalls::sys::{
         MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const PAGE: usize = 4096;
@@ -3565,7 +3565,7 @@ fn a_committed_middle_page_is_not_wholly_unmapped() {
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use crate::memcalls::sys::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     if len == 0 {
         return 0;
     }
@@ -3768,7 +3768,7 @@ mod title_memory_tests {
     #[test]
     fn mapped_blocks_matches_individual_reads_across_batches() {
         use super::{KERNEL_PAGE, mapped_blocks, readable};
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
             VirtualAlloc, VirtualFree,
         };
@@ -3811,7 +3811,7 @@ mod title_memory_tests {
     /// physical pages where they lie, and by Windows where none does.
     #[test]
     fn all_there_asks_the_views_where_they_lie() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         const BLOCK: usize = 64 << 10;
         // SAFETY: a reservation of our own, its first two blocks committed.
         let at = unsafe {
@@ -3835,7 +3835,7 @@ mod title_memory_tests {
 
     #[test]
     fn sparse_read_keeps_committed_bytes_outside_registered_views() {
-        use windows_sys::Win32::System::Memory::*;
+        use crate::memcalls::sys::*;
         const BLOCK: usize = 64 << 10;
         // SAFETY: this test owns the reservation and only writes committed blocks.
         unsafe {
@@ -3870,7 +3870,7 @@ mod title_memory_tests {
     /// zeros are zeros whatever the read buffer held before.
     #[test]
     fn an_uncommitted_tail_reads_as_zeros() {
-        use windows_sys::Win32::System::Memory::*;
+        use crate::memcalls::sys::*;
         const HEAD: usize = 0xb_0000;
         const SIZE: usize = 0x20_0000;
         // SAFETY: a private reservation of our own; only committed pages
@@ -3902,7 +3902,7 @@ mod title_memory_tests {
 
     #[test]
     fn mapped_bytes_counts_sparse_blocks_across_batches() {
-        use windows_sys::Win32::System::Memory::*;
+        use crate::memcalls::sys::*;
         const BLOCK: usize = 64 << 10;
         const BLOCKS: usize = 270;
         // SAFETY: our own reservation; committed blocks are freed below.
@@ -3943,7 +3943,7 @@ mod title_memory_tests {
     /// 1,920 for 8).
     #[test]
     fn the_small_texture_of_runs_72_and_73_detiles_the_same_both_ways() {
-        use windows_sys::Win32::System::Memory::*;
+        use crate::memcalls::sys::*;
         for (height, within) in [(4u32, 0x300usize), (8, 0x700), (4, 0xf00), (8, 0xf00)] {
             // The description as the log printed it, word for word.
             let words: [u32; 14] = [3, 0, 0, 0, 16, 0, height, 65537, 10, 1, 0, 256, 3_145_728, 0];
@@ -4122,7 +4122,7 @@ mod allocation_costs {
     #[test]
     #[ignore = "a measurement, not a check"]
     fn look_costs() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const BLOCK: usize = 64 << 10;
         for (name, blocks, there) in [("350 KB, all there", 6, 6), ("22 MB, all there", 350, 350), ("22 MB, 1 MB there", 350, 16)] {
             let make = || {
@@ -4160,8 +4160,8 @@ mod allocation_costs {
     #[test]
     #[ignore = "a measurement, not a check"]
     fn pass_costs() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use crate::memcalls::ps::K32EmptyWorkingSet;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         for mb in [1usize, 4, 16] {
             let len = mb << 20;
@@ -4867,7 +4867,7 @@ mod host_written_lifecycle_tests {
 
     #[test]
     fn title_memory_freed_with_zero_len_clears_host_written_entries() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         const SIZE: usize = 128 << 10;

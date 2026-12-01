@@ -448,7 +448,7 @@ impl Mapping {
     pub fn open(name: &OsStr) -> Result<Mapping, u32> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE,
         };
         let wide: Vec<u16> = name.encode_wide().chain(Some(0)).collect();
@@ -485,7 +485,7 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        use crate::memcalls::sys::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
         // SAFETY: our own view and handle, used no more.
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view.cast() });
@@ -992,7 +992,7 @@ fn write_own(address: u64, bytes: &[u8]) -> bool {
 /// protections, for [`unprotect`]; `None` when a call fails, with the
 /// calls that worked undone.
 fn protect(address: u64, len: usize) -> Option<[(u64, u32); 2]> {
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use crate::memcalls::sys::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     let mut olds = [(address, 0), (address + len as u64 - 1, 0)];
     for k in 0..2 {
         let mut old = 0;
@@ -1012,7 +1012,7 @@ fn protect(address: u64, len: usize) -> Option<[(u64, u32); 2]> {
 /// share gets the protection it had before the first call; false when a
 /// call fails.
 fn unprotect(olds: &[(u64, u32)]) -> bool {
-    use windows_sys::Win32::System::Memory::VirtualProtect;
+    use crate::memcalls::sys::VirtualProtect;
     olds.iter().rev().fold(true, |ok, &(at, old)| {
         let mut unused = 0;
         // SAFETY: a page `protect` changed, back to what it had.
@@ -1568,7 +1568,7 @@ mod tests {
 
     #[test]
     fn a_pin_on_reserved_memory_fails_cleanly() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
         };
         let mut buf = buffer();
@@ -1622,7 +1622,7 @@ mod tests {
 
     impl CodePage {
         fn new() -> CodePage {
-            use windows_sys::Win32::System::Memory::{
+            use crate::memcalls::sys::{
                 MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
                 VirtualProtect,
             };
@@ -1662,7 +1662,7 @@ mod tests {
         }
 
         fn protection(&self) -> u32 {
-            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+            use crate::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualQuery};
             // SAFETY: plain data, filled in by the call.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: our own page; the call writes `info` only.
@@ -1674,7 +1674,7 @@ mod tests {
 
     impl Drop for CodePage {
         fn drop(&mut self) {
-            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            use crate::memcalls::sys::{MEM_RELEASE, VirtualFree};
             // SAFETY: the page `new` made.
             unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
         }
@@ -1865,7 +1865,7 @@ mod tests {
 
     #[test]
     fn a_patch_across_two_pages_keeps_each_pages_protection() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
             PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
         };
@@ -1899,7 +1899,7 @@ mod tests {
 
     #[test]
     fn a_patch_on_a_page_execute_read_page_works_and_leaves_the_page_execute_read() {
-        use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READ;
+        use crate::memcalls::sys::PAGE_EXECUTE_READ;
         let mut buf = buffer();
         let b = base(&mut buf);
         let page = CodePage::new();
@@ -1922,7 +1922,7 @@ mod tests {
 
     #[test]
     fn a_patch_on_memory_that_is_not_there_fails_cleanly() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
         };
         let mut buf = buffer();

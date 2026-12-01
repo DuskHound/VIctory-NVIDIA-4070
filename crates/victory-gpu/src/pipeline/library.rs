@@ -142,7 +142,7 @@ fn holds() -> bool {
 /// A whole file mapped into memory: read-only (the library's file) or
 /// writable (the file a save fills). Unmapped when dropped.
 struct Mapped {
-    at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    at: crate::memcalls::sys::MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
     /// The file, for a mapping made by [`Mapped::open`] ([`holds`]): open
     /// until after the view is unmapped, so that the file a rename took
@@ -156,7 +156,7 @@ impl Mapped {
     fn map(file: &std::fs::File, len: usize, write: bool) -> Option<Mapped> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY, PAGE_READWRITE,
         };
         if len == 0 {
@@ -233,7 +233,7 @@ impl Mapped {
 impl Drop for Mapped {
     fn drop(&mut self) {
         // SAFETY: our view.
-        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.at) };
+        unsafe { crate::memcalls::sys::UnmapViewOfFile(self.at) };
     }
 }
 
@@ -495,7 +495,7 @@ pub(crate) fn trim() {
         // dropped. Unlocking pages that are not locked fails, as expected,
         // and takes them out of the working set: the documented way to let
         // pages of a mapped file go.
-        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+        unsafe { crate::memcalls::sys::VirtualUnlock(at as *const _, len) };
         TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));

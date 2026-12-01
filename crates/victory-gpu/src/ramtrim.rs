@@ -243,7 +243,7 @@ pub(crate) fn is_driver_cache(name: &str) -> bool {
 /// Whether a mapped-file region with that protection may be taken as a
 /// plain mapped file: read-only views only, so no page of it is dirty.
 pub(crate) fn read_only_view(protect: u32) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, PAGE_WRITECOMBINE};
+    use crate::memcalls::sys::{PAGE_EXECUTE_READ, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, PAGE_WRITECOMBINE};
     protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE) == 0 && matches!(protect & 0xff, PAGE_READONLY | PAGE_EXECUTE_READ)
 }
 
@@ -289,7 +289,7 @@ static WANT: AtomicU32 = AtomicU32::new(0);
 static MADE_SEEN: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn working_set() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use crate::memcalls::ps::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure.
@@ -300,7 +300,7 @@ pub(crate) fn working_set() -> u64 {
 /// The process's hard minimum working set in bytes, if one is set
 /// (`VICTORY_KEEP_RAM_GB`).
 fn hard_minimum() -> Option<u64> {
-    use windows_sys::Win32::System::Memory::GetProcessWorkingSetSizeEx;
+    use crate::memcalls::sys::GetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
     // SAFETY: our own process and out pointers.
@@ -454,7 +454,7 @@ mod whole {
             return;
         }
         let spawned = std::thread::Builder::new().name("victory-ram-trim".into()).spawn(move || {
-            use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+            use crate::memcalls::ps::K32EmptyWorkingSet;
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
             let (before, began) = (working_set(), std::time::Instant::now());
             // SAFETY: our own process; the call takes pages out of its
@@ -492,9 +492,9 @@ mod whole {
 /// Takes the takeable pages of `[at, at + len)` out of the working set, a
 /// `QueryWorkingSetEx` of up to 1,024 pages at a time. Returns the bytes
 /// found resident and taken. `info`: a buffer kept between calls.
-pub(crate) fn take_range(at: usize, len: usize, info: &mut Vec<windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION>) -> u64 {
-    use windows_sys::Win32::System::Memory::VirtualUnlock;
-    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+pub(crate) fn take_range(at: usize, len: usize, info: &mut Vec<crate::memcalls::ps::PSAPI_WORKING_SET_EX_INFORMATION>) -> u64 {
+    use crate::memcalls::sys::VirtualUnlock;
+    use crate::memcalls::ps::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let first = at / PAGE;
     let last = (at + len).div_ceil(PAGE);
@@ -504,7 +504,7 @@ pub(crate) fn take_range(at: usize, len: usize, info: &mut Vec<windows_sys::Win3
     while page < last {
         let n = (last - page).min(1024);
         info.clear();
-        info.extend((0..n).map(|i| windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION {
+        info.extend((0..n).map(|i| crate::memcalls::ps::PSAPI_WORKING_SET_EX_INFORMATION {
             VirtualAddress: ((page + i) * PAGE) as *mut _,
             ..Default::default()
         }));
@@ -595,7 +595,7 @@ mod soft {
         made_at: u64,
         past: std::collections::HashMap<(usize, u8), Past>,
         title_from: usize,
-        info: Vec<windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION>,
+        info: Vec<crate::memcalls::ps::PSAPI_WORKING_SET_EX_INFORMATION>,
     }
 
     fn run() {
@@ -691,7 +691,7 @@ mod soft {
     /// guarded, not without access (a protection of ours or the title's);
     /// and the bytes from `at` to the end of its region.
     fn title_region(at: usize) -> (bool, usize) {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+        use crate::memcalls::sys::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
         // SAFETY: a question about our own address space.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
@@ -735,8 +735,8 @@ mod soft {
     /// A new list: the walk of host addresses for mapped files, our idle
     /// mirrors, and idle title pages from the page map.
     fn make_list(state: &mut State) {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
-        use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        use crate::memcalls::ps::K32GetMappedFileNameW;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let mut list: Vec<Range> = Vec::new();
         let range = |at: usize, len: usize, class: Class| Range { at, len, class, done: 0, found: 0 };
@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn driver_caches_and_read_only_views_are_told_apart() {
-        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY};
+        use crate::memcalls::sys::{PAGE_EXECUTE_READ, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY};
         assert!(is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\0002a9ddd953f4b6.nvph"));
         assert!(is_driver_cache("33CBA9DDD953F4B6.NVPH"));
         assert!(is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\AMD\DxcCache\abc.parc"));
@@ -905,7 +905,7 @@ mod tests {
     /// write watching stay, locked pages are not taken.
     #[test]
     fn taking_pages_out_keeps_contents_write_watch_and_locks() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             GetWriteWatch, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualLock, VirtualUnlock,
         };
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
