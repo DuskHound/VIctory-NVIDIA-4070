@@ -16589,7 +16589,10 @@ impl Host {
     pub(crate) fn try_upload_buffer_own(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
-        let (made, freed) = make_or_free_and_retry(|| self.make_upload_buffer(size), free_all_spares);
+        let (made, freed) = make_or_free_and_retry(
+            || crate::memcalls::metered(crate::memcalls::Api::D3d12Made, size as usize, || self.make_upload_buffer(size)),
+            free_all_spares,
+        );
         if freed > 0 && made.is_ok() {
             let times = UPLOAD_RETRIED.fetch_add(1, Ordering::Relaxed) + 1;
             if times.is_power_of_two() {
@@ -19830,7 +19833,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
+        let made = crate::memcalls::metered(crate::memcalls::Api::D3d12Made, size as usize, || unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -19846,7 +19849,7 @@ impl Host {
                     buffer_mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
@@ -19924,7 +19927,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
+        let made = crate::memcalls::metered(crate::memcalls::Api::D3d12Made, size as usize, || unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -19941,7 +19944,7 @@ impl Host {
                     buffer_mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         match made {
             Ok(()) => {
                 let buffer = buffer?;

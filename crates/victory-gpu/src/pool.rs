@@ -1751,7 +1751,7 @@ pub(crate) unsafe fn texture(
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        if let Err(e) = crate::memcalls::metered(crate::memcalls::Api::D3d12Made, desc.SizeInBytes as usize, || unsafe { device.CreateHeap(&desc, &mut heap) }) {
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "no block of texture memory");
         }
@@ -1899,7 +1899,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        if let Err(e) = crate::memcalls::metered(crate::memcalls::Api::D3d12Made, desc.SizeInBytes as usize, || unsafe { device.CreateHeap(&desc, &mut heap) }) {
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, ?kind, "no block of buffers");
             return None;

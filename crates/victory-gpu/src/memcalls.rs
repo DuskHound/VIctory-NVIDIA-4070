@@ -91,9 +91,12 @@ pub enum Api {
     ReadProcessMemory,
     WriteProcessMemory,
     NtWriteVirtualMemory,
+    /// A D3D12 heap or CPU-visible buffer made (the driver maps it into the
+    /// process: the same locks).
+    D3d12Made,
 }
 
-const APIS: usize = Api::NtWriteVirtualMemory as usize + 1;
+const APIS: usize = Api::D3d12Made as usize + 1;
 
 impl Api {
     pub fn name(self) -> &'static str {
@@ -134,6 +137,7 @@ const ALL: [Api; APIS] = [
     Api::ReadProcessMemory,
     Api::WriteProcessMemory,
     Api::NtWriteVirtualMemory,
+    Api::D3d12Made,
 ];
 
 const NAMES: [&str; APIS] = [
@@ -165,6 +169,7 @@ const NAMES: [&str; APIS] = [
     "ReadProcessMemory",
     "WriteProcessMemory",
     "NtWriteVirtualMemory",
+    "D3D12 heap or mapped buffer made",
 ];
 
 /// The histogram's buckets: under 10 us, 10-50, 50-200, 200 us-1 ms, over.
@@ -525,7 +530,8 @@ static LANES: Lanes<256> = Lanes::new();
 
 /// Long asks since the last report: how many, their ns, those with no call
 /// of ours running, those said on a line of their own.
-static LONG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// And the page faults the process took during them.
+static LONG: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The long asks said one by one per report.
 pub const LONG_SAID: u64 = 40;
@@ -590,6 +596,8 @@ pub struct Started {
     fresh: u64,
     start: u64,
     lane: Option<usize>,
+    /// The process's page faults when a write-watch ask began.
+    faults: u64,
 }
 
 /// Begins a call of `api` at `site` over `bytes` (`fresh`: newly committed
@@ -606,11 +614,14 @@ pub fn begin(site: &'static Location<'static>, api: Api, bytes: usize, fresh: us
 fn begin_on(site: &'static Location<'static>, api: Api, bytes: usize, fresh: usize) -> Option<Started> {
     let key = site as *const Location<'static> as usize;
     let lane = own_lane();
+    // (A write-watch ask notes the page faults so far, before its time
+    // starts: a long one says how many the process took while it waited.)
+    let faults = if api == Api::GetWriteWatch { page_faults() } else { 0 };
     let start = ticks();
     if let Some(i) = lane {
         LANES.begin(i, key, api, bytes as u64, start);
     }
-    Some(Started { key, api, bytes: bytes as u64, fresh: fresh as u64, start, lane })
+    Some(Started { key, api, bytes: bytes as u64, fresh: fresh as u64, start, lane, faults })
 }
 
 /// Ends a call begun with [`begin`].
@@ -641,6 +652,8 @@ fn long_ask(s: &Started, end: u64, ns: u64) {
     // SAFETY: plain queries of this thread's own; the caller's error stays.
     let error = unsafe { GetLastError() };
     let during = LANES.during(s.lane, s.start, end);
+    let faults = page_faults().saturating_sub(s.faults);
+    LONG[4].fetch_add(faults, Relaxed);
     LONG[0].fetch_add(1, Relaxed);
     LONG[1].fetch_add(ns, Relaxed);
     if during.is_empty() {
@@ -678,7 +691,7 @@ fn long_ask(s: &Started, end: u64, ns: u64) {
             what.push_str("; no memory call of ours ran during it (a page-fault storm, the driver's own calls, or a call of a thread without a lane)");
         }
         tracing::info!(
-            "mem calls: write-watch ask at {} took {:.2} ms on thread {thread} ({} pages of 64 KiB){what}",
+            "mem calls: write-watch ask at {} took {:.2} ms on thread {thread} ({} pages of 64 KiB; the process took {faults} page faults meanwhile){what}",
             site_name(s.key),
             ns as f64 / 1e6,
             s.bytes >> 16,
@@ -711,14 +724,44 @@ pub fn metered<T>(api: Api, bytes: usize, call: impl FnOnce() -> T) -> T {
     r
 }
 
+/// What the fixes behind their own switches did, counted (said every 600
+/// frames with the report, or alone when the meter is off and one counted).
+#[derive(Clone, Copy, Debug)]
+pub enum Fix {
+    /// `VICTORY_SECTION_KEEP`: freed physical-page sections kept, their
+    /// window still mapped and their pages committed.
+    SectionKept = 0,
+    /// Allocations served by one kept (no section made, mapped, committed).
+    SectionReused,
+    /// Of those, the bytes zeroed in place.
+    SectionZeroed,
+    /// Kept ones let go (too old, or room for a newer one).
+    SectionLetGo,
+    /// Allocations that found none of their size.
+    SectionMissed,
+}
+
+const FIXES: usize = Fix::SectionMissed as usize + 1;
+const FIX_NAMES: [&str; FIXES] = [
+    "freed sections kept (VICTORY_SECTION_KEEP)",
+    "allocations served by a kept one",
+    "MB zeroed for them",
+    "kept ones let go",
+    "allocations with none of their size kept",
+];
+static FIX_N: [AtomicU64; FIXES] = [const { AtomicU64::new(0) }; FIXES];
+
+/// Counts `n` for a fix.
+pub fn fix(what: Fix, n: u64) {
+    FIX_N[what as usize].fetch_add(n, Relaxed);
+}
+
 /// Frames since the last report.
 static FRAMES: Mutex<f64> = Mutex::new(0.0);
 
-/// Called with each frame-rate line: every 600 frames, the report.
+/// Called with each frame-rate line: every 600 frames, the report (with
+/// the meter on) and the fixes' counters (when one counted).
 pub fn line(frames: f64) {
-    if !on() {
-        return;
-    }
     let all = {
         let mut since = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
         *since += frames;
@@ -727,7 +770,19 @@ pub fn line(frames: f64) {
         }
         std::mem::replace(&mut *since, 0.0)
     };
-    report(all);
+    if on() {
+        report(all);
+    }
+    let fixes: [u64; FIXES] = std::array::from_fn(|i| FIX_N[i].swap(0, Relaxed));
+    if fixes.iter().any(|&n| n != 0) {
+        let mut said = String::new();
+        for (i, n) in fixes.iter().enumerate() {
+            use std::fmt::Write;
+            let n = if i == Fix::SectionZeroed as usize { *n as f64 / (1u64 << 20) as f64 } else { *n as f64 };
+            let _ = write!(said, "{}{}: {:.2} a frame", if said.is_empty() { "" } else { "; " }, FIX_NAMES[i], n / all);
+        }
+        tracing::info!("mem fixes, over {all:.0} frames: {said}");
+    }
 }
 
 /// The process's page faults since the start.
@@ -745,13 +800,13 @@ fn report(frames: f64) {
     let was = FAULTS.swap(faults, Relaxed);
     let sites = SITES.take();
     let blame = BLAME.take();
-    let long: [u64; 4] = std::array::from_fn(|i| LONG[i].swap(0, Relaxed));
+    let long: [u64; 5] = std::array::from_fn(|i| LONG[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     let mb = |b: u64| b as f64 / (1u64 << 20) as f64 / frames;
     let (calls, ns, bytes, fresh) = sites.iter().fold((0, 0, 0, 0), |a, s| (a.0 + s.count, a.1 + s.ns, a.2 + s.bytes, a.3 + s.fresh));
     tracing::info!(
-        "mem calls, over {frames:.0} frames, all: {:.1} calls a frame, {:.2} ms a frame, {:.1} MB a frame, {:.1} MB newly committed or mapped a frame, {:.0} page faults a frame{}; write-watch asks over 1 ms: {:.2} a frame, {:.2} ms a frame, {:.2} a frame with no memory call of ours running; {} sites",
+        "mem calls, over {frames:.0} frames, all: {:.1} calls a frame, {:.2} ms a frame, {:.1} MB a frame, {:.1} MB newly committed or mapped a frame, {:.0} page faults a frame{}; write-watch asks over 1 ms: {:.2} a frame, {:.2} ms a frame, {:.2} a frame with no memory call of ours running, {:.0} page faults during them a frame; {} sites",
         per(calls),
         ms(ns),
         mb(bytes),
@@ -761,6 +816,7 @@ fn report(frames: f64) {
         per(long[0]),
         ms(long[1]),
         per(long[2]),
+        per(long[4]),
         sites.len(),
     );
     for s in sites.iter().take(60) {

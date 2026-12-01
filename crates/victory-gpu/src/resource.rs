@@ -3770,7 +3770,9 @@ fn empty_working_set() -> bool {
         fn K32EmptyWorkingSet(process: windows_sys::Win32::Foundation::HANDLE) -> i32;
     }
     // SAFETY: this process's pseudo handle.
-    unsafe { K32EmptyWorkingSet(windows_sys::Win32::System::Threading::GetCurrentProcess()) != 0 }
+    crate::memcalls::metered(crate::memcalls::Api::EmptyWorkingSet, 0, || unsafe {
+        K32EmptyWorkingSet(windows_sys::Win32::System::Threading::GetCurrentProcess()) != 0
+    })
 }
 
 /// `VICTORY_TEXTURE_SOFT_MB`: past this many bytes of host copies of
