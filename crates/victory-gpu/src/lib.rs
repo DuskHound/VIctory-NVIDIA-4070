@@ -194,6 +194,8 @@ pub mod remote;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(windows)]
+mod ramtrim;
 mod fetchmem;
 mod memguard;
 mod compilemem;

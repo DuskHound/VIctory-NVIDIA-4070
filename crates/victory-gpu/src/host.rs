@@ -17181,6 +17181,7 @@ impl Meter {
         if crate::pagemap::on() {
             crate::pagemap::report(crate::frame::current());
         }
+        crate::ramtrim::frame(crate::frame::current());
         if crate::cardledger::on() && crate::cardledger::due(crate::frame::current()) {
             crate::cardledger::report(crate::frame::current(), host().and_then(|h| h.video_memory()));
         }

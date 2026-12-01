@@ -1718,6 +1718,40 @@ pub(crate) fn windows_by_use() -> [u64; 10] {
 }
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
+/// For `crate::ramtrim` (`VICTORY_RAM_TRIM=soft`): the CPU mirrors of
+/// copies in the card's memory that live in pageable memory of ours
+/// (`CardCpu::Private` and `CardCpu::File`: `VICTORY_CARD_CPU_HEAP` or the
+/// mirror folder; never imported into D3D12) and are clean and idle: nothing
+/// asked for the copy for `idle_ms` and `idle_frames` ([`crate::host::long_ago`]),
+/// nothing written to the mirror waits to go to the card (`dirty` empty,
+/// `touched` unset) and no sent range waits to be merged (`sent` empty). A
+/// lock another thread holds counts as busy. As (address, bytes). Mirrors in
+/// D3D12 memory (`CardCpu::Shared`) are left out: the driver keeps them
+/// resident for the card, so taking them out of the working set frees
+/// nothing.
+pub(crate) fn idle_cpu_mirrors(idle_ms: u64, idle_frames: u64, out: &mut Vec<(usize, usize)>) {
+    let copies: Vec<std::sync::Weak<Shadow>> = CARDED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for weak in copies {
+        let Some(shadow) = weak.upgrade() else { continue };
+        let Some(card) = &shadow.card else { continue };
+        let range = match &card.staging {
+            CardCpu::Private { address, size } => (*address, *size as usize),
+            CardCpu::File { _storage, size } => (_storage.address(), *size as usize),
+            CardCpu::Shared(_) => continue,
+        };
+        if range.1 == 0
+            || card.touched.load(Ordering::Relaxed)
+            || !crate::host::long_ago(shadow.used.load(Ordering::Relaxed), idle_ms, idle_frames)
+        {
+            continue;
+        }
+        let clean = card.dirty.try_lock().is_ok_and(|d| d.is_empty()) && card.sent.try_lock().is_ok_and(|s| s.0.is_empty());
+        if clean {
+            out.push(range);
+        }
+    }
+}
+
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
 }
