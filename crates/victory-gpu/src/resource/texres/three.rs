@@ -575,7 +575,7 @@ fn scan(w: &Window, skip: &HashSet<usize>, back: &HashMap<usize, u64>, s: &Setti
                 bytes,
                 may,
                 small,
-                whole: super::super::footprint(&r.desc).map_or(bytes, |f| f.size),
+                whole: super::super::quality::whole_bytes(r).unwrap_or(bytes),
                 asked: r.host.asked.load(Relaxed),
                 used: r.host.used.load(Relaxed) >> 32,
             });

@@ -4328,6 +4328,7 @@ impl State {
             crate::pool::park_card_room(room, memory);
             crate::pool::park_report(frame, memory);
         }
+        crate::resource::quality::report(frame);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -4856,24 +4857,30 @@ impl State {
                     // `VICTORY_TEX_PARK=1`: never made small. Its whole copy
                     // is made now, in a card hole or else in the PC's memory
                     // (`crate::pool::park_on`), within a pass's bytes.
-                    let parked = !first_upload
-                        && !tiny
-                        && crate::pool::park_on()
-                        && if park_bytes >= PARK_PER_PASS {
-                            PARK_PASS_FULL.fetch_add(1, Ordering::Relaxed);
-                            false
-                        } else {
-                            match &held {
-                                Some(View::Shader(object, _)) => rest(1, || crate::resource::park_admit(*object as This)),
-                                Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
-                                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                                    crate::resource::texture_at(address, resource).is_some_and(crate::resource::park_admit)
-                                }),
-                                _ => false,
+                    // (The texture admitted: its bytes are weighed as the
+                    // copy will have them, less what `VICTORY_TEXTURE_QUALITY`
+                    // cuts.)
+                    let admitted = if first_upload || tiny || !crate::pool::park_on() {
+                        None
+                    } else if park_bytes >= PARK_PER_PASS {
+                        PARK_PASS_FULL.fetch_add(1, Ordering::Relaxed);
+                        None
+                    } else {
+                        match &held {
+                            Some(View::Shader(object, _)) => {
+                                let object = *object as This;
+                                rest(1, || crate::resource::park_admit(object).then_some(object))
                             }
-                        };
-                    if parked {
-                        park_bytes += placed_len;
+                            Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                crate::resource::texture_at(address, resource).filter(|&t| crate::resource::park_admit(t))
+                            }),
+                            _ => None,
+                        }
+                    };
+                    let parked = admitted.is_some();
+                    if let Some(texture) = admitted {
+                        park_bytes += crate::resource::quality::scaled_len(texture, placed_len);
                     }
                     let small = !first_upload
                         && !tiny

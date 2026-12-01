@@ -171,7 +171,7 @@ fn page_of(var: &str) -> &'static str {
         "VICTORY_AMBIENT" | "VICTORY_SHADOW_LIFT" | "VICTORY_PROBE_NEUTRAL" | "VICTORY_AMBIENT_SPECULAR"
         | "VICTORY_AMBIENT_AIR" | "VICTORY_WATER_LIGHT" | "VICTORY_LEAVE_OUT" | "VICTORY_PAINTED_EVERY" => "lighting",
         "VICTORY_INPLACE_VIEW" | "VICTORY_VRAM_BUDGET_MB" | "VICTORY_SOFT_VIEWS" | "VICTORY_TEXTURE_NO_WAIT"
-        | "VICTORY_WC_NO_BACK" => "memory",
+        | "VICTORY_TEXTURE_QUALITY" | "VICTORY_WC_NO_BACK" => "memory",
         FRAMEGEN | "VICTORY_MENU_FG_TYPE" | "VICTORY_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
         "VICTORY_ADVISOR" | "VICTORY_FPS_LINE" | "VICTORY_FULLSCREEN" => "display",
         v if v == "VICTORY_PANEL" || v.starts_with("VICTORY_PANEL_") => "stats",
@@ -364,6 +364,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_VRAM_BUDGET_MB", label: "VIDEO MEMORY LIMIT", values: &[("", "AUTO"), ("4096", "4 GB"), ("6144", "6 GB"), ("8192", "8 GB"), ("10240", "10 GB"), ("12288", "12 GB")], live: false },
     Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
+    // Large textures without their top level(s) on the card (crate::resource::quality).
+    Item { var: "VICTORY_TEXTURE_QUALITY", label: "TEXTURE QUALITY", values: &[("", "FULL"), ("high", "HIGH (LESS VIDEO MEMORY)"), ("medium", "MEDIUM (LESS VIDEO MEMORY)"), ("half", "HALF (LEAST VIDEO MEMORY)")], live: false },
     Item { var: "VICTORY_PAINTED_EVERY", label: "REPAINTED TEXTURES", values: &[("", "OFF"), ("1", "EVERY FRAME"), ("4", "EVERY 4 FRAMES")], live: false },
     Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
@@ -606,6 +608,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ON: A TEXTURE STILL LOADING IS SHOWN WITH WHAT IS THERE,",
             "NOT WAITED FOR. FEWER STALLS, A BLURRY TEXTURE FOR A",
             "MOMENT.",
+        ],
+        "VICTORY_TEXTURE_QUALITY" => [
+            "LESS VIDEO MEMORY, BLURRIER UP CLOSE. HIGH: TEXTURES OF",
+            "2048+ AT HALF SIZE. MEDIUM: 1024+ (4096+ AT A QUARTER).",
+            "HALF: ALL OF 256+. FULL: AS THE GAME. RESTART NEEDED.",
         ],
         "VICTORY_PAINTED_EVERY" => [
             "TEXTURES THE GAME PAINTS AGAIN WITHOUT SAYING SO ARE",

@@ -946,7 +946,7 @@ fn regrow(st: &mut State, frame: u64) {
             set_evicted(at, false);
             st.back.insert(at, frame.max(1));
             if three() {
-                back_bytes += super::footprint(&r.desc).map_or(0, |f| f.size);
+                back_bytes += super::quality::whole_bytes(r).unwrap_or(0);
             }
             if sampled > 0 && tiny_shown {
                 COUNTS[N_TINY_USED].fetch_add(1, Relaxed);
@@ -1841,6 +1841,12 @@ fn defrag_swap(m: Move, all: &std::collections::BTreeSet<usize>) {
     let mut new = super::HostTexture::new(m.new.clone(), m.state);
     new.base = old.base;
     new.filled = old.filled;
+    // Cut for `VICTORY_TEXTURE_QUALITY` as the old one was: counted alive
+    // with it (the old one is no longer when it goes).
+    if old.cut_saved > 0 {
+        new.cut_saved = old.cut_saved;
+        super::quality::alive(old.cut_saved);
+    }
     if new.filled {
         super::KINDS[0].fetch_add(1, Relaxed);
         super::KINDS[1].fetch_add(new.bytes, Relaxed);
