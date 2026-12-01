@@ -256,6 +256,8 @@ mod facewatch;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod readwatch;
 
 #[cfg(windows)]
 pub use host::on_failure;

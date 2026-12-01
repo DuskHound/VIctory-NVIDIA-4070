@@ -6024,6 +6024,7 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
+            crate::readwatch::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6330,6 +6331,34 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
         return None;
     }
     footprint(&d).map(|f| f.size)
+}
+
+/// For `crate::readwatch`: where texture `this` lies in title memory, the
+/// bytes it takes there, and what it is (its kind as `VICTORY_TEXTURE_BACK`
+/// takes it, then the rest of its description); `None` for a buffer.
+#[cfg(windows)]
+pub(crate) fn read_watch_label(this: This) -> Option<(usize, usize, String)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let size = footprint(&r.desc)?.size as usize;
+    let d = &r.desc;
+    let label = format!(
+        "{}x{}f{} ({}D, {} deep, {} levels, {} samples, flags {:#x})",
+        d.width,
+        d.height,
+        d.format,
+        d.dimension.saturating_sub(1),
+        d.depth_or_array_size,
+        d.mip_levels,
+        d.sample_count,
+        d.flags
+    );
+    Some((r.data() as usize, size, label))
 }
 
 /// The bytes of title memory a texture resource takes; `None` for a buffer,

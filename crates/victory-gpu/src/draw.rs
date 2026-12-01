@@ -2806,6 +2806,7 @@ impl State {
         if !self.targets_synced {
             for &t in &self.targets {
                 crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                crate::readwatch::written(t as This, crate::readwatch::TARGET);
             }
             self.targets_synced = true;
         }
@@ -2833,6 +2834,9 @@ impl State {
             // `last_depth_state`, which left draws missing `DEPTH_READ` (D3D12
             // debug layer message 538). `HostList::transition` is a no-op when
             // the list's tracked state already matches.
+            if state == DEPTH_WRITE && state != self.last_depth_state {
+                crate::readwatch::written(self.depth as This, crate::readwatch::DEPTH);
+            }
             crate::list::ensure_state(list, self.depth as This, state);
             self.last_depth_state = state;
         }
@@ -7971,6 +7975,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
+            crate::readwatch::written(*resource as This, crate::readwatch::UAV);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
