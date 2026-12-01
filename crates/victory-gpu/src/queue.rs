@@ -1288,6 +1288,9 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = this;
+    // The benchmark record's title Present timing (`crate::bench`): entry
+    // here, return wherever this function returns. `None` while it is off.
+    let _bench = crate::bench::TitlePresent::enter();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
@@ -1320,6 +1323,10 @@ extern "system" fn present(
     crate::texture::ahead::presented();
     #[cfg(windows)]
     crate::chain::present_called(frame);
+    // An outside tool's pins, patches to the title's code (put in and taken
+    // out on this thread) and screenshot requests (`VICTORY_REMOTE`).
+    #[cfg(windows)]
+    crate::remote::presented(frame);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::capture::poll_request(frame);
     #[cfg(windows)]

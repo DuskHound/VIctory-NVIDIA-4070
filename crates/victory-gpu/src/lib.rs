@@ -24,6 +24,7 @@ mod backing;
 #[cfg(windows)]
 mod barstat;
 mod ambient;
+mod bench;
 #[cfg(windows)]
 mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -186,6 +187,8 @@ pub mod procmem;
 mod primitive;
 pub mod query;
 pub mod queue;
+#[cfg(windows)]
+pub mod remote;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]

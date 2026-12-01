@@ -333,6 +333,49 @@ mod padtape {
     }
 }
 
+/// The pads an outside tool sets through the remote block
+/// (`VICTORY_REMOTE`, `victory_gpu::remote`), over what the host and a
+/// replayed tape gave. Runs in [`Hub::poll`], on the layer's poll thread
+/// every [`POLL`], and once on the thread that starts the hub (`Hub::start`
+/// polls before it spawns the loop; that first call may open the block): a
+/// record reaches the title within one poll, not at a fixed point of its
+/// frame. Nothing without the switch.
+///
+/// True while any slot is scripted (mode 1): [`State::poll`] then keeps
+/// the captured mouse out of the stand-in pad's look, so a real mouse
+/// cannot replace a scripted stick or trigger. The look is the one source
+/// a pads-only run did not merge before upstream moved the mouse filter;
+/// the keys' stand-in pad and the overlay are still merged in one-pad mode,
+/// as they always were (see `remote`'s Pads paragraph).
+#[cfg(windows)]
+fn remote_pads(pads: &mut [Option<PadState>; PADS]) -> bool {
+    use victory_gpu::remote::{self, Slot};
+    const _: () = assert!(remote::PADS == PADS);
+    let Some(slots) = remote::poll_pads() else {
+        return false;
+    };
+    let mut scripted = false;
+    for (pad, slot) in pads.iter_mut().zip(slots) {
+        match slot {
+            Slot::Real => {}
+            Slot::Empty => *pad = None,
+            Slot::Scripted(r) => {
+                scripted = true;
+                *pad = Some(PadState {
+                    buttons: r.buttons,
+                    left_trigger: r.left_trigger,
+                    right_trigger: r.right_trigger,
+                    left_x: r.left_x,
+                    left_y: r.left_y,
+                    right_x: r.right_x,
+                    right_y: r.right_y,
+                })
+            }
+        }
+    }
+    scripted
+}
+
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -898,19 +941,25 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse, overlay) = {
+        let (pads, keys, mouse, overlay, scripted) = {
             let mut source = lock(&self.source);
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             padtape::apply(&mut pads);
+            // An outside tool's pads (`VICTORY_REMOTE`), on this poll thread.
+            #[cfg(windows)]
+            let scripted = remote_pads(&mut pads);
+            #[cfg(not(windows))]
+            let scripted = false;
             let keys = source.keys();
             let mouse = source.mouse();
             let overlay = source.overlay(&pads, &keys);
-            (pads, keys, mouse, overlay)
+            (pads, keys, mouse, overlay, scripted)
         };
         let routing = InputRouting {
             one_pad: self.one_pad,
             pads_only: pads_only(),
             menu_open: victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed),
+            scripted,
         };
         let events = self
             .state()
@@ -957,6 +1006,8 @@ struct InputRouting {
     one_pad: bool,
     pads_only: bool,
     menu_open: bool,
+    /// A `VICTORY_REMOTE` pad record is the pad in some slot (mode 1).
+    scripted: bool,
 }
 
 impl State {
@@ -972,8 +1023,9 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         // Captured mouse motion can drive the stand-in gamepad while GameInput exposes only
-        // controller devices. A missing capture or an open menu resets the look.
-        let look = self.look.pad(mouse.filter(|_| !routing.menu_open), &LOOK);
+        // controller devices. A missing capture, an open menu or a scripted
+        // remote pad resets the look.
+        let look = self.look.pad(mouse.filter(|_| !routing.menu_open && !routing.scripted), &LOOK);
         let visible_mouse = mouse.filter(|_| !routing.pads_only);
         self.update(devices, MOUSE, visible_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
@@ -4771,7 +4823,7 @@ mod tests {
         let (hub, _) = fake_with(true);
         let mut raw_mouse = MouseState::default();
         let poll = |sample, menu_open, pads, one_pad| {
-            let routing = InputRouting { one_pad, pads_only: true, menu_open };
+            let routing = InputRouting { one_pad, pads_only: true, menu_open, scripted: false };
             hub.state().poll(&hub.devices, routing, pads, vec![key(b'W')], sample, PadOverlay::default());
             assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
             assert_eq!(current(hub, KEYBOARD_KIND, KEYBOARD), Err(DEVICE_DISCONNECTED));

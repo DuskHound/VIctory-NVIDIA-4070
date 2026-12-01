@@ -50,6 +50,22 @@ pub(crate) enum Kind {
 /// the card's copies up to date (sync), of ours that compare (check), and of
 /// every other host list.
 static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// What [`line`] took from [`TOTALS`] (`crate::host::take`): with it, run
+/// totals for the benchmark record ([`totals`]).
+static TAKEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Every pair recorded while the title's Present count (`queue::presented`)
+/// was below this has been read into [`TOTALS`]: what the benchmark record's
+/// card columns of a row are of. Set by [`collect`].
+static READ_UPTO: AtomicU64 = AtomicU64::new(0);
+
+/// For the benchmark record: [`TOTALS`] as run totals, and [`READ_UPTO`].
+pub(crate) fn totals() -> ([u64; 6], u64) {
+    (
+        std::array::from_fn(|i| crate::host::total(&TOTALS[i], &TAKEN[i])),
+        READ_UPTO.load(Relaxed),
+    )
+}
 
 /// Pairs of timestamps in the ring.
 const PAIRS: u32 = 32768;
@@ -79,8 +95,10 @@ struct Meter {
     /// Ticks a second of the queue's clock.
     frequency: u64,
     next: u32,
-    /// Pairs recorded and not read yet: place, kind, when recorded.
-    pending: std::collections::VecDeque<(u32, Kind, std::time::Instant)>,
+    /// Pairs recorded and not read yet: place, kind, when recorded, and the
+    /// title's Present count then (read under the lock, so it grows along
+    /// the queue).
+    pending: std::collections::VecDeque<(u32, Kind, std::time::Instant, u64)>,
     /// What the list of a pair mostly is ([`end_named`]), by place, until
     /// the pair is read.
     names: std::collections::HashMap<u32, String>,
@@ -172,7 +190,8 @@ pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
-    let [sync_us, syncs, check_us, checks, lists_us, lists] = [0, 1, 2, 3, 4, 5].map(|i| TOTALS[i].swap(0, Relaxed));
+    let [sync_us, syncs, check_us, checks, lists_us, lists] =
+        [0, 1, 2, 3, 4, 5].map(|i| crate::host::take(&TOTALS[i], &TAKEN[i]));
     let ms = |us: u64| us as f64 / 1e3 / frames;
     tracing::info!(
         "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
@@ -202,7 +221,7 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     }
     let pair = m.next;
     m.next = (m.next + 1) % PAIRS;
-    m.pending.push_back((pair, kind, std::time::Instant::now()));
+    m.pending.push_back((pair, kind, std::time::Instant::now(), crate::queue::presented()));
     // SAFETY: an open list and our query heap.
     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
     Span(pair)
@@ -302,7 +321,7 @@ pub(crate) fn collect() {
         return;
     };
     let now = std::time::Instant::now();
-    while let Some(&(pair, kind, at)) = m.pending.front() {
+    while let Some(&(pair, kind, at, _)) = m.pending.front() {
         if now.duration_since(at) < AFTER {
             break;
         }
@@ -344,6 +363,8 @@ pub(crate) fn collect() {
             }
         }
     }
+    let upto = m.pending.front().map_or_else(crate::queue::presented, |&(.., present)| present);
+    READ_UPTO.store(upto, Relaxed);
     m.frames += 1;
     if m.frames >= 256 {
         let frames = m.frames as f64;

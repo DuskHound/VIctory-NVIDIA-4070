@@ -1446,8 +1446,25 @@ pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
 /// uploaded in part, the frames the oldest due one has waited, and those
-/// uploaded whole that wait for a look again.
-pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// uploaded whole that wait for a look again; then, for the benchmark
+/// record, due slots not uploaded since their last write whose memory no
+/// look found missing (late on the layer's side) and those a look found not
+/// mapped (late on the title's), and the slots held back for card room.
+pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// The pace frame (`crate::frame::current`) of the pass that stored
+/// [`HEAP_TEXTURES_QUEUE`], plus one (0: no pass yet), while the benchmark
+/// record is on: stored after it, with Release, so a reader that loads it
+/// first (Acquire) sees, in each cell, that pass's census or a later one's.
+/// Not one pass's census as a whole: passes run on several recording
+/// threads at once and their stores can interleave, so a reader may see
+/// cells of two censuses a moment apart (the late counts then need not add
+/// up to the due one).
+pub(crate) static HEAP_TEXTURES_CENSUS_PACE: AtomicU64 = AtomicU64::new(0);
+/// Since the start, for the benchmark record (while it is on): the pass over
+/// textures picked by index, nanoseconds from its entry to its end, and
+/// passes that ran to their end (one returning early is in neither). Never
+/// swapped.
+pub(crate) static TEX_PASS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Since the start: looks at a slot uploaded in part that found no more of
 /// its memory mapped; uploads of textures not all mapped; and of those,
 /// the ones whose first page was not there (asked by the first page alone,
@@ -4343,6 +4360,9 @@ impl State {
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
         }
+        if crate::bench::on() {
+            HEAP_TEXTURES_CENSUS_PACE.store(frame.wrapping_add(1), Ordering::Release);
+        }
         // Where the card's memory is, and what the due slots would need
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
@@ -4418,7 +4438,8 @@ impl State {
             _ => span,
         };
         let began = std::time::Instant::now();
-        HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
+        let before_loop = began.duration_since(entered).as_nanos() as u64;
+        HEAP_TEXTURE_REST[7].fetch_add(before_loop, Ordering::Relaxed);
         // The frame's pass, the early one, or the one before a bake.
         let kind = match PASS_BUDGET.get() {
             None => 0,
@@ -5021,6 +5042,12 @@ impl State {
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
+        // (From the two readings above: no clock read of its own, and
+        // nothing with the record off.)
+        if crate::bench::on() {
+            TEX_PASS[0].fetch_add(before_loop.saturating_add(took), Ordering::Relaxed);
+            TEX_PASS[1].fetch_add(1, Ordering::Relaxed);
+        }
         if frame_pass && texspk_pass_ms().is_some() {
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }

@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1336,6 +1336,56 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// What the frame-rate line's swaps took from counters it zeroes, for the
+/// benchmark record's monotonic totals ([`take`], [`total`]): one array
+/// beside each such counter.
+static SUBMISSION_TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static COPY_BACK_TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static CARD_CLOCK_TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static PREPARING_TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static LATE_STATS_TAKEN: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+
+/// Zeroes `counter` for a periodic line and returns what it held, as
+/// `swap(0)` did, adding that to `taken`, so `taken + counter` ([`total`])
+/// stays a total for the run (`crate::bench`'s Δ columns).
+///
+/// The reader of [`total`] (the frame meter's row, `frame_log`) and every
+/// caller of `take` (the frame-rate line in `Meter::frame`, [`card_clock_line`],
+/// [`late_line`], `cardmeter::line`, the 5-second texture lines) run in turn
+/// under the presenter's lock, so no read falls between a swap and its add.
+/// Producers on other threads only add, with one exception: submitting
+/// threads take back from `PREPARING[0]` and `[2]` (`fetch_sub`) time they
+/// had added, so that total can go down between two rows, and a swap
+/// between an add and its take-back leaves the live counter under zero
+/// (wrapped). All the sums here wrap, so the total stays right modulo 2^64,
+/// and the row turns a total that went back into 0 (`crate::bench::deltas`).
+pub(crate) fn take(counter: &AtomicU64, taken: &AtomicU64) -> u64 {
+    let value = counter.swap(0, Ordering::Relaxed);
+    taken.fetch_add(value, Ordering::Relaxed);
+    value
+}
+
+/// The run's total of a counter [`take`] zeroes: what was taken plus what it
+/// holds now (wrapping; see [`take`]).
+pub(crate) fn total(counter: &AtomicU64, taken: &AtomicU64) -> u64 {
+    taken.load(Ordering::Relaxed).wrapping_add(counter.load(Ordering::Relaxed))
+}
+
+/// From a submission's call into [`Host::submit`]'s locked part to where its
+/// preparing starts, in microseconds since the start, summed over
+/// submitting threads: the submission lock's wait and the steps before the
+/// preparing, the idle sweep and the settles and waits for flights made
+/// there among them (whose waits for the card are in `LATE_STATS[12]` and
+/// `SUBMISSION_US[1]` too). One add a submission, while the benchmark
+/// record is on.
+pub(crate) static SUBMIT_BEFORE_PREP_US: AtomicU64 = AtomicU64::new(0);
+
+/// Since when the card has had nothing of ours queued ([`now_us`] plus one),
+/// while the clock's watcher has seen it so and no send has ended it; 0
+/// otherwise. For the benchmark record: [`CARD_CLOCK_US`] books an idle
+/// stretch only when it ends.
+pub(crate) static IDLE_SINCE_US: AtomicU64 = AtomicU64::new(0);
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -1428,6 +1478,9 @@ fn card_clock_watch(clock: &'static CardClock) {
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 == target && state.1.is_none() {
             state.1 = Some((std::time::Instant::now(), worked()));
+            if crate::bench::on() {
+                IDLE_SINCE_US.store(now_us() + 1, Ordering::Relaxed);
+            }
             gaps::change(gaps::Change::Empty(true));
             crate::timeline::point("queue observed empty", target);
         }
@@ -1438,7 +1491,8 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
     gaps::report();
-    let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let [idle, behind, stood] =
+        [0, 1, 2].map(|i| take(&CARD_CLOCK_US[i], &CARD_CLOCK_TAKEN[i]) as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside marked submit work; the submitting thread stood waiting for the card {stood:.1} ms",
@@ -1574,6 +1628,15 @@ fn reset_error(part: &str, error: &windows::core::Error) -> String {
     }
     text
 }
+
+/// The last [`Host::video_memory`] readings, in bytes, for the benchmark
+/// record (read with no call to the system): the card's budget as the
+/// system gives it (before [`vram_budget_cap`]), the card's memory this
+/// process uses, the PC's shared memory it uses, and that memory's budget.
+/// Stored while the record is on only.
+pub(crate) static VIDEO_MEMORY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// When [`VIDEO_MEMORY`] was stored: [`now_ms`] plus one (0: never).
+pub(crate) static VIDEO_MEMORY_AT: AtomicU64 = AtomicU64::new(0);
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
@@ -7612,7 +7675,8 @@ fn late_line(frames: f64) {
             sends[3] / 1000.0
         );
     }
-    let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let s: Vec<f64> =
+        LATE_STATS.iter().zip(&LATE_STATS_TAKEN).map(|(s, t)| take(s, t) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1} (pages remapped under flights' writes {:.1}), the card had run them {:.1}, a wait for a memory value {:.1}, \
@@ -8413,6 +8477,9 @@ impl Host {
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, target) };
         if let Some((since, worked_then)) = state.1.take() {
+            if crate::bench::on() {
+                IDLE_SINCE_US.store(0, Ordering::Relaxed);
+            }
             gaps::change(gaps::Change::Empty(false));
             crate::timeline::point("queue empty interval ends", target);
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -10826,6 +10893,10 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        if crate::bench::on() {
+            let before = started.saturating_duration_since(called).as_micros() as u64;
+            SUBMIT_BEFORE_PREP_US.fetch_add(before, Ordering::Relaxed);
+        }
         ahead.part(14);
         #[cfg(feature = "diagnostics")]
         let lock = (started - called).as_micros() as u64;
@@ -16792,6 +16863,8 @@ impl Presenter {
         let mut showing = crate::timeline::span("the host's Present call");
         let called = crate::streamline::present_called(&presenting);
         let issued = Instant::now();
+        // (The benchmark record times the host's Present call.)
+        let call_began = crate::bench::get().map(|_| Instant::now());
         let shown = match (self.own.as_mut(), own) {
             (Some(theirs), Some((queue, back))) => {
                 theirs.hand(queue, &self.swap_chain, back, self.presents_tearing, frame);
@@ -16819,6 +16892,7 @@ impl Presenter {
         crate::streamline::present_returned(called);
         crate::streamline::present_ends(presenting);
         crate::streamline::fsr::presented(&self.swap_chain, frame);
+        let call_us = call_began.map(|began| began.elapsed().as_micros() as u64);
         if let Some(smooth) = self.smooth.as_mut() {
             // SAFETY: plain queries of our own live swap chain, under the presenter's lock.
             let (count, display) = unsafe {
@@ -16841,7 +16915,7 @@ impl Presenter {
         self.panel.frame(self.meter.line_due());
         self.advisor.frame();
         self.menu.frame();
-        self.meter.frame(self.hwnd, shown.0, retry);
+        self.meter.frame(self.hwnd, shown.0, retry, frame, call_us);
         showing.end();
     }
 }
@@ -16990,15 +17064,22 @@ impl FrameTimes {
 }
 
 impl Drop for Meter {
-    fn drop(&mut self) { self.report_budget(); }
+    fn drop(&mut self) {
+        self.report_budget();
+        // The presenter goes (`drop_presenter`): the record's rows so far
+        // are to reach the file. Only asked, not waited for: this runs
+        // under the presenter's lock, which a title Present may want.
+        if let Some(log) = &self.frame_log {
+            log.flush();
+        }
+    }
 }
 
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
-        let drawn = crate::draw::drawn();
         Meter {
-            frame_log: frame_log::FrameLog::open(now, drawn),
+            frame_log: frame_log::FrameLog::open(now),
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
@@ -17037,8 +17118,17 @@ impl Meter {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
 
-    /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND, first: i32, retry: Option<i32>) {
+    /// Counts a presented frame: the title's Present number `present`, the
+    /// swap chain's answers (`first`, and `retry`'s when it was asked again),
+    /// and the host Present call's µs when the benchmark record timed it.
+    fn frame(
+        &mut self,
+        hwnd: HWND,
+        first: i32,
+        retry: Option<i32>,
+        present: u64,
+        call_us: Option<u64>,
+    ) {
         crate::pipeline::presented();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
@@ -17075,11 +17165,10 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         let now = std::time::Instant::now();
-        if let Some(log) = &mut self.frame_log
-            && let Err(error) = log.present(now, crate::draw::drawn())
-        {
-            tracing::warn!(%error, "stopped writing frame CSV");
-            self.frame_log = None;
+        // Before the swaps below, which the row's totals do not need
+        // (`take`) but which would otherwise run first.
+        if let Some(log) = &mut self.frame_log {
+            log.row(now, frame_log::Presented { present, first, retry, call_us });
         }
         let elapsed_frame = now - self.last;
         let interval = self.seen_present.then_some(elapsed_frame);
@@ -17133,14 +17222,14 @@ impl Meter {
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
+            take(&SUBMISSION_US[i], &SUBMISSION_TAKEN[i]) as f64 / 1000.0 / frames
         });
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
+            take(&PREPARING[i], &PREPARING_TAKEN[i]) as f64 / scale / frames
         });
         let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
+            take(&COPY_BACK[i], &COPY_BACK_TAKEN[i]) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
@@ -17382,7 +17471,9 @@ impl Meter {
                         crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20
                     );
                 }
-                let served = crate::descriptor::host::SERVED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                let served = std::array::from_fn::<u64, 6, _>(|i| {
+                    take(&crate::descriptor::host::SERVED[i], &crate::descriptor::host::SERVED_TAKEN[i])
+                });
                 if served[0] + served[3] > 0 {
                     tracing::info!(
                         "textures picked by index served for the first time in the last 5 seconds: {} at their first look, \
@@ -18932,6 +19023,17 @@ impl Host {
                 last[2] >> 20
             );
             self.log_video_memory("right after that change");
+        }
+        // The readings for the benchmark record: the moment last, with
+        // Release, so a reader that loads it first (Acquire) sees readings of
+        // that call or a later one. Two threads' calls can still interleave
+        // their stores: then the four are of two calls a moment apart.
+        if crate::bench::on() {
+            let readings = [own.Budget, own.CurrentUsage, shared.CurrentUsage, shared.Budget];
+            for (cell, value) in VIDEO_MEMORY.iter().zip(readings) {
+                cell.store(value, Ordering::Relaxed);
+            }
+            VIDEO_MEMORY_AT.store(now_ms() + 1, Ordering::Release);
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));

@@ -625,6 +625,16 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// The pipeline library's counters since the start, for the benchmark
+/// record: host pipelines created and their µs, loaded from the library and
+/// their µs.
+#[cfg(windows)]
+pub(crate) fn library_counts() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [&library::MADE, &library::MAKE_US, &library::LOADED, &library::LOAD_US]
+        .map(|c| c.load(Relaxed))
+}
+
 /// Draws and dispatches asked of pipelines left out on purpose since the last
 /// call (ray-tracing passes without the structure builder).
 #[cfg(windows)]

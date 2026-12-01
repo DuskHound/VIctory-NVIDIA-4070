@@ -2477,6 +2477,20 @@ pub(crate) fn object_texture_bytes(this: This) -> Option<u64> {
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    let mut weighed = None;
+    let answer = room_weighing(memory, &mut weighed);
+    if crate::bench::on() {
+        ROOM_WEIGHED.store(weighed.map_or(0, |w: u64| w.saturating_add(1)), Relaxed);
+        ROOM_ASKED.store(((crate::host::now_ms() + 1) << 1) | u64::from(answer), Relaxed);
+    }
+    answer
+}
+
+/// [`room`]'s answer; `weighed_out` is what it weighed against its line,
+/// when it weighed.
+#[cfg(windows)]
+fn room_weighing(memory: Option<[u64; 4]>, weighed_out: &mut Option<u64>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     let limit = texture_budget_limit();
     // (With the tiles of the copies made level by level, whose own bytes
@@ -2499,8 +2513,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // host texture: those draw black while the normal queue fills the
             // line. The 72% setting is unchanged; this only reserves headroom
             // inside it.
-            let line = texture_line(budget).saturating_sub(face_headroom_bytes());
-            let credited = queue_use(memory, used) < line;
+            let line = line_less_headroom(budget);
+            let weighed = queue_use(memory, used);
+            *weighed_out = Some(weighed);
+            let credited = weighed < line;
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
             // `=0` as before). Ported from readmet3xt-lab/foxhound commit
@@ -2991,21 +3007,39 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
     )
 }
 
+/// What [`room`] weighed against its line at its last asking, in bytes plus
+/// one: the card's memory in use less what lies free in texture blocks,
+/// plus the room kept for card copies of title buffers and for render
+/// targets; 0 when that asking answered without weighing (under the floor,
+/// a byte limit, no budget). For the benchmark record, while it is on; its
+/// moment is [`ROOM_ASKED`]'s (two stores: a reader may see one asking's
+/// and the other's of an asking on another thread a moment apart).
+#[cfg(windows)]
+pub(crate) static ROOM_WEIGHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`room`]'s last asking, for the benchmark record while it is on:
+/// `host::now_ms` plus one, shifted up by one, with the answer in the
+/// lowest bit (0: never asked).
+#[cfg(windows)]
+pub(crate) static ROOM_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`room_lately`]'s last asking: the tenth of a second of it, counted from
+/// 1, and its answer in the lowest bit (0: never asked).
+#[cfg(windows)]
+pub(crate) static ROOM_LATELY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// [`room`] as it was at most a tenth of a second ago, for a question
 /// asked of many textures a frame ([`room`] asks the system each time).
 #[cfg(windows)]
 pub(crate) fn room_lately() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    // The tenth of a second of the last asking, counted from 1, and its
-    // answer in the lowest bit.
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tenth = crate::host::now_ms() / 100 + 1;
-    let last = LAST.load(Relaxed);
+    let last = ROOM_LATELY.load(Relaxed);
     if last >> 1 == tenth {
         return last & 1 != 0;
     }
     let room = room(crate::host::host().and_then(|h| h.video_memory()));
-    LAST.store((tenth << 1) | u64::from(room), Relaxed);
+    ROOM_LATELY.store((tenth << 1) | u64::from(room), Relaxed);
     room
 }
 
@@ -3059,8 +3093,31 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     } else {
         None
     };
-    let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
+    // (Read once: the benchmark record asks for the line every frame.)
+    static FRAMEGEN_RESERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let framegen_reserve = *FRAMEGEN_RESERVE
+        .get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some());
     room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+}
+
+/// The line [`room`] weighs against for a budget of `budget` (the capped
+/// one, as `Host::video_memory` gives it): [`room_line`] less the face
+/// headroom. `None` under `VICTORY_TEXTURE_BUDGET_MB`, where `room` weighs
+/// the copies' own bytes against that limit instead. For the benchmark
+/// record.
+#[cfg(windows)]
+pub(crate) fn bench_texture_line(budget: u64) -> Option<u64> {
+    if texture_budget_limit().is_some() {
+        return None;
+    }
+    Some(line_less_headroom(budget))
+}
+
+/// [`room_line`] less the face headroom: what [`room`] weighs against, and
+/// [`texture_line`] gives the record, from one place.
+#[cfg(windows)]
+fn line_less_headroom(budget: u64) -> u64 {
+    texture_line(budget).saturating_sub(face_headroom_bytes())
 }
 
 #[cfg(any(windows, test))]

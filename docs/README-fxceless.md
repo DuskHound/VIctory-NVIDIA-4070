@@ -305,6 +305,8 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 ```
 
 The on/off switches below (`...=1`) are off when unset or set to `0`.
+`VICTORY_REMOTE` and `VICTORY_BENCH_CSV` are the exceptions to the heading:
+they work in every build, release included.
 
 | Variable | Effect |
 |----------|--------|
@@ -314,6 +316,8 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
 | `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
 | `VICTORY_KEYS_FROM=world` | `VICTORY_KEYS` counts from the world's first frame (500 draws or more), so a route starts at the same place whatever loading took; `VICTORY_KEYS_FILE` is not held back |
+| `VICTORY_REMOTE=<name>` | opens a 0x2000-byte named page-file mapping (`mmap.mmap(-1, 0x2000, tagname=name)` in Python) through which a tool sets pads at each pad poll, pins title memory at each Present and asks for screenshots; with `VICTORY_REMOTE_PATCH=1` as well, it may also replace up to 16 bytes of the title's own code per entry for as long as it keeps raising the block's heartbeat (the original bytes go back when the entry is turned off or the heartbeat stands still for 2 seconds); the block layout is in the module docs of `crates/victory-gpu/src/remote.rs`; from layout version 3 the tool may also write a record of tags (segment, x, y, z, heading, speed, spare) that the benchmark record copies into its rows |
+| `VICTORY_BENCH_CSV=<file>` | the benchmark record: one CSV row for every frame the host presents (the title's Present number, frame and Present-call times, the title's time inside Present, the layer's preparing, the card's idle and timed time, draws, dropped draws, pipelines, the texture queue, memory, and the `VICTORY_REMOTE` tool's tags), written by a thread of its own; never over an existing file; every column's unit, meaning and source is in the module docs of `crates/victory-gpu/src/bench.rs`. Unset: nothing of it runs |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_CAPTURE_ON_REQUEST=1` | create an empty `next-frame.request` in the capture directory to record one upcoming frame, including its operations and any enabled target dumps |
