@@ -159,6 +159,8 @@ pub(crate) mod gpu_owned;
 pub(crate) mod pagemap;
 pub(crate) mod cardledger;
 #[cfg(windows)]
+mod pack;
+#[cfg(windows)]
 mod port;
 
 /// Whether renderer port 1 (`VICTORY_PORT_CONSTANTS`) is on, as the GPU side

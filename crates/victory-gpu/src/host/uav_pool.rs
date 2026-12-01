@@ -96,6 +96,8 @@ pub(super) fn take_uav(host: &Host, size: u64) -> Option<ID3D12Resource> {
     let taken = take_uav_from(host, size);
     if let Some(buffer) = &taken {
         crate::cardledger::retag(buffer, crate::cardledger::Kind::Scratch);
+        // All of it, until the taker says less (the ledger's waste line).
+        crate::cardledger::asked(buffer, size);
     }
     taken
 }
@@ -140,6 +142,8 @@ pub(super) fn give_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
         for (buffer, size) in buffers {
             let rejected = if pool_on && size <= UAV_SPARE_MAX_ITEM {
                 crate::cardledger::retag(&buffer, crate::cardledger::Kind::UavPool);
+                // Asked for by no one while it is kept; the next taker says what it needs.
+                crate::cardledger::asked(&buffer, size);
                 spare.give(buffer, size, limit)
             } else {
                 Some(buffer)
@@ -221,7 +225,8 @@ fn high_vram_usage() -> (bool, bool) {
 }
 
 fn maybe_window_trim() {
-    if allocator_trim().is_none() {
+    // (`VICTORY_POOL_TRIM` trims on the same window: `crate::pool::trim_on`.)
+    if allocator_trim().is_none() && !crate::pool::trim_on() {
         return;
     }
     static LAST: AtomicU64 = AtomicU64::new(0);

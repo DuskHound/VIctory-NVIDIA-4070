@@ -225,6 +225,10 @@ struct Row {
     /// Bytes ever made and ever freed.
     made: AtomicU64,
     freed: AtomicU64,
+    /// Of the live bytes, those the callers asked for: a buffer's width, or
+    /// what its holder said it needs ([`asked`]); the rest is what the card
+    /// takes past that (a buffer of 48 bytes takes 64 KiB).
+    asked: AtomicU64,
 }
 
 /// Live bytes and count of one origin and use of the shared kind.
@@ -259,33 +263,70 @@ fn take(from: &AtomicU64, n: u64) {
 impl Ledger {
     const fn new() -> Ledger {
         Ledger {
-            rows: [const { Row { live: AtomicU64::new(0), count: AtomicU64::new(0), made: AtomicU64::new(0), freed: AtomicU64::new(0) } };
-                KINDS],
+            rows: [const {
+                Row {
+                    live: AtomicU64::new(0),
+                    count: AtomicU64::new(0),
+                    made: AtomicU64::new(0),
+                    freed: AtomicU64::new(0),
+                    asked: AtomicU64::new(0),
+                }
+            }; KINDS],
             shared: [const { [const { Pair { live: AtomicU64::new(0), count: AtomicU64::new(0) } }; USES] }; ORIGINS],
             reported: AtomicU64::new(u64::MAX),
         }
     }
 
     fn add(&self, kind: Kind, bytes: u64) {
+        self.add_asked(kind, bytes, bytes);
+    }
+
+    /// [`Ledger::add`] of a resource whose callers asked for `asked` of its bytes.
+    fn add_asked(&self, kind: Kind, bytes: u64, asked: u64) {
         let row = &self.rows[kind as usize];
         row.live.fetch_add(bytes, Relaxed);
         row.count.fetch_add(1, Relaxed);
         row.made.fetch_add(bytes, Relaxed);
+        row.asked.fetch_add(asked, Relaxed);
     }
 
     fn sub(&self, kind: Kind, bytes: u64) {
+        self.sub_asked(kind, bytes, bytes);
+    }
+
+    fn sub_asked(&self, kind: Kind, bytes: u64, asked: u64) {
         let row = &self.rows[kind as usize];
         take(&row.live, bytes);
         take(&row.count, 1);
         row.freed.fetch_add(bytes, Relaxed);
+        take(&row.asked, asked);
     }
 
     /// One resource of `bytes` is of kind `to` from now on.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn moved(&self, from: Kind, to: Kind, bytes: u64) {
+        self.moved_asked(from, to, bytes, bytes);
+    }
+
+    /// [`Ledger::moved`] of a resource whose callers asked for `asked` of its bytes.
+    fn moved_asked(&self, from: Kind, to: Kind, bytes: u64, asked: u64) {
         if from != to {
-            self.sub(from, bytes);
-            self.add(to, bytes);
+            self.sub_asked(from, bytes, asked);
+            self.add_asked(to, bytes, asked);
         }
+    }
+
+    /// The bytes asked for of kind `kind` changed by `plus` minus `minus`
+    /// (the live bytes stay: a slot cut from a buffer counted whole).
+    fn asked_by(&self, kind: Kind, plus: u64, minus: u64) {
+        let row = &self.rows[kind as usize];
+        row.asked.fetch_add(plus, Relaxed);
+        take(&row.asked, minus);
+    }
+
+    /// The bytes asked for, kind by kind.
+    fn askeds(&self) -> [u64; KINDS] {
+        std::array::from_fn(|i| self.rows[i].asked.load(Relaxed))
     }
 
     /// `bytes` of a block counted as `spare` are held by one more resource
@@ -296,6 +337,7 @@ impl Ledger {
         row.live.fetch_add(bytes, Relaxed);
         row.count.fetch_add(1, Relaxed);
         row.made.fetch_add(bytes, Relaxed);
+        row.asked.fetch_add(bytes, Relaxed);
     }
 
     /// The other way: the resource is gone, its bytes are the block's again.
@@ -304,6 +346,7 @@ impl Ledger {
         take(&row.live, bytes);
         take(&row.count, 1);
         row.freed.fetch_add(bytes, Relaxed);
+        take(&row.asked, bytes);
         self.rows[spare as usize].live.fetch_add(bytes, Relaxed);
     }
 
@@ -311,6 +354,7 @@ impl Ledger {
     fn set(&self, kind: Kind, bytes: u64, count: u64) {
         let row = &self.rows[kind as usize];
         let before = row.live.swap(bytes, Relaxed);
+        row.asked.store(bytes, Relaxed);
         row.count.store(count, Relaxed);
         row.made.fetch_add(bytes.saturating_sub(before), Relaxed);
         row.freed.fetch_add(before.saturating_sub(bytes), Relaxed);
@@ -584,6 +628,8 @@ pub(crate) fn set(kind: Kind, bytes: u64, count: u64) {
 pub(crate) struct Held {
     kind: AtomicU8,
     bytes: u64,
+    /// Of `bytes`, those its callers asked for ([`Ledger::add_asked`]).
+    asked: AtomicU64,
     /// Of the shared kind: where it was made and what it is for.
     origin: Origin,
     usage: AtomicU8,
@@ -593,12 +639,27 @@ impl Held {
     /// Counts `bytes` as `kind` in the process's ledger, on or off: callers
     /// ask [`on`] first. Of the shared kind, also under `origin` and use
     /// `usage` ([`Use`], a kind's number, or [`UNNAMED`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(kind: Kind, bytes: u64, origin: Origin, usage: u8) -> Held {
-        LEDGER.add(kind, bytes);
+        Held::new_asked(kind, bytes, bytes, origin, usage)
+    }
+
+    /// [`Held::new`] of a resource whose callers asked for `asked` of its bytes.
+    fn new_asked(kind: Kind, bytes: u64, asked: u64, origin: Origin, usage: u8) -> Held {
+        let asked = asked.min(bytes);
+        LEDGER.add_asked(kind, bytes, asked);
         if kind == Kind::Shared {
             LEDGER.shared_add(origin, usage, bytes);
         }
-        Held { kind: AtomicU8::new(kind as u8), bytes, origin, usage: AtomicU8::new(usage) }
+        Held { kind: AtomicU8::new(kind as u8), bytes, asked: AtomicU64::new(asked), origin, usage: AtomicU8::new(usage) }
+    }
+
+    /// Its callers asked for `asked` of its bytes (at most all of them).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn set_asked(&self, asked: u64) {
+        let asked = asked.min(self.bytes);
+        let before = self.asked.swap(asked, Relaxed);
+        LEDGER.asked_by(self.kind(), asked, before);
     }
 
     /// Of the shared kind: it is for `usage` from now on. (Of the others: nothing.)
@@ -619,14 +680,14 @@ impl Held {
 
     fn retag(&self, to: Kind) {
         let from = NAMES[usize::from(self.kind.swap(to as u8, Relaxed)).min(KINDS - 1)].0;
-        LEDGER.moved(from, to, self.bytes);
+        LEDGER.moved_asked(from, to, self.bytes, self.asked.load(Relaxed));
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
         let kind = self.kind();
-        LEDGER.sub(kind, self.bytes);
+        LEDGER.sub_asked(kind, self.bytes, self.asked.load(Relaxed));
         if kind == Kind::Shared {
             LEDGER.shared_sub(self.origin, self.usage.load(Relaxed), self.bytes);
         }
@@ -698,12 +759,22 @@ mod object {
 
     /// Counts `bytes` as `kind` until `object` goes. An object counted
     /// before is counted anew (the host releases the notice it held).
-    fn hang(object: &ID3D12Object, kind: Kind, bytes: u64, origin: Origin, usage: u8, key: usize, shape: super::Shape, at: &'static std::panic::Location<'static>) {
+    #[allow(clippy::too_many_arguments)]
+    fn hang(
+        object: &ID3D12Object,
+        kind: Kind,
+        (bytes, asked): (u64, u64),
+        origin: Origin,
+        usage: u8,
+        key: usize,
+        shape: super::Shape,
+        at: &'static std::panic::Location<'static>,
+    ) {
         let serial = super::enter(key, kind, bytes, shape, at, crate::frame::current());
         let notice = Box::into_raw(Box::new(Notice {
             methods: &NOTICE.0,
             references: AtomicU32::new(1),
-            held: Held::new(kind, bytes, origin, usage),
+            held: Held::new_asked(kind, bytes, asked, origin, usage),
             key,
             serial,
         }));
@@ -766,19 +837,31 @@ mod object {
         let mut heap = D3D12_HEAP_PROPERTIES::default();
         // SAFETY: plain queries of a live resource and the device; the out
         // pointer is ours.
-        let (heap, bytes, shape) = unsafe {
+        let (heap, bytes, asked, shape) = unsafe {
             // (Refused for a reserved resource, which has no memory of its own.)
             if resource.GetHeapProperties(Some(&mut heap), None).is_err() {
                 return;
             }
             let desc = resource.GetDesc();
             let info = device.GetResourceAllocationInfo(0, &[desc]);
-            let width = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { desc.Width } else { 0 };
-            (heap, if info.SizeInBytes == u64::MAX { width } else { info.SizeInBytes }, shape_of(&desc))
+            let buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+            let width = if buffer { desc.Width } else { 0 };
+            let bytes = if info.SizeInBytes == u64::MAX { width } else { info.SizeInBytes };
+            // A buffer's callers asked for its width; a texture's for what it takes.
+            (heap, bytes, if buffer { width } else { bytes }, shape_of(&desc))
         };
         let Ok(object) = resource.cast::<ID3D12Object>() else { return };
         let counted = kind_in(&heap, kind);
-        hang(&object, counted, bytes, origin_of(&heap, false), first_use(counted, kind), resource.as_raw() as usize, shape, at);
+        hang(
+            &object,
+            counted,
+            (bytes, asked),
+            origin_of(&heap, false),
+            first_use(counted, kind),
+            resource.as_raw() as usize,
+            shape,
+            at,
+        );
     }
 
     /// A heap was made: it is counted whole as `kind` (or as its type says)
@@ -793,7 +876,16 @@ mod object {
         let desc = unsafe { heap.GetDesc() };
         let Ok(object) = heap.cast::<ID3D12Object>() else { return };
         let counted = kind_in(&desc.Properties, kind);
-        hang(&object, counted, desc.SizeInBytes, origin_of(&desc.Properties, true), first_use(counted, kind), heap.as_raw() as usize, super::Shape::default(), at);
+        hang(
+            &object,
+            counted,
+            (desc.SizeInBytes, desc.SizeInBytes),
+            origin_of(&desc.Properties, true),
+            first_use(counted, kind),
+            heap.as_raw() as usize,
+            super::Shape::default(),
+            at,
+        );
     }
 
     /// A resource or heap counted before is of kind `kind` from now on.
@@ -817,6 +909,17 @@ mod object {
                 super::entry_retagged(notice.key, notice.serial, kind, at, crate::frame::current());
             }
         });
+    }
+
+    /// The callers of a counted resource asked for `bytes` of it (a title
+    /// buffer's copy rounded up to 64 KiB, a scratch buffer rounded up to its
+    /// pool's size): what it takes past that is the card's waste in the
+    /// ledger's line of it. Nothing for an object that was never counted.
+    pub(crate) fn asked(object: &impl Interface, bytes: u64) {
+        if !on() {
+            return;
+        }
+        with_held(object, |notice| notice.held.set_asked(bytes));
     }
 
     /// A resource counted as shared (memory of the PC) is for `usage`.
@@ -897,7 +1000,17 @@ mod object {
 }
 
 #[cfg(windows)]
-pub(crate) use object::{heap, made, retag, shared_use, swap_chain};
+pub(crate) use object::{asked, heap, made, retag, shared_use, swap_chain};
+
+/// Of kind `kind`, `plus` bytes more and `minus` fewer are asked for while
+/// what the card takes stays: a slot of `crate::pack` cut from, or given
+/// back to, a buffer counted whole.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn asked_by(kind: Kind, plus: u64, minus: u64) {
+    if on() {
+        LEDGER.asked_by(kind, plus, minus);
+    }
+}
 
 /// Whether [`report`] would log in frame `frame`: asked before the caller
 /// asks DXGI for the memory figures.
@@ -932,6 +1045,13 @@ pub(crate) fn report(frame: u64, memory: Option<[u64; 4]>) {
     for line in lines(frame, &samples, &LEDGER.shared_samples(), memory) {
         tracing::info!("{line}");
     }
+    tracing::info!("{}", waste_line(&samples, &LEDGER.askeds()));
+    #[cfg(windows)]
+    for line in crate::pack::lines() {
+        tracing::info!("{line}");
+    }
+    #[cfg(windows)]
+    tracing::info!("{}", crate::pool::ledger_line());
     // The largest objects of the kinds past what the console holds, and how
     // long each was not used; then what the title's targets are on the host.
     let entries: Vec<Entry> = objects().as_ref().map(|map| map.values().copied().collect()).unwrap_or_default();
@@ -953,6 +1073,56 @@ fn split_spare(samples: &mut [Sample; KINDS], empty: [u64; 2]) {
     samples[Kind::TextureBlockSlack as usize] =
         Sample { live: spare.live - kept, count: spare.count.saturating_sub(empty[0]), made: 0, freed: 0 };
     samples[Kind::TextureBlockSpare as usize] = Sample { live: kept, count: empty[0].min(spare.count), ..spare };
+}
+
+/// The kinds of layer overhead whose bytes asked for and taken the waste
+/// line ([`waste_line`]) tells. Those held for later (made ahead, given back
+/// to a pool) were asked for by no one: all they take is waste.
+const WASTE: [(Kind, bool); 9] = [
+    (Kind::BeforeTwin, true),
+    (Kind::BufferCopy, true),
+    (Kind::Indirect, true),
+    (Kind::Scratch, true),
+    (Kind::UavPool, false),
+    (Kind::AheadStore, false),
+    (Kind::TwinTexture, true),
+    (Kind::SwapChain, true),
+    (Kind::RtScratch, true),
+];
+
+fn mb1(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1u64 << 20) as f64)
+}
+
+/// One line: for each kind of [`WASTE`], the MB its callers asked for and
+/// the MB the card takes for them (and how many objects), then the texture
+/// blocks' pieces against the blocks, and what the card takes past what
+/// was asked in all of them: what a run with `crate::pack` or the pools'
+/// trim (`VICTORY_POOL_TRIM`) gives back shows here.
+fn waste_line(samples: &[Sample; KINDS], asked: &[u64; KINDS]) -> String {
+    let mut line = String::from("card ledger waste, MB asked / taken on the card (count):");
+    let (mut all_asked, mut all_taken) = (0u64, 0u64);
+    for (kind, counts) in WASTE {
+        let s = samples[kind as usize];
+        if s.live == 0 && s.count == 0 {
+            continue;
+        }
+        let a = if counts { asked[kind as usize].min(s.live) } else { 0 };
+        all_asked += a;
+        all_taken += s.live;
+        line.push_str(&format!(" {} {}/{} ({}),", NAMES[kind as usize].1, mb1(a), mb1(s.live), s.count));
+    }
+    let used = samples[Kind::TextureBlockUsed as usize].live;
+    let blocks = used + samples[Kind::TextureBlockSpare as usize].live + samples[Kind::TextureBlockSlack as usize].live;
+    if blocks > 0 {
+        all_asked += used;
+        all_taken += blocks;
+        line.push_str(&format!(" tex-blocks {}/{},", mb1(used), mb1(blocks)));
+    }
+    line.pop();
+    line.push_str(&format!("; past what was asked: {} MB", mb(all_taken.saturating_sub(all_asked))));
+    line.truncate(LINE - 1);
+    line
 }
 
 /// The sum of the card's own kinds (every kind but [`Kind::Shared`]).
@@ -1050,6 +1220,49 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn the_waste_line_tells_asked_against_taken() {
+        let l = Ledger::new();
+        // 3 hash buffers of 48 bytes, 64 KiB each; a packed chunk of 4 MiB
+        // with 2 slots asked (asked 0 for the chunk itself).
+        for _ in 0..3 {
+            l.add_asked(Kind::BeforeTwin, 65536, 48);
+        }
+        l.add_asked(Kind::BeforeTwin, 4 * MIB, 0);
+        l.asked_by(Kind::BeforeTwin, 96, 0);
+        l.add_asked(Kind::UavPool, MIB, MIB);
+        l.add(Kind::TextureBlockUsed, 48 * MIB);
+        l.add(Kind::TextureBlockSpare, 16 * MIB);
+        let s = l.samples();
+        let line = waste_line(&s, &l.askeds());
+        assert!(line.starts_with("card ledger waste, MB asked / taken on the card (count):"), "{line}");
+        assert!(line.contains(" before-twin 0.0/4.2 (4)"), "{line}");
+        // Held for later: asked by no one.
+        assert!(line.contains(" uav-pool 0.0/1.0 (1)"), "{line}");
+        assert!(line.contains(" tex-blocks 48.0/64.0"), "{line}");
+        assert!(line.ends_with("; past what was asked: 21 MB"), "{line}");
+        assert!(line.len() < LINE);
+        // A slot given back: the asked bytes go, the chunk stays.
+        l.asked_by(Kind::BeforeTwin, 0, 96);
+        assert_eq!(l.askeds()[Kind::BeforeTwin as usize], 3 * 48);
+    }
+
+    #[test]
+    fn asked_bytes_move_with_the_kind_and_leave_with_the_holder() {
+        let held = Held::new_asked(Kind::AheadStore, 65536, 65536, Origin::Other, UNNAMED);
+        let before = LEDGER.askeds();
+        held.retag(Kind::BufferCopy);
+        held.set_asked(1000);
+        let after = LEDGER.askeds();
+        assert_eq!(before[Kind::AheadStore as usize] - after[Kind::AheadStore as usize], 65536);
+        assert_eq!(after[Kind::BufferCopy as usize] - before[Kind::BufferCopy as usize], 1000);
+        drop(held);
+        assert_eq!(LEDGER.askeds()[Kind::BufferCopy as usize], before[Kind::BufferCopy as usize]);
+        // Never more asked than taken.
+        let held = Held::new_asked(Kind::PagedSpare, 10, 99, Origin::Other, UNNAMED);
+        assert_eq!(held.asked.load(Relaxed), 10);
+    }
 
     #[test]
     fn names_are_in_the_order_of_the_kinds() {

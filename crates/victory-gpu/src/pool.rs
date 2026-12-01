@@ -57,6 +57,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
+    // `VICTORY_POOL_TRIM`: no empty texture block is kept while the card is
+    // over its target; the textures waiting for room get its bytes.
+    let texture_limit = if trim_on() && card_over_target(memory) { 0 } else { texture_limit };
+    if trim_on() {
+        SPARES.store(texture_limit, Ordering::Relaxed);
+    }
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
@@ -65,9 +71,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     for textures in [&TEXTURES, &SMALL] {
         reclaim_outside_lock(textures, tick, texture_limit);
     }
-    reclaim_outside_lock(&STAGING, tick, staging_limit);
+    reclaim_outside_lock(&STAGING, tick, trimmed(staging_limit, &STAGING, tick));
     for buffers in [&UPLOADS, &SHARED] {
-        reclaim_outside_lock(buffers, tick, buffers_limit);
+        reclaim_outside_lock(buffers, tick, trimmed(buffers_limit, buffers, tick));
     }
     if stats_on() {
         static ASKED: AtomicU64 = AtomicU64::new(0);
@@ -89,6 +95,122 @@ fn reclaim_outside_lock<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize
     // D3D12 Release may enter the driver for milliseconds. The allocator
     // lock has gone, so other threads can allocate/return pieces meanwhile.
     drop(retired);
+}
+
+// Pools that only grew give memory back (`VICTORY_POOL_TRIM=1`; off by default).
+
+/// Whether the PC-side pools (staging of textures, blocks of upload and of
+/// shared buffers) cut [`TRIM_BLOCK`] blocks instead of [`BLOCK`] ones and keep
+/// their empty ones only while they grew lately ([`trimmed`]), and no empty
+/// texture block is kept while the card is over its target
+/// ([`card_over_target`]); `host::uav_pool` trims its spares on its window
+/// as with `VICTORY_ALLOCATOR_TRIM`.
+///
+/// What it is for (card ledger, RTX 5070, Series X downtown): the staging
+/// pool held 576 MB of blocks for some 78 MB of pieces, and the upload and
+/// shared blocks 64 and 320 MB. A 64 MiB block stays while one piece in it
+/// lives; pieces cut from the fullest block first ([`fullest_first`]) leave
+/// the sparse blocks to empty and go, and a block of 16 MiB empties four
+/// times as often as one of 64. Empty blocks are kept as before while the
+/// pool grew in the last [`trim_ms`] (a load burst finds them), one after
+/// that (the next burst's first block is there, made on no one's time), and
+/// what the pressure rules say ([`host_spares`]) when that is fewer.
+pub(crate) fn trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_POOL_TRIM");
+        if on {
+            tracing::info!(
+                block_mb = TRIM_BLOCK >> 20,
+                idle_ms = trim_ms(),
+                card_target_mb = card_target() >> 20,
+                "pools give memory back: staging and buffer blocks of 16 MiB, their empty ones kept only while they grew lately, no \
+                 empty texture block over the card's target (VICTORY_POOL_TRIM=1)"
+            );
+        }
+        on
+    })
+}
+
+/// The bytes of a block of the PC-side pools with [`trim_on`].
+const TRIM_BLOCK: u64 = 16 << 20;
+
+/// The block of the PC-side pools: [`TRIM_BLOCK`] with [`trim_on`], else [`BLOCK`].
+fn host_block() -> u64 {
+    if trim_on() { TRIM_BLOCK } else { BLOCK }
+}
+
+/// Milliseconds after a pool last grew that it keeps its empty blocks
+/// (`VICTORY_POOL_TRIM_SECS`, else 10 s).
+fn trim_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_POOL_TRIM_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10).saturating_mul(1000)
+    })
+}
+
+/// The card's memory above which no empty texture block is kept
+/// (`VICTORY_POOL_TRIM_CARD_MB`, else 10,000 MB).
+fn card_target() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_POOL_TRIM_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10_000) << 20
+    })
+}
+
+/// Whether the process uses more of the card's own memory than [`card_target`].
+fn card_over_target(memory: Option<[u64; 4]>) -> bool {
+    memory.is_some_and(|[_, used, ..]| used > card_target())
+}
+
+/// The empty blocks `pool` keeps now of the `limit` the rules give
+/// ([`trim_on`]): all of them while it grew in the last [`trim_ms`], else
+/// one at most. A pool busy now is passed by ([`reclaim_outside_lock`]).
+fn trimmed<B>(limit: usize, pool: &Mutex<Pool<B>>, now: u64) -> usize {
+    if !trim_on() {
+        return limit;
+    }
+    let Ok(pool) = pool.try_lock() else {
+        return limit;
+    };
+    kept_after_growth(limit, pool.grew, now, trim_ms())
+}
+
+/// [`trimmed`]'s rule: `limit` within `window` ms of the last growth at
+/// `grew`, else at most one.
+fn kept_after_growth(limit: usize, grew: u64, now: u64, window: u64) -> usize {
+    if now.saturating_sub(grew) < window { limit } else { limit.min(1) }
+}
+
+/// The PC-side pools for the card ledger's report (`crate::cardledger`):
+/// for each, the MB of its blocks against the MB of the pieces taken in them
+/// (resting ones count as taken), its blocks and its empty ones. Pools busy
+/// now are left out.
+pub(crate) fn ledger_line() -> String {
+    let mut line = String::from("card ledger pools of the PC, MB of blocks / of pieces in them (blocks, empty):");
+    let mb = |bytes: u64| format!("{:.1}", bytes as f64 / (1u64 << 20) as f64);
+    fn census_of<B: Clone>(pool: &Mutex<Pool<B>>) -> Option<(u64, u64, u64, u64)> {
+        let pool = pool.try_lock().ok()?;
+        let mut sizes = 0;
+        let c = pool.census();
+        for block in pool.blocks.iter().flatten() {
+            sizes += block.size;
+        }
+        Some((sizes, sizes - c.free, c.blocks, c.empty))
+    }
+    for (name, figures) in [
+        ("staging", census_of(&STAGING)),
+        ("upload-blocks", census_of(&UPLOADS)),
+        ("pc-blocks", census_of(&SHARED)),
+    ] {
+        match figures {
+            Some((blocks, held, n, empty)) => line.push_str(&format!(" {name} {}/{} ({n}, {empty}),", mb(blocks), mb(held))),
+            None => line.push_str(&format!(" {name} busy,")),
+        }
+    }
+    line.pop();
+    line.push_str(&format!("; trim {}", if trim_on() { "on" } else { "off" }));
+    line
 }
 
 /// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
@@ -356,6 +478,9 @@ struct Pool<B> {
     making_ahead: usize,
     /// How a piece's place is chosen ([`Fit`]).
     fit: Fit,
+    /// When a block was last added (ms, [`now`]): with [`trim_on`] its
+    /// empty blocks are kept a while after ([`trimmed`]).
+    grew: u64,
 }
 
 /// How [`Pool::cut`] chooses where a piece goes.
@@ -422,6 +547,7 @@ impl<B: Clone> Pool<B> {
             retry_growth_at: 0,
             making_ahead: 0,
             fit: Fit::Fullest,
+            grew: 0,
         }
     }
 
@@ -612,8 +738,10 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since: crate::host::now_ms(), held: 0 });
+        let since = crate::host::now_ms();
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since, held: 0 });
         self.free_bytes += size;
+        self.grew = since;
         i
     }
 
@@ -1060,8 +1188,10 @@ impl StagingGrowth {
         mut make: impl FnMut(u64) -> windows::core::Result<T>,
     ) -> Result<(T, u64), (u64, windows::core::Error)> {
         let minimum = bytes.next_multiple_of(64 << 10);
+        // ([`trim_on`]: blocks of 16 MiB, or what the piece needs up to [`BLOCK`].)
+        let full = if trim_on() { host_block().max(minimum.next_power_of_two()).min(BLOCK) } else { BLOCK };
         let mut size = if now >= self.retry_full_at {
-            BLOCK
+            full
         } else if self.preferred >= minimum {
             self.preferred
         } else {
@@ -1628,7 +1758,8 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         CpuBuffer::Upload => &UPLOADS,
         CpuBuffer::Shared => &SHARED,
     };
-    let (piece, heap, again) = take_from(pool, len, ALIGN, || Ripe::ALL, || {
+    let block = host_block();
+    let (piece, heap, again) = take_from_with_growth(pool, len, ALIGN, || Ripe::ALL, || BlockGrowth::Attempted((|| {
         let properties = match kind {
             CpuBuffer::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             CpuBuffer::Shared => D3D12_HEAP_PROPERTIES {
@@ -1639,7 +1770,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             },
         };
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block,
             Properties: properties,
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::buffer_not_resident(),
@@ -1661,8 +1792,8 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             tracing::warn!(error = %e, ?kind, "a block of buffers is not resident");
             return None;
         }
-        Some(heap)
-    })?;
+        Some((heap, block))
+    })()))?;
     let (flags, state) = match kind {
         CpuBuffer::Upload => (D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ),
         CpuBuffer::Shared => (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
@@ -2230,6 +2361,53 @@ mod tests {
             pool.reclaim(0, scaled, false);
             assert_eq!(pool.blocks(), expected);
         }
+    }
+
+    #[test]
+    fn trimmed_pools_keep_their_empty_blocks_only_after_growing_lately() {
+        // Within the window: what the rules give; after it, one at most.
+        assert_eq!(kept_after_growth(2, 1000, 5000, 10_000), 2);
+        assert_eq!(kept_after_growth(2, 1000, 11_000, 10_000), 1);
+        assert_eq!(kept_after_growth(0, 1000, 11_000, 10_000), 0);
+        assert_eq!(kept_after_growth(1, 1000, 1_000_000, 10_000), 1);
+        // A pool notes when it grew; reclaim with the trimmed limit lets the
+        // second empty block go and keeps one.
+        let mut pool: Pool<u32> = Pool::with_budget(2, &STAGING_SPARES);
+        let mut n = 0;
+        let mut pieces = Vec::new();
+        for _ in 0..3 {
+            let make = || {
+                n += 1;
+                Some(n)
+            };
+            pieces.push(pool.take(24 << 20, 512, 0, make).unwrap().0);
+        }
+        assert_eq!(pool.blocks(), 2);
+        for piece in pieces {
+            pool.give(piece, 0);
+        }
+        let grew = pool.grew;
+        assert_eq!(pool.reclaim(REST + 1, kept_after_growth(2, grew, grew + 1, 10_000), true).len(), 0, "kept while it grew lately");
+        let gone = pool.reclaim(REST + 1, kept_after_growth(2, grew, grew + 10_000, 10_000), true);
+        assert_eq!(gone.len(), 1, "one empty block kept after the window");
+        assert_eq!(pool.blocks(), 1);
+    }
+
+    #[test]
+    fn trimmed_staging_blocks_are_small_unless_the_piece_needs_more() {
+        // (The rule of `StagingGrowth::make` with `trim_on`.)
+        let full = |bytes: u64| TRIM_BLOCK.max(bytes.next_multiple_of(64 << 10).next_power_of_two()).min(BLOCK);
+        assert_eq!(full(4096), 16 << 20);
+        assert_eq!(full(20 << 20), 32 << 20);
+        assert_eq!(full(32 << 20), 32 << 20);
+        assert_eq!(full(BLOCK), BLOCK);
+    }
+
+    #[test]
+    fn the_card_over_its_target_keeps_no_empty_texture_block() {
+        assert!(!card_over_target(None));
+        assert!(!card_over_target(Some([12 << 30, card_target(), 0, 0])));
+        assert!(card_over_target(Some([12 << 30, card_target() + 1, 0, 0])));
     }
 
     #[test]
