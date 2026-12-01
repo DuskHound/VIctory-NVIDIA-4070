@@ -24,6 +24,20 @@
   let go are released on a thread of their own (`victory-send-free`), not on the submitting
   thread, and a line at the sweep says what was made and let go when anything was.
 
+- **The "unnamed" host private bytes were the card's memory, and the texture queue spent
+  the PC's commit on it.** On NVIDIA the card's memory the layer holds is mapped into the
+  process (write-combined private pages) and counted in its private bytes: in 160
+  memory maps of 16 runs on an RTX 5080 they were the card's use plus 0.54 GB, the 64 MiB
+  texture blocks among them. The texture queue fills the card to its line whatever the
+  PC's commit, so on a 32 GB PC private went 28.4 -> 33.1 GB in five minutes of walking
+  (card 12.4 -> 15.2 GB), the commit left fell to 0.3-2.4 GB and Windows grew the page
+  file during camera turns. The memory line names those pages now, and while the PC's
+  commit left (without the page file's growth) is under `VICTORY_TEXTURE_COMMIT_FLOOR_MB`
+  (4096; `0` as before) the texture line comes down by what it lacks: 256 MiB a second at
+  most, deeper only once the card followed and while texture blocks hold under 512 MiB
+  free (holes give no commit back), at most a quarter of the budget, back up 128 MiB a
+  second a GiB over the floor (`resource::next_cut`).
+
 ## 2026-11-29, local time
 
 - **#1496, a refused first upload does not spend the window.** The first-upload window set

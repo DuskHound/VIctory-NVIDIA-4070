@@ -70,6 +70,34 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
+    // a slot written with another texture shows what it showed until the new one's upload has
+    // run, not the neutral stand-in (discussion #4669, PR #4602); cam-city60: stand-in shown
+    // 77,554 times a minute at the old default, 0 at 2, same fps
+    ("VICTORY_KEEP_SHOWN", "2"),
+    // Windows (views of title memory outside buffers) are held page by page: only 64 KiB pages
+    // that hold something take memory, and the CPU writes them in place. Downtown fly-through,
+    // RTX 5070, 2026-12-01: commit 29.4-29.6 GB against 33.3 GB, same fps and card time.
+    // USER TEST BUILD 2026-12-01: the texture park on (no small copies).
+    ("VICTORY_TEX_PARK", "1"),
+    // Shared render targets (VICTORY_ALIAS_TARGETS=2, about 0.8 GB of the card) are off again:
+    // in the 2026-12-01 test build ~25 testers saw streaked car paint and glass, colour fringes
+    // and outlines, and uninitialised probe data in cutscenes. Mode 2 cannot show that a target
+    // the title reads in a later frame still holds its texels (title reads of another target's
+    // writes count as console_same, which the host leaves undefined; an activation discards the
+    // whole texture where the console loses one page).
+    // ("VICTORY_ALIAS_TARGETS", "2"),
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // ("VICTORY_PAGE_BUFFERS", "3"),
+    // The card-side hashes of copies share one buffer instead of 64 KiB each (196 MB -> 4 MB).
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // ("VICTORY_PACK_SMALL", "1"),
+    // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
+    // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
+    // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // ("VICTORY_SUBMIT_SPLIT", "2"),
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // ("VICTORY_OFF_LINE", "1"),
     ("VICTORY_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
@@ -127,7 +155,14 @@ const SETTINGS: &[(&str, &str)] = &[
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SAMPLED_MARKS", "1"),
+    // Off (2026-11-30): the marks are a read of their buffer, a branch and an atomic write
+    // at every texture a shader picks from the heap, in 839 of a frame's 1231 shaders. On an
+    // RTX 3090 at native 1440p a recorded frame took 62.8 ms on the card with them and 52.1
+    // without (the same picture), and the opening's two steady stretches 47.6 -> 40.4 and
+    // 42.3 -> 37.0 ms a frame (one run each). Without them every slot picked by index
+    // counts as sampled lately (the order of uploads, first uploads over the room line);
+    // slot eviction by them was off already. `VICTORY_SAMPLED_MARKS=1` has them again.
+    ("VICTORY_SAMPLED_MARKS", "0"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
@@ -136,7 +171,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // DLAA, every run recorded and checked frame by frame): 15.7 fps without
     // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
     ("VICTORY_CARD_ALL", "1"),
-    ("VICTORY_UAV_FOLD", "1"),
+    // Not VICTORY_UAV_FOLD=1 (it was in v2026.11.30.03): with it a host list
+    // fails to close (0x80070057, issue 4081) within minutes of play, three
+    // times in 11 minutes on an RTX 5080, and never in 47 minutes without it.
+    // Its own share of the gain above was not measured apart from the rest.
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     // Not VICTORY_COMPILE_MEMORY=0 (it was in v2026.11.30.01): without the
@@ -538,6 +576,201 @@ fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
 }
 
+/// F1's ULTRA PERFORMANCE row: on, a start takes the cheapest picture and passes
+/// whatever the other rows say, so that weak PCs can play at all (it looks a lot worse).
+const ULTRA: &str = "VICTORY_MENU_ULTRA";
+/// F1's PRESETS row (the menu sets the rows of each); `ultra` is ULTRA PERFORMANCE, which
+/// also overrides here. Not saved, an older file's `VICTORY_MENU_ULTRA=1` is that preset.
+const PRESET: &str = "VICTORY_MENU_PRESET";
+const PRESETS: [&str; 7] = ["custom", "ultra", "low", "medium", "high", "veryhigh", "max"];
+/// F1's RAY TRACING row: `off`, `software` (`VICTORY_BVH_BUILDER=1`) or `hardware`
+/// (`VICTORY_HW_RT=1`; the two never run together, crate `victory-gpu`, hwrt.rs). Not saved,
+/// those two lines of an older file stand.
+const RT: &str = "VICTORY_MENU_RT";
+/// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the water light, the light,
+/// reflection and fog estimates, repainted textures, the gray shadow lift.
+const ULTRA_OFF: &[&str] = &[
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_HW_RT",
+    "VICTORY_WATER_LIGHT",
+    "VICTORY_AMBIENT",
+    "VICTORY_AMBIENT_SPECULAR",
+    "VICTORY_AMBIENT_AIR",
+    "VICTORY_PAINTED_EVERY",
+    "VICTORY_SHADOW_LIFT",
+];
+/// ... the card memory it keeps under (6 GB in all, at most 1.5 GB of it for the title's
+/// memory arenas, which go to the PC's memory past that) ...
+const ULTRA_MEMORY: &[(&str, &str)] = &[("VICTORY_VRAM_BUDGET_MB", "6144"), ("VICTORY_MEMORY_CARD_MB", "1536")];
+/// ... and the passes it leaves out: face relocation and heat haze (as the default does).
+const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
+
+/// The saved choices a safe start leaves out ([`safe_start`]).
+const SAFE_START_LEAVES_OUT: &[&str] = &[
+    "VICTORY_MENU_RES",
+    "VICTORY_MENU_RT",
+    "VICTORY_MENU_PRESET",
+    "VICTORY_MENU_ULTRA",
+    "VICTORY_MENU_FRAMEGEN",
+    "VICTORY_HW_RT",
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_PAINTED_EVERY",
+    "VICTORY_VRAM_BUDGET_MB",
+    "VICTORY_TEXTURE_QUALITY",
+    "VICTORY_FULLSCREEN",
+];
+
+/// Whether a Shift key is held as the program starts.
+fn safe_start() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+        // SAFETY: reads the key's state; no pointers.
+        (unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) } as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// The version of the settings file this build writes (`SETTINGS_VERSION_KEY`).
+const SETTINGS_VERSION: u32 = 1;
+/// A `VICTORY_MENU_` name: kept in the file by the menu, never a switch of the run.
+const SETTINGS_VERSION_KEY: &str = "VICTORY_MENU_SETTINGS_VERSION";
+/// The switches a file older than version 1 loses once, so this build's own
+/// defaults apply: how textures and the card's memory are handled. A line for
+/// one of them (set by hand from the list of switches, or by an older build)
+/// would keep the old behaviour, with its pop-in, blinking surfaces and wrong
+/// textures. Picture choices (resolution, ray tracing, presets) are never here.
+const RESET_AT_1: &[&str] = &[
+    "VICTORY_TEX_PARK",
+    "VICTORY_TEX_PARK_CARD_MB",
+    "VICTORY_ALIAS_TARGETS",
+    "VICTORY_SMALL_WHEN_FULL",
+    "VICTORY_TEX_COMPACT",
+    "VICTORY_TEX_DEFRAG",
+    "VICTORY_TEX_RESIDENCY",
+    "VICTORY_KEEP_SHOWN",
+    "VICTORY_PAGE_BUFFERS",
+    "VICTORY_PACK_SMALL",
+    "VICTORY_SUBMIT_SPLIT",
+    "VICTORY_OFF_LINE",
+    "VICTORY_SWAP_BUFFERS",
+    "VICTORY_AHEAD_CARD_KEEP",
+    "VICTORY_INDIRECT_GIVE_BACK",
+    "VICTORY_DEAD_RT_FAST",
+    "VICTORY_ROOM_REAL",
+    "VICTORY_TEXTURE_ROOM_PERCENT",
+    "VICTORY_SAMPLED_EVICT",
+    "VICTORY_SLOT_EVICT",
+    "VICTORY_POOL_TRIM",
+];
+
+/// What a settings file of `text` becomes for this build, and the lines taken
+/// out: `None` when it is of this version already (or newer). Every other
+/// line stays as it is, in its place; the version line goes last.
+fn migrated(text: &str) -> Option<(String, Vec<String>)> {
+    let key_of = |l: &str| l.split_once('=').map(|(k, _)| k.trim().to_owned());
+    let version = text
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim() == SETTINGS_VERSION_KEY)
+        .filter_map(|(_, v)| v.trim().parse::<u32>().ok())
+        .next_back()
+        .unwrap_or(0);
+    if version >= SETTINGS_VERSION {
+        return None;
+    }
+    let (mut kept, mut gone) = (String::new(), Vec::new());
+    for line in text.lines() {
+        match key_of(line) {
+            Some(k) if k == SETTINGS_VERSION_KEY => {}
+            Some(k) if RESET_AT_1.contains(&k.as_str()) => gone.push(line.trim().to_owned()),
+            _ => {
+                kept.push_str(line);
+                kept.push_str("\r\n");
+            }
+        }
+    }
+    kept.push_str(&format!("{SETTINGS_VERSION_KEY}={SETTINGS_VERSION}\r\n"));
+    Some((kept, gone))
+}
+
+/// Brings the settings file up to this build's version, once: the switches of
+/// `RESET_AT_1` a player (or an older build) wrote are taken out, if the
+/// player says yes ([`ask_reset`]), so the build's defaults apply, the file as it was kept beside it
+/// (`victory-settings.txt.before-v1`). What to tell the player. A file that
+/// cannot be read or written is left alone.
+fn migrate_settings(file: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
+    let Some((new, gone)) = migrated(&text) else { return Vec::new() };
+    // The player decides: asked once, with the lines named. "No" keeps every
+    // line and only notes the version, so the question does not come again.
+    if !gone.is_empty() && !ask_reset(&gone) {
+        let mut same = text.clone();
+        if !same.is_empty() && !same.ends_with('\n') {
+            same.push_str("\r\n");
+        }
+        same.push_str(&format!("{SETTINGS_VERSION_KEY}={SETTINGS_VERSION}\r\n"));
+        let _ = std::fs::write(file, same);
+        return vec!["Settings kept as they are (the recommended defaults of this version were declined).".to_owned()];
+    }
+    if !gone.is_empty() {
+        let backup = file.with_file_name(format!("victory-settings.txt.before-v{SETTINGS_VERSION}"));
+        if !backup.exists() && std::fs::write(&backup, &text).is_err() {
+            return Vec::new();
+        }
+    }
+    if std::fs::write(file, new).is_err() {
+        return Vec::new();
+    }
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let mut said = vec![format!(
+        "Settings updated for this version: {} line(s) about texture and video memory handling were removed so the new defaults apply (your file as it was: victory-settings.txt.before-v{SETTINGS_VERSION}):",
+        gone.len()
+    )];
+    said.extend(gone.iter().map(|l| format!("  {l}")));
+    said
+}
+
+/// Asks the player whether the lines of `gone` may be taken out of the
+/// settings file for this version's recommended defaults: a Yes/No box (a
+/// start by double click or from a launcher has no console to answer in).
+/// No box could be shown: no.
+fn ask_reset(gone: &[String]) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MessageBoxW};
+        let mut text = String::from(
+            "This version of VIctory handles textures and video memory in a new way that fixes texture pop-in, blinking surfaces and wrong textures.\n\nYour settings file has lines from an earlier version, or set by hand, that would keep the old behaviour:\n\n",
+        );
+        for line in gone.iter().take(24) {
+            text.push_str("    ");
+            text.push_str(line);
+            text.push('\n');
+        }
+        if gone.len() > 24 {
+            text.push_str(&format!("    ... and {} more\n", gone.len() - 24));
+        }
+        text.push_str(
+            "\nRecommended: remove these lines so the new defaults apply. Nothing else in your settings changes, and your file is kept as victory-settings.txt.before-v1.\n\nYes: use the recommended settings.\nNo: keep my lines as they are.\n\nYou are asked this once.",
+        );
+        let wide = |t: &str| t.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (text, caption) = (wide(&text), wide("VIctory: recommended settings"));
+        // SAFETY: both strings are NUL-terminated and live through the call; no owner window.
+        let answer = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) };
+        answer == IDYES
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = gone;
+        false
+    }
+}
+
 /// The lines `NAME=value` of the menu's file.
 fn parse_menu(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -554,16 +787,25 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+    // F1's ULTRA PERFORMANCE: the cheapest of everything, whatever the other rows say.
+    let preset = saved(PRESET).filter(|p| PRESETS.contains(p));
+    let ultra = preset.map_or(saved(ULTRA) == Some("1"), |p| p == "ultra");
+    let series_s = ultra || saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's. DLAA has none (`S_SIZES`): 720.
-    let s_res = saved("VICTORY_MENU_S_RES")
+    let s_res = (if ultra { Some("540") } else { saved("VICTORY_MENU_S_RES") })
         .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
         .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
         .map_or("720", |(h, _)| *h);
+    if ultra {
+        // DLSS's upscaling makes 960x540 the scene; without NVIDIA's files the start falls
+        // back to the game's own 1280x720 (the other sizes need DLSS). Not 640x360: there the
+        // player's arms turn black and back every few frames (2026-11-30, RTX 5070).
+        dlss = "performance";
+    }
     if series_s
         && dlss != "off"
         && let Some((_, mode)) = S_SIZES.iter().find(|(h, _)| *h == s_res)
@@ -655,13 +897,45 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert(k.clone(), v.clone());
         }
     }
+    // One row for both kinds of ray tracing; `--set` below still sets either.
+    if let Some(rt) = saved(RT).filter(|r| ["off", "software", "hardware"].contains(r)) {
+        s.remove("VICTORY_BVH_BUILDER");
+        s.remove("VICTORY_HW_RT");
+        match rt {
+            "software" => drop(s.insert("VICTORY_BVH_BUILDER".to_owned(), "1".to_owned())),
+            "hardware" => drop(s.insert("VICTORY_HW_RT".to_owned(), "1".to_owned())),
+            _ => {}
+        }
+    }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         if k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT" {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    if ultra {
+        // Over the rows and `--set`: every pass that costs and can go, goes.
+        for k in ULTRA_OFF {
+            s.remove(*k);
+        }
+        s.insert("VICTORY_LEAVE_OUT".to_owned(), ULTRA_LEAVE_OUT.to_owned());
+        // The memory it keeps under: 6 GB of the card, 12 GB of the PC.
+        for (k, v) in ULTRA_MEMORY {
+            s.insert((*k).to_owned(), (*v).to_owned());
+        }
+    }
     // For the menu: what it shows as the current choices.
+    let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    set(ULTRA, if ultra { "1" } else { "0" });
+    set(PRESET, if ultra { "ultra" } else { preset.unwrap_or("custom") });
+    let rt = if s.get("VICTORY_HW_RT").is_some_and(|v| v == "1") {
+        "hardware"
+    } else if s.get("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+        "software"
+    } else {
+        "off"
+    };
+    s.insert(RT.to_owned(), rt.to_owned());
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
@@ -1056,6 +1330,55 @@ fn shader_model() -> Option<((u32, u32), Option<String>)> {
     read_shader_model(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Whether the game's card runs DXR 1.1, asked by a process of our own (`victory hardware-rt`,
+/// for the same reason as [`shader_model`]). `false` when it cannot tell.
+#[cfg(windows)]
+fn card_has_hardware_rt() -> bool {
+    let Ok(program) = std::env::current_exe() else { return false };
+    std::process::Command::new(program)
+        .arg("hardware-rt")
+        .env_remove("VICTORY_LOG_FILE")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).lines().any(|l| l.trim() == "dxr 1.1"))
+}
+
+/// The F1 menu's RAY TRACING (`VICTORY_BVH_BUILDER=1`) on the card's ray tracing cores where it
+/// has them (`VICTORY_HW_RT=1`, which turns the title's own builder off): unless
+/// `VICTORY_HW_RT` was given either way, or `VICTORY_RT_HARDWARE=0`. On an RTX 5080, roaming
+/// with ray tracing at native 1440p, the shaders' walk (the builder) gave 16.3 and 12.1 fps with
+/// 375 and 595 frames over 50 ms per 1,000, the card full, against 28.3 and 27.7 fps with 29 and
+/// 34 on the cores. `card` says whether the game's card runs DXR 1.1; it is asked only when this
+/// could apply. Whether it did.
+fn prefer_hardware_rt(s: &mut BTreeMap<String, String>, card: impl FnOnce() -> bool) -> bool {
+    let on = |k: &str| s.get(k).is_some_and(|v| v == "1");
+    if !on("VICTORY_BVH_BUILDER") || s.contains_key("VICTORY_HW_RT") || s.get("VICTORY_RT_HARDWARE").is_some_and(|v| v == "0") {
+        return false;
+    }
+    if !card() {
+        return false;
+    }
+    s.insert("VICTORY_HW_RT".to_owned(), "1".to_owned());
+    true
+}
+
+/// [`prefer_hardware_rt`] on this process's environment, before the title starts: the one place
+/// both launchers go through (`victory play` and scripts\play-nvidia.ps1's `victory run`), and
+/// before anything reads `VICTORY_HW_RT` (the HLE module list, the translator).
+#[cfg(windows)]
+pub(crate) fn prefer_hardware_rt_env() {
+    let names = ["VICTORY_BVH_BUILDER", "VICTORY_HW_RT", "VICTORY_RT_HARDWARE"];
+    let mut s: BTreeMap<String, String> =
+        names.iter().filter_map(|&k| std::env::var(k).ok().map(|v| (k.to_owned(), v))).collect();
+    if prefer_hardware_rt(&mut s, card_has_hardware_rt) {
+        // SAFETY: before the title starts, from the thread that starts it; nothing has read the
+        // switch yet (`victory_gpu::hwrt::requested` reads it once, at the HLE module list).
+        unsafe { std::env::set_var("VICTORY_HW_RT", "1") };
+        println!("Ray tracing runs on this card's ray tracing cores (VICTORY_HW_RT=1; VICTORY_RT_HARDWARE=0: in shaders).");
+    }
+}
+
 /// What `victory shader-model` printed: the model (the last line with a dot) and the card it
 /// asked (its `card ...` line), so that a refusal names the card it measured (#1035).
 fn read_shader_model(text: &str) -> Option<((u32, u32), Option<String>)> {
@@ -1332,6 +1655,11 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
     if ready.warmup_mark.is_some() {
         return ready.warmup_mark.clone();
     }
+    // Not forced (user, 2026-11-30): a cache without made pipelines is preloaded only with
+    // `VICTORY_FIRST_START_PRELOAD=1`; otherwise only F1's PRELOAD SHADERS preloads.
+    if std::env::var("VICTORY_FIRST_START_PRELOAD").as_deref() != Ok("1") {
+        return None;
+    }
     let cfg = victory_core::Config::load().ok()?;
     let empty = needs_pipelines(&cfg.cache_dir.join("pipelines"));
     if empty && ready.preload_mark.is_some() {
@@ -1387,7 +1715,17 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    for line in migrate_settings(&menu_file) {
+        println!("{line}");
+    }
+    let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // Safe start: Shift held while starting leaves the saved picture choices out of this
+    // start (the file is not changed), so a choice the PC cannot run (4K with hardware
+    // ray tracing stopped before F1 could be opened, 2026-12-01) can be put right in F1.
+    if safe_start() {
+        menu.retain(|(k, _)| !SAFE_START_LEAVES_OUT.contains(&k.as_str()));
+        println!("Safe start (Shift held): resolution, ray tracing, preset, frame generation, texture quality and the video memory limit are the defaults for this start. Change them in F1.");
+    }
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
@@ -1463,7 +1801,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // A named VICTORY_CACHE_DIR (benches, tests) preloads only when its pipelines are missing.
     let restart = s.contains_key("VICTORY_WARMUP_RESTART");
     let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
-    let warmup_mark = if restart || named_cache { None } else { warmup_mark(&home, &program) };
+    // Not forced (user, 2026-11-30): only F1's PRELOAD SHADERS preloads, or
+    // `--set VICTORY_FIRST_START_PRELOAD=1` for the old first-start preload.
+    let first_start = s.get("VICTORY_FIRST_START_PRELOAD").is_some_and(|v| v == "1");
+    let warmup_mark = if restart || named_cache || !first_start { None } else { warmup_mark(&home, &program) };
     let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
     if warmup_mark.is_some() {
         println!("First start of this version of victory.exe: preloading shaders before the game starts.");
@@ -1511,6 +1852,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 /// from 15 GB to 2 GB at once and the game ran at half speed for minutes
 /// while it read its memory back from disk. Other programs are paged out
 /// instead. Too large a number for the PC, and Windows refuses it (logged).
+/// Not with `VICTORY_RAM_TRIM` (`whole` or `soft`): a hard minimum would
+/// stop its hand-backs at that size (issue 4687).
 fn keep_ram() {
     let Some(gb) = std::env::var("VICTORY_KEEP_RAM_GB")
         .ok()
@@ -1519,6 +1862,10 @@ fn keep_ram() {
     else {
         return;
     };
+    if std::env::var("VICTORY_RAM_TRIM").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "whole" | "soft")) {
+        println!("Memory: VICTORY_KEEP_RAM_GB={gb} left off, VICTORY_RAM_TRIM hands memory back instead.");
+        return;
+    }
     unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
         fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
@@ -1613,6 +1960,49 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An older settings file loses the texture and memory switches once and
+    /// keeps every other line; a file of this version is left as it is.
+    #[test]
+    fn an_older_settings_file_loses_the_memory_switches_once() {
+        let old = "# Saved\r\nVICTORY_MENU_RES=1440\r\nVICTORY_ALIAS_TARGETS=0\r\nVICTORY_TEX_PARK=\r\nVICTORY_AMBIENT=0.8\r\n";
+        let (new, gone) = migrated(old).unwrap();
+        assert_eq!(new, "# Saved\r\nVICTORY_MENU_RES=1440\r\nVICTORY_AMBIENT=0.8\r\nVICTORY_MENU_SETTINGS_VERSION=1\r\n");
+        assert_eq!(gone, ["VICTORY_ALIAS_TARGETS=0", "VICTORY_TEX_PARK="]);
+        assert!(migrated(&new).is_none());
+        // Set by hand again afterwards: the player's line stays.
+        assert!(migrated(&format!("{new}VICTORY_ALIAS_TARGETS=0\r\n")).is_none());
+        // Nothing to take out: only the version is added.
+        let (plain, none) = migrated("VICTORY_MENU_RES=1440\r\n").unwrap();
+        assert_eq!((plain.as_str(), none.len()), ("VICTORY_MENU_RES=1440\r\nVICTORY_MENU_SETTINGS_VERSION=1\r\n", 0));
+    }
+
+    /// RAY TRACING goes to the card's ray tracing cores where it has them, unless the switch
+    /// was given or `VICTORY_RT_HARDWARE=0`; the card is asked only when it could apply.
+    #[test]
+    fn ray_tracing_takes_the_cards_cores_where_it_has_them() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        let mut s = map(&[("VICTORY_BVH_BUILDER", "1")]);
+        assert!(prefer_hardware_rt(&mut s, || true));
+        assert_eq!(s.get("VICTORY_HW_RT").map(String::as_str), Some("1"));
+
+        let mut s = map(&[("VICTORY_BVH_BUILDER", "1")]);
+        assert!(!prefer_hardware_rt(&mut s, || false), "a card without DXR 1.1 keeps the shaders' walk");
+        assert!(!s.contains_key("VICTORY_HW_RT"));
+
+        for given in [
+            map(&[("VICTORY_BVH_BUILDER", "1"), ("VICTORY_HW_RT", "0")]),
+            map(&[("VICTORY_BVH_BUILDER", "1"), ("VICTORY_RT_HARDWARE", "0")]),
+            map(&[("VICTORY_BVH_BUILDER", "0")]),
+            map(&[]),
+        ] {
+            let mut s = given.clone();
+            assert!(!prefer_hardware_rt(&mut s, || panic!("the card is not asked here")));
+            assert_eq!(s, given);
+        }
+    }
 
     #[test]
     fn clearing_the_shader_cache_leaves_the_translated_title() {
@@ -1924,6 +2314,60 @@ mod tests {
         std::fs::write(dir.join("adapters/gpu0/host-pipelines.bin"), [1u8; 8]).unwrap();
         assert!(!needs_pipelines(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ultra_performance_overrides_every_row() {
+        let menu = parse_menu(
+            "VICTORY_MENU_CONSOLE=series-x
+VICTORY_MENU_S_RES=720
+VICTORY_HW_RT=1
+VICTORY_AMBIENT=1
+VICTORY_LEAVE_OUT=
+VICTORY_MENU_ULTRA=1
+",
+        );
+        let (s, series_s) = settings(&options(), &menu, Some(Path::new("sdk")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert!(series_s);
+        assert_eq!(get("VICTORY_DLSS_MODE"), Some("performance"));
+        assert_eq!(get("VICTORY_MENU_S_RES"), Some("540"));
+        for k in ULTRA_OFF {
+            assert!(!s.contains_key(*k), "{k} still set");
+        }
+        assert_eq!(get("VICTORY_LEAVE_OUT"), Some(ULTRA_LEAVE_OUT));
+        assert_eq!((get("VICTORY_VRAM_BUDGET_MB"), get("VICTORY_MEMORY_CARD_MB")), (Some("6144"), Some("1536")));
+        assert_eq!(get("VICTORY_MENU_ULTRA"), Some("1"));
+        // Off, the rows count again.
+        let (s, series_s) = settings(&options(), &parse_menu("VICTORY_MENU_ULTRA=0
+"), None);
+        assert!(!series_s && !s.contains_key("VICTORY_VRAM_BUDGET_MB"));
+        assert_eq!(s.get("VICTORY_MENU_ULTRA").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn presets_and_the_one_ray_tracing_row() {
+        let run = |text: &str| settings(&options(), &parse_menu(text), Some(Path::new("sdk"))).0;
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        // The preset row: ultra is ULTRA PERFORMANCE; a saved preset wins over an older ULTRA line.
+        let s = run("VICTORY_MENU_PRESET=ultra\r\n");
+        assert_eq!(get(&s, "VICTORY_VRAM_BUDGET_MB").as_deref(), Some("6144"));
+        assert_eq!(get(&s, "VICTORY_MENU_PRESET").as_deref(), Some("ultra"));
+        let s = run("VICTORY_MENU_ULTRA=1\r\nVICTORY_MENU_PRESET=max\r\n");
+        assert_eq!((get(&s, "VICTORY_VRAM_BUDGET_MB"), get(&s, "VICTORY_MENU_PRESET").as_deref()), (None, Some("max")));
+        assert_eq!(get(&run("VICTORY_MENU_ULTRA=1\r\n"), "VICTORY_MENU_PRESET").as_deref(), Some("ultra"));
+        assert_eq!(get(&run(""), "VICTORY_MENU_PRESET").as_deref(), Some("custom"));
+        // RAY TRACING: one of the two switches, never both, over the older lines.
+        let s = run("VICTORY_HW_RT=1\r\nVICTORY_MENU_RT=software\r\n");
+        assert_eq!((get(&s, "VICTORY_BVH_BUILDER").as_deref(), get(&s, "VICTORY_HW_RT")), (Some("1"), None));
+        let s = run("VICTORY_BVH_BUILDER=1\r\nVICTORY_MENU_RT=hardware\r\n");
+        assert_eq!((get(&s, "VICTORY_BVH_BUILDER"), get(&s, "VICTORY_HW_RT").as_deref()), (None, Some("1")));
+        let s = run("VICTORY_BVH_BUILDER=1\r\nVICTORY_MENU_RT=off\r\n");
+        assert_eq!((get(&s, "VICTORY_BVH_BUILDER"), get(&s, "VICTORY_HW_RT")), (None, None));
+        // Not saved: an older file's line stands, and the row shows it.
+        assert_eq!(get(&run("VICTORY_HW_RT=1\r\n"), "VICTORY_MENU_RT").as_deref(), Some("hardware"));
+        assert_eq!(get(&run("VICTORY_BVH_BUILDER=1\r\n"), "VICTORY_MENU_RT").as_deref(), Some("software"));
+        assert_eq!(get(&run(""), "VICTORY_MENU_RT").as_deref(), Some("off"));
     }
 
     #[test]

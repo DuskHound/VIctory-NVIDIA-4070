@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
-use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
+use crate::memcalls::sys::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
 
 struct Random(u64);
 
@@ -218,7 +218,7 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
 /// takes the card's bytes (`take`) or not.
 #[test]
 fn a_piece_waits_for_a_change_of_mapping() {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+    use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
     assert!(crate::safecopy::on());
     // SAFETY: a reservation of ours, nothing of it committed.
     let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE, PAGE_NOACCESS) } as usize;

@@ -29,7 +29,7 @@ pub(crate) fn start() {
 }
 
 fn faults() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{
+    use crate::memcalls::ps::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;

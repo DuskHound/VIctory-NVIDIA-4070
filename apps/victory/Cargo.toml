@@ -26,7 +26,7 @@ tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # The main monitor's size, for the output size's default (`native_1440p::size`).
-windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
@@ -39,6 +39,10 @@ diagnostics = [
 ]
 # The A/B switches (`VICTORY_AB`) in a build without the rest of diagnostics.
 ab = ["victory-hle/ab"]
+# The benchmark kit's remote block (`VICTORY_REMOTE`), a benchmark tool through which
+# an outside program reads and writes the game's state. Off by default; never in a
+# release build.
+bench-remote = ["victory-hle/bench-remote"]
 
 [lints]
 workspace = true

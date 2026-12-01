@@ -19,15 +19,22 @@
 mod ahead;
 #[cfg(windows)]
 mod alias_rt;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod backing;
 #[cfg(windows)]
 mod barstat;
 mod ambient;
+mod bench;
 #[cfg(windows)]
 mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
 mod cardmeter;
+#[cfg(windows)]
+mod clobber;
+#[cfg(windows)]
+mod chain;
 #[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]
@@ -148,6 +155,11 @@ mod hlsl;
 mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
+pub(crate) mod gpu_owned;
+pub(crate) mod pagemap;
+pub(crate) mod cardledger;
+#[cfg(windows)]
+mod pack;
 #[cfg(windows)]
 mod port;
 
@@ -178,10 +190,14 @@ pub mod procmem;
 mod primitive;
 pub mod query;
 pub mod queue;
+#[cfg(windows)]
+pub mod remote;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(windows)]
+mod ramtrim;
 mod fetchmem;
 mod memguard;
 mod compilemem;
@@ -199,11 +215,19 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+pub mod memcalls;
+#[cfg(windows)]
 mod pairmiss;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+mod pagebuf;
+#[cfg(windows)]
+mod hotpages;
+#[cfg(windows)]
+mod winreads;
 pub mod signature;
 #[cfg(windows)]
 pub mod start_notice;
@@ -242,8 +266,15 @@ mod upload;
 mod facewatch;
 #[cfg(windows)]
 mod watch;
+mod askcost;
+#[cfg(windows)]
+mod askfast;
+#[cfg(windows)]
+mod askline;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod readwatch;
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -337,7 +368,7 @@ pub use shadow::{
 };
 #[cfg(windows)]
 pub use watch::{
-    SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
+    SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_card_owned, title_memory_freed, title_memory_made_real,
     title_memory_by_range, title_memory_notes_gathered, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
     title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping,
     title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views,

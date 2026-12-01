@@ -119,6 +119,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(windows)]
+            crate::cardmeter::name_shader(&full.to_hex()[..16], bytes);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -623,6 +625,33 @@ pub(crate) fn presented() {
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Host pipelines created or loaded from the library since the start: each
+/// is the display driver at its cache of compiled programs (for
+/// `crate::ramtrim`'s pipeline gate; from KyleS98/VIctory-Neo 18231b9).
+#[cfg(windows)]
+pub(crate) fn made_so_far() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::MADE.load(Relaxed) + library::LOADED.load(Relaxed)
+}
+
+/// Whether the display driver is making pipelines now: host pipelines wait
+/// to be made, or a pipeline library call (load, make, store, serialise)
+/// runs on some thread. Takes the library's call list lock briefly.
+#[cfg(windows)]
+pub(crate) fn driver_busy() -> bool {
+    making() > 0 || library::calls_running()
+}
+
+/// The pipeline library's counters since the start, for the benchmark
+/// record: host pipelines created and their µs, loaded from the library and
+/// their µs.
+#[cfg(windows)]
+pub(crate) fn library_counts() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [&library::MADE, &library::MAKE_US, &library::LOADED, &library::LOAD_US]
+        .map(|c| c.load(Relaxed))
 }
 
 /// Draws and dispatches asked of pipelines left out on purpose since the last

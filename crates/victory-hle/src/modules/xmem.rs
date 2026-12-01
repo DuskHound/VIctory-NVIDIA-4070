@@ -24,14 +24,14 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
-use windows_sys::Win32::System::Memory::{
+use victory_gpu::memcalls::sys::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
-use windows_sys::Win32::System::ProcessStatus::{
+use victory_gpu::memcalls::ps::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
 };
@@ -1045,6 +1045,28 @@ impl Section {
         })
     }
 
+    /// A section kept when it was let go ([`kept`]), as a new one shows it:
+    /// its committed pages zeroed through its window.
+    fn reused(k: kept::Kept) -> Self {
+        let mut zeroed = 0;
+        for (first, n) in kept::runs(&k.committed, k.pages) {
+            // SAFETY: committed pages of the section's own view, which no
+            // one else names (it was kept once nothing held it).
+            unsafe { std::ptr::write_bytes((k.window + first * PAGE) as *mut u8, 0, n * PAGE) };
+            zeroed += n * PAGE;
+        }
+        victory_gpu::memcalls::fix(victory_gpu::memcalls::Fix::SectionReused, 1);
+        victory_gpu::memcalls::fix(victory_gpu::memcalls::Fix::SectionZeroed, zeroed as u64);
+        Self {
+            handle: k.handle,
+            pages: k.pages,
+            backing: None,
+            reserved: true,
+            window: OnceLock::from(k.window),
+            committed: k.committed,
+        }
+    }
+
     /// File-backed sections are deliberately not eligible for native GPU
     /// heap imports: a successful host API call is not proof that this
     /// backing preserves GPU-visible bytes under Wine.
@@ -1068,7 +1090,7 @@ impl Section {
     /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        use victory_gpu::memcalls::sys::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
         if !*ON || index + n > self.pages {
@@ -1136,7 +1158,25 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        use victory_gpu::memcalls::sys::UnmapViewOfFile;
+        // Kept for the next allocation of as many pages (`VICTORY_SECTION_KEEP`):
+        // what the GPU side noted of it goes now, as for a section let go.
+        if kept::limit() != 0
+            && self.backing.is_none()
+            && self.reserved
+            && let Some(&base) = self.window.get()
+            && base != 0
+        {
+            victory_gpu::title_memory_section_gone(self.handle as usize);
+            kept::put(kept::Kept {
+                handle: std::mem::replace(&mut self.handle, std::ptr::null_mut()),
+                pages: self.pages,
+                window: base,
+                committed: std::mem::take(&mut self.committed),
+                at: std::time::Instant::now(),
+            });
+            return;
+        }
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -1154,6 +1194,187 @@ impl Drop for Section {
         // SAFETY: our handle. `backing` drops after this method, requesting
         // deletion only after this section and its Arc-owned views are gone.
         unsafe { CloseHandle(self.handle) };
+    }
+}
+
+/// Freed physical-page sections kept for the next allocation of as many
+/// pages (`VICTORY_SECTION_KEEP=<MB>`; off by default, 0: off).
+///
+/// Why: every `XMemAllocatePhysicalPages` made a section, a view of all of it
+/// for DirectStorage's writes ([`Section::window`]), committed its pages and
+/// faulted each in (the kernel zeroing it); the last
+/// `XMemFreePhysicalPages` of its pages unmapped that view, tearing down
+/// every page of it and flushing every core's TLB, all under the process's
+/// address-space and working-set locks the submitting thread's write-watch
+/// asks wait for. A title that streams frees and allocates pages of the same
+/// sizes over and over.
+///
+/// Why it is safe: a section is kept only once nothing holds it (the last
+/// [`Slice`] went: no page number, title view, lazy view or write window of
+/// ours names it), and the GPU side is told it is gone then, as when it is
+/// let go (a handle's number given again is what it already expects of
+/// Windows; `victory_gpu::title_memory_section` draws a new generation). A
+/// kept one given out again is zeroed first, as far as it was committed,
+/// through its own view: what a new section shows (the rest stays
+/// uncommitted, zeros when committed). Only pagefile sections with a window
+/// (not Wine's file-backed ones) are kept; at most the limit's bytes, the
+/// oldest let go first, none older than [`kept::MOST_AGE`].
+mod kept {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use victory_gpu::memcalls::{Fix, fix};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+
+    use super::PAGE;
+
+    pub(super) struct Kept {
+        pub handle: HANDLE,
+        pub pages: usize,
+        /// The view of the whole section, mapped.
+        pub window: usize,
+        /// Its committed pages, a bit each.
+        pub committed: Box<[AtomicU64]>,
+        pub at: Instant,
+    }
+
+    // SAFETY: a section handle and a view of ours, usable from any thread.
+    unsafe impl Send for Kept {}
+
+    impl Kept {
+        /// Lets it go: the view, the handle.
+        fn release(self) {
+            use victory_gpu::memcalls::sys::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            // SAFETY: our view and handle, named by nothing else any more.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.window as *mut _ });
+                CloseHandle(self.handle);
+            }
+            fix(Fix::SectionLetGo, 1);
+        }
+    }
+
+    /// A kept one older than this is let go at the next look.
+    pub(super) const MOST_AGE: Duration = Duration::from_secs(20);
+
+    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+    /// The bytes kept at most; 0: none are.
+    pub(super) fn limit() -> usize {
+        static LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+        let mut l = LIMIT.load(Ordering::Relaxed);
+        if l == u64::MAX {
+            l = std::env::var("VICTORY_SECTION_KEEP").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20;
+            if LIMIT.swap(l, Ordering::Relaxed) == u64::MAX && l != 0 {
+                tracing::info!(
+                    mb = l >> 20,
+                    "freed physical-page sections are kept for the next allocation of as many pages (VICTORY_SECTION_KEEP)"
+                );
+            }
+        }
+        l as usize
+    }
+
+    /// Which of `kept` go (too old, or to make room for `add` bytes under
+    /// `limit`): their indices, oldest first. `kept`: (bytes, age) in the
+    /// order they were kept, oldest first.
+    pub(super) fn to_let_go(kept: &[(usize, Duration)], add: usize, limit: usize) -> Vec<usize> {
+        let mut total: usize = kept.iter().map(|k| k.0).sum::<usize>() + add;
+        let mut out = Vec::new();
+        for (i, &(bytes, age)) in kept.iter().enumerate() {
+            if age > MOST_AGE || total > limit {
+                total -= bytes;
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// Takes out what goes, by [`to_let_go`].
+    fn trim(kept: &mut Vec<Kept>, add: usize) -> Vec<Kept> {
+        let now = Instant::now();
+        let shape: Vec<(usize, Duration)> = kept.iter().map(|k| (k.pages * PAGE, now - k.at)).collect();
+        let mut gone = Vec::new();
+        for i in to_let_go(&shape, add, limit()).into_iter().rev() {
+            gone.push(kept.remove(i));
+        }
+        gone
+    }
+
+    /// Keeps `section` (or lets it go, if it alone is over the limit).
+    pub(super) fn put(section: Kept) {
+        let bytes = section.pages * PAGE;
+        if bytes > limit() {
+            section.release();
+            return;
+        }
+        let gone = {
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            let gone = trim(&mut kept, bytes);
+            kept.push(section);
+            gone
+        };
+        fix(Fix::SectionKept, 1);
+        // (Without the lock: an unmapping is long.)
+        gone.into_iter().for_each(Kept::release);
+    }
+
+    /// A kept section of `pages` pages, the newest; `None` if there is none.
+    pub(super) fn take(pages: usize) -> Option<Kept> {
+        let (found, gone) = {
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            let gone = trim(&mut kept, 0);
+            let found = kept.iter().rposition(|k| k.pages == pages).map(|i| kept.remove(i));
+            (found, gone)
+        };
+        gone.into_iter().for_each(Kept::release);
+        if found.is_none() {
+            fix(Fix::SectionMissed, 1);
+        }
+        found
+    }
+
+    /// The runs of set bits among the first `pages` of `bits`: (first, count).
+    pub(super) fn runs(bits: &[AtomicU64], pages: usize) -> Vec<(usize, usize)> {
+        let set = |p: usize| bits[p / 64].load(Ordering::Acquire) >> (p % 64) & 1 != 0;
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for p in 0..pages.min(bits.len() * 64) {
+            if set(p) {
+                match out.last_mut() {
+                    Some((first, n)) if *first + *n == p => *n += 1,
+                    _ => out.push((p, 1)),
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_oldest_go_to_make_room_and_the_too_old_always() {
+            let s = Duration::from_secs(1);
+            // 3 kept of 10 bytes each, under a limit of 30: adding 10 lets the oldest go.
+            assert_eq!(to_let_go(&[(10, 3 * s), (10, 2 * s), (10, s)], 10, 30), vec![0]);
+            // Adding nothing: all stay.
+            assert!(to_let_go(&[(10, 3 * s), (10, 2 * s), (10, s)], 0, 30).is_empty());
+            // Adding 15: the two oldest go.
+            assert_eq!(to_let_go(&[(10, 3 * s), (10, 2 * s), (10, s)], 15, 30), vec![0, 1]);
+            // Too old goes, whatever the room.
+            assert_eq!(to_let_go(&[(10, MOST_AGE + s), (10, s)], 0, 1000), vec![0]);
+        }
+
+        #[test]
+        fn runs_follow_the_committed_bits() {
+            let bits: Vec<AtomicU64> = vec![AtomicU64::new(0b1011 | 1 << 63), AtomicU64::new(0b1)];
+            assert_eq!(runs(&bits, 128), vec![(0, 2), (3, 1), (63, 2)]);
+            // Only the section's pages count.
+            assert_eq!(runs(&bits, 2), vec![(0, 2)]);
+            assert!(runs(&[AtomicU64::new(0)], 64).is_empty());
+        }
     }
 }
 
@@ -1442,7 +1663,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // retains its existing pagefile sections even if it reads the same
     // cross-platform configuration.
     let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
-    let section = match Section::new(size, n, dir) {
+    let reused = (dir.is_none() && !on_wine() && kept::limit() != 0).then(|| kept::take(n)).flatten();
+    let section = match reused.map_or_else(|| Section::new(size, n, dir), |k| Ok(Section::reused(k))) {
         Ok(section) => Arc::new(section),
         Err(error) => {
             tracing::warn!(n, file_backed = dir.is_some(), %error, "XMemAllocatePhysicalPages failed");
@@ -1548,7 +1770,7 @@ struct View {
 impl View {
     /// Maps `n` slices from `slice` on.
     fn map(slice: &Slice, n: usize) -> Option<View> {
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        use victory_gpu::memcalls::sys::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
@@ -1586,7 +1808,7 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        use victory_gpu::memcalls::sys::UnmapViewOfFile;
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(self.at) };
     }
@@ -1930,13 +2152,12 @@ fn port_on() -> bool {
     // asked, so the pages are arranged whenever it will open the heap. Read
     // with the switch alone, unset was off here and on there, and the heap
     // was never one stretch ("Scattered", 0 MB in place).
-    static ON: LazyLock<bool> = LazyLock::new(|| match parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()) {
-        Some(explicit) => explicit,
-        // Unset: off, as before. Following the GPU side's default (on) put the title's
-    // memory in place, and the card read it over the bus: 2.6-3.3 fps, 300 ms a frame
-    // on the GPU (tb-next2, 2026-11-30), against 18.5-18.9 with it off.
-    None => false,
-    });
+    // Unset: off, as before (the default of `bool`). Following the GPU side's
+    // default (on) put the title's memory in place, and the card read it over the
+    // bus: 2.6-3.3 fps, 300 ms a frame on the GPU (tb-next2, 2026-11-30), against
+    // 18.5-18.9 with it off.
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()).unwrap_or_default());
     *ON
 }
 
@@ -2183,9 +2404,18 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
             return std::ptr::null_mut();
         }
+        views_counted(if lazy { victory_gpu::memcalls::Fix::ViewsNotedTitle } else { victory_gpu::memcalls::Fix::ViewsMappedTitle });
         i += run;
     }
     address
+}
+
+/// Counts a view mapped, noted or unmapped for the memory-call meter's line
+/// of fixes (`VICTORY_MEM_CALLS=1`; nothing counted without it).
+fn views_counted(what: victory_gpu::memcalls::Fix) {
+    if victory_gpu::memcalls::on() {
+        victory_gpu::memcalls::fix(what, 1);
+    }
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -2881,6 +3111,7 @@ impl Op {
             if gone == 0 {
                 return false;
             }
+            views_counted(victory_gpu::memcalls::Fix::ViewsUnmapped);
         }
         let Some(slice) = &self.slice else {
             return true;
@@ -2906,6 +3137,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
                 }
+                real_gone(op.at);
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
                 if unlazy(op.at) {
@@ -2946,6 +3178,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 shown_mut().note(op.at, PAGE, &slice);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
                 victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                real_noted(op.at, PAGE, &slice);
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
@@ -3097,6 +3330,7 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    real_noted(base, len, &slice);
     physical.views.insert(base, (len, slice));
     true
 }
@@ -3297,6 +3531,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        real_gone(at);
         shown_mut().forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
@@ -3330,13 +3565,18 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        if gone != 0 {
+            views_counted(victory_gpu::memcalls::Fix::ViewsUnmapped);
+        }
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
         if at < base {
+            views_counted(victory_gpu::memcalls::Fix::ViewsRemainder);
             map(physical, at, base - at, slice.clone());
         }
         if at + size > end {
+            views_counted(victory_gpu::memcalls::Fix::ViewsRemainder);
             let index = slice.index + (end - at) / PAGE;
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
@@ -3642,12 +3882,14 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // section's view, once a page ([`Section::window`]); without that view
     // (`VICTORY_SECTION_WINDOW=0`) a view of the host's, as before.
     if slice.section.window(slice.index, len / PAGE).is_none() {
+        views_counted(victory_gpu::memcalls::Fix::ViewsLazyFellBack);
         return map(physical, base, len, slice);
     }
     let own = physical.holes.remove(&base) == Some(len);
     if !own {
         split(base, len);
         if !one_placeholder_there(base, len) {
+            views_counted(victory_gpu::memcalls::Fix::ViewsLazyFellBack);
             return map(physical, base, len, slice);
         }
     }
@@ -3689,7 +3931,19 @@ fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, lazy: O
 /// (A view whose section has no view of ours, [`Section::window`], is made
 /// a mapping of the host's and answered as the second.)
 fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
-    if len == 0 || !maybe_lazy(at, len) {
+    if len == 0 {
+        return (false, len);
+    }
+    // Views of the host's, from the section's view ([`window_reads`]); then
+    // those in the books, up to the next of these.
+    let mut len = len;
+    if window_reads() {
+        match real_read(at, to, len) {
+            (true, n) => return (true, n),
+            (false, n) => len = n.max(1),
+        }
+    }
+    if !maybe_lazy(at, len) {
         return (false, len);
     }
     let found = {
@@ -3717,6 +3971,105 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
     count(Soft::Reads, 1);
     count(Soft::ReadBytes, n as u64);
+    (true, n)
+}
+
+/// Whether the GPU side reads the title's page views that are mappings of
+/// the host's from the section's own view of their pages
+/// ([`Section::window`]), as it reads those in the books alone
+/// (`VICTORY_VIEW_READ_WINDOW=1`; off unless asked for; needs
+/// `VICTORY_SOFT_VIEWS`, whose read hook it goes through).
+///
+/// Why: the title maps ~155 fresh 64 KiB views a frame while moving through
+/// the city (log n11-memcalls: 9.7 MB a frame newly mapped). Every 4 KiB page
+/// of a fresh view faults on its first touch, whoever touches it, and the
+/// GPU side's copies of the title's streamed buffers and textures read them
+/// at the title's addresses: a soft fault each, every one taking the
+/// process's working-set lock that the submitting thread's `GetWriteWatch`
+/// waits for (4,192 page faults a frame, 1,556 of them during its long asks
+/// with no memory call of ours running). The section's view is mapped once
+/// and stays: its pages are in the working set already (DirectStorage
+/// writes through it), so the same bytes are read with no fault.
+///
+/// Same bytes: both are views of the same pages; what the title writes
+/// through its view is in the section's at once. A view the title unmaps is
+/// taken out of the table before it goes, under the views' lock, as a view
+/// in the books is ([`unlazy`]).
+fn window_reads() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("VICTORY_VIEW_READ_WINDOW").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                soft_views = soft_views() != 0,
+                "the GPU side reads the title's page views through the sections' own views (VICTORY_VIEW_READ_WINDOW=1; works with VICTORY_SOFT_VIEWS set)"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// The title's page views that are mappings of the host's, for
+/// [`window_reads`]: address, bytes and what they show. Written with
+/// [`PHYSICAL`] held, read without it, as [`LAZY`].
+static REAL: LazyLock<RwLock<BTreeMap<usize, (usize, Slice)>>> = LazyLock::new(Default::default);
+
+/// How many views [`REAL`] holds.
+static REAL_N: AtomicUsize = AtomicUsize::new(0);
+
+/// A view of the host's was mapped at `[base, base + len)` ([`window_reads`]).
+fn real_noted(base: usize, len: usize, slice: &Slice) {
+    if !window_reads() || len == 0 {
+        return;
+    }
+    let before = REAL.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone()));
+    if before.is_none() {
+        REAL_N.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The view at `at` goes ([`window_reads`]); before it is unmapped.
+fn real_gone(at: usize) {
+    if REAL_N.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if REAL.write().unwrap_or_else(|e| e.into_inner()).remove(&at).is_some() {
+        REAL_N.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// [`soft_read`] for the views of [`REAL`]: `(true, n)` if one holds `at`
+/// and `n` of its bytes were copied from the section's view; `(false, n)`:
+/// the next `n` bytes are to be read at the title's
+/// address (in no such view, or the section has no view of ours).
+fn real_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
+    if REAL_N.load(Ordering::Acquire) == 0 {
+        return (false, len);
+    }
+    let (base, size, slice) = {
+        let real = REAL.read().unwrap_or_else(|e| e.into_inner());
+        match real.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
+            Some((&base, (size, slice))) => (base, *size, slice.clone()),
+            None => return (false, real.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
+        }
+    };
+    let n = (base + size - at).min(len);
+    // Left on the card, no-access at the title's address: only a touch
+    // there brings its bytes back (`VICTORY_GPU_OWNED`).
+    if victory_gpu::title_memory_card_owned(at, n) {
+        return (false, n);
+    }
+    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
+    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
+        // (No view of ours of the section: at the title's address.)
+        return (false, n);
+    };
+    // SAFETY: `n` committed bytes of the section's view (held by `slice`);
+    // the caller's `to` holds as many. The title's writes race as they do at
+    // its own view.
+    unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
+    victory_gpu::memcalls::fix(victory_gpu::memcalls::Fix::ViewsReadWindow, 1);
+    victory_gpu::memcalls::fix(victory_gpu::memcalls::Fix::ViewsReadWindowBytes, n as u64);
     (true, n)
 }
 
@@ -3774,7 +4127,7 @@ fn title_code(code: usize) -> bool {
 
 /// Whether `[base, base + len)` is one placeholder, exactly (Windows asked).
 fn one_placeholder_there(base: usize, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::VirtualQuery;
+    use victory_gpu::memcalls::sys::VirtualQuery;
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -3826,6 +4179,10 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
         // Its own placeholder is there ([`map_lazy`]).
         let made = show(base, size, &slice, true);
         unlazy(base);
+        if made {
+            // A view of the host's from now on ([`window_reads`]).
+            real_noted(base, size, &slice);
+        }
         // Read-write, and there: the title writes through it from now on
         // with no fault. What the GPU side guarded of it in its books, and
         // the other views of its pages with it, counts as written.
@@ -3869,7 +4226,9 @@ pub struct WorkingSet {
 }
 
 /// The title's memory limit (its budget less what it handed the system)
-/// and our process's commit as what it uses.
+/// and what it uses: by default our process's commit, the layer's own
+/// memory included; with `VICTORY_TITLE_MEMORY=own`, the title's own
+/// ([`victory_gpu::procmem::title_own`]).
 fn title_memory() -> (usize, usize) {
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
@@ -3879,7 +4238,27 @@ fn title_memory() -> (usize, usize) {
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
-    (limit, counters.PagefileUsage)
+    let own = title_memory_own().then(victory_gpu::procmem::title_own).flatten();
+    (limit, title_used(counters.PagefileUsage, own))
+}
+
+/// `VICTORY_TITLE_MEMORY=own`: the title is told what it holds itself, not
+/// all the process has committed. The process's commit is the layer's
+/// memory too (host copies of title memory, translated shaders, the card's
+/// driver: 20 to 30 GB in a long run), so against a limit of some 7.7 GB
+/// (Series S) or 13.5 GB (Series X) the title read 0 MB available and a
+/// load of 100 a few minutes in (#4547: then a null read in the safehouse
+/// task's prestream). Off by default until runs show what the title does
+/// with the room.
+fn title_memory_own() -> bool {
+    static OWN: OnceLock<bool> = OnceLock::new();
+    *OWN.get_or_init(|| std::env::var("VICTORY_TITLE_MEMORY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("own")))
+}
+
+/// What the title is told it uses: its own memory when that is asked for and
+/// known (a process-memory walk has run), else the process's commit.
+fn title_used(process_commit: usize, own: Option<u64>) -> usize {
+    own.map_or(process_commit, |own| usize::try_from(own).unwrap_or(usize::MAX))
 }
 
 /// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit
@@ -3891,7 +4270,8 @@ fn title_memory() -> (usize, usize) {
 /// What the console answers here is not known; this is
 /// what the console's own memory figures imply. "Used" is all our process
 /// has committed (see [`XMemGetWorkingSetStatistics`]), so in a long run
-/// nothing may read as available.
+/// nothing may read as available; `VICTORY_TITLE_MEMORY=own` tells the
+/// title's own instead ([`title_memory`]).
 pub extern "system" fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> BOOL {
     // SAFETY: the title's structure, passed on as it gave it.
     if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(status) } == 0 {
@@ -3944,9 +4324,9 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // memory and the card's included (27 GB in run 60's gameplay against a
     // limit of 13.5 GB). A title that budgets its streaming from these two
     // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // shortcut: by default the figure is not the title's own memory alone
+    // (its heaps and the pages it mapped); `VICTORY_TITLE_MEMORY=own` counts
+    // those ([`title_memory`]).
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -4059,7 +4439,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 /// ([`soft_views`]): such a view at the address is a view to the title, not
 /// the placeholder the host has.
 extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
-    use windows_sys::Win32::System::Memory::VirtualQuery;
+    use victory_gpu::memcalls::sys::VirtualQuery;
     materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title's own arguments.
     unsafe { VirtualQuery(address, out, size) }
@@ -4069,7 +4449,7 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// would make the call fail (the pages are pinned while it stands), so what is in place there is
 /// let go first, through the same path a mapping change uses.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
+    use victory_gpu::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
     victory_gpu::title_memory_freeing(address as usize, size.max(1));
     materialize_for(address as usize, size, Touch::TitleCall);
     // The console's GPU bits are no host CPU protection: forward the CPU part
@@ -4124,7 +4504,7 @@ pub extern "system" fn XMemPreallocateFreeSpace(_kind: u32, _large: BOOL) -> BOO
 /// knows (no serialization, exceptions, executable); the XMem memory type
 /// in the others and the base address are not used.
 pub extern "system" fn XMemCreateWin32Heap(flags: u64, _base: *mut c_void) -> HANDLE {
-    use windows_sys::Win32::System::Memory::{
+    use victory_gpu::memcalls::sys::{
         HEAP_CREATE_ENABLE_EXECUTE, HEAP_GENERATE_EXCEPTIONS, HEAP_NO_SERIALIZE, HeapCreate,
     };
     let known = HEAP_NO_SERIALIZE | HEAP_GENERATE_EXCEPTIONS | HEAP_CREATE_ENABLE_EXECUTE;
@@ -4135,7 +4515,7 @@ pub extern "system" fn XMemCreateWin32Heap(flags: u64, _base: *mut c_void) -> HA
 /// `XMemGetTitleHeap()`: the process heap.
 pub extern "system" fn XMemGetTitleHeap() -> *mut c_void {
     // SAFETY: a plain query.
-    unsafe { windows_sys::Win32::System::Memory::GetProcessHeap() }
+    unsafe { victory_gpu::memcalls::sys::GetProcessHeap() }
 }
 
 /// Heap names the title set, by heap.
@@ -4217,7 +4597,7 @@ pub extern "system" fn XMemGetWriteWatch(
 ) -> u32 {
     // SAFETY: the title's own arguments.
     unsafe {
-        windows_sys::Win32::System::Memory::GetWriteWatch(
+        victory_gpu::memcalls::sys::GetWriteWatch(
             flags,
             base,
             size,
@@ -4230,7 +4610,7 @@ pub extern "system" fn XMemGetWriteWatch(
 
 pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u32 {
     // SAFETY: the title's own arguments.
-    unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(base, size) }
+    unsafe { victory_gpu::memcalls::sys::ResetWriteWatch(base, size) }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -4427,7 +4807,7 @@ mod tests {
             let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
             // SAFETY: room for `count` addresses.
             let ok = unsafe {
-                windows_sys::Win32::System::Memory::GetWriteWatch(
+                victory_gpu::memcalls::sys::GetWriteWatch(
                     0,
                     p,
                     size,
@@ -4473,7 +4853,7 @@ mod tests {
 
     #[test]
     fn large_default_allocations_honour_write_watch_switch() {
-        use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_FREE};
+        use victory_gpu::memcalls::sys::{GetWriteWatch, MEM_FREE};
 
         let size = MIB + 17;
         let watched = std::env::var_os("VICTORY_WATCH_LARGE_XMEM").is_none_or(|v| v != "0");
@@ -4552,7 +4932,7 @@ mod tests {
         let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
         // SAFETY: room for `count` addresses.
         let watched = unsafe {
-            windows_sys::Win32::System::Memory::GetWriteWatch(
+            victory_gpu::memcalls::sys::GetWriteWatch(
                 0,
                 p,
                 4 * MIB,
@@ -4596,7 +4976,7 @@ mod tests {
 
     #[test]
     fn explicit_placeholder_reserves_splits_and_replaces() {
-        use windows_sys::Win32::System::Memory::MEM_FREE;
+        use victory_gpu::memcalls::sys::MEM_FREE;
 
         let asked = PAGE_READWRITE | PAGE_GRAPHICS_READWRITE;
         let base = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS, asked);
@@ -4673,6 +5053,22 @@ mod tests {
         // More committed than the limit: nothing available, fully loaded.
         title_memory_status(&mut s, 10 << 30, 27 << 30);
         assert_eq!((s.ullAvailPhys, s.dwMemoryLoad), (0, 100));
+    }
+
+    /// `VICTORY_TITLE_MEMORY=own`: the title's own memory once known, the
+    /// process's commit until then. The figures of #4547: a Series S limit
+    /// of 7,776 MB, a process of 29,750 MB, a title of about 1.3 GB.
+    #[test]
+    fn the_title_is_told_its_own_memory_when_asked() {
+        let (limit, process, own) = (7776u64 << 20, 29750usize << 20, 1300u64 << 20);
+        assert_eq!(title_used(process, None), process, "unknown: the process's commit, as before");
+        assert_eq!(title_used(process, Some(own)), own as usize);
+        // SAFETY: plain data; zero is a valid value.
+        let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        title_memory_status(&mut s, limit, process as u64);
+        assert_eq!((s.ullAvailPhys, s.dwMemoryLoad), (0, 100), "the process's commit: no room at all");
+        title_memory_status(&mut s, limit, title_used(process, Some(own)) as u64);
+        assert_eq!((s.ullAvailPhys >> 20, s.dwMemoryLoad), (6476, 16), "its own: the room it has");
     }
 
     #[test]
@@ -5047,7 +5443,7 @@ mod tests {
         let lazy = |p: *mut c_void| LAZY.read().unwrap().contains_key(&(p as usize));
         // What the host has there, not asking the runtime (which maps lazy views).
         let host = |p: *mut c_void| {
-            use windows_sys::Win32::System::Memory::VirtualQuery;
+            use victory_gpu::memcalls::sys::VirtualQuery;
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a valid out pointer of the right size.
@@ -5135,7 +5531,7 @@ mod tests {
         let lazy = |at: usize| LAZY.read().unwrap().contains_key(&at);
         // What the host has there, not asking the runtime.
         let host = |at: usize| {
-            use windows_sys::Win32::System::Memory::VirtualQuery;
+            use victory_gpu::memcalls::sys::VirtualQuery;
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a valid out pointer of the right size.
@@ -5929,7 +6325,7 @@ mod tests {
 
     /// The protection of the memory at `at`, as Windows says.
     fn protection(at: *mut c_void) -> u32 {
-        use windows_sys::Win32::System::Memory::VirtualQuery;
+        use victory_gpu::memcalls::sys::VirtualQuery;
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -5942,7 +6338,7 @@ mod tests {
     /// not); other pages, or a page moved, are mapped as before.
     #[test]
     fn a_mapping_of_the_same_pages_is_left_alone() {
-        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        use victory_gpu::memcalls::sys::{PAGE_READONLY, VirtualProtect};
         let pages = allocate(3);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         assert!(!a.is_null());
@@ -6190,7 +6586,7 @@ mod abi {
         assert_eq!(get(8, &mut name, &mut length), 1);
         assert_eq!(&name[..6], b"Audio\0");
         // SAFETY: the heap made above.
-        let destroyed = unsafe { windows_sys::Win32::System::Memory::HeapDestroy(heap) };
+        let destroyed = unsafe { victory_gpu::memcalls::sys::HeapDestroy(heap) };
         assert_ne!(destroyed, 0);
 
         assert!(!XMemGetTitleHeap().is_null());

@@ -355,7 +355,7 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory as mem;
+    use crate::memcalls::sys as mem;
 
     /// Only the title's 32-bit memory is asked for.
     #[test]

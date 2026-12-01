@@ -138,6 +138,7 @@ pub(super) unsafe fn send(
                 slot.bounce = None;
                 let size = bounce_size(total);
                 let buffer = host.uav_buffer(size).ok_or_else(windows::core::Error::empty)?;
+                crate::cardledger::retag(&buffer, crate::cardledger::Kind::Scratch);
                 slot.bounce = Some((buffer, size));
             }
             let bounce = slot.bounce().unwrap();
