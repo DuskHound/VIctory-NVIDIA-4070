@@ -589,13 +589,15 @@ pub(crate) fn cpu_texture(
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         ..Default::default()
     };
-    let mut made: Option<ID3D12Resource> = None;
+    let mut made: Option<ID3D12Resource> = placed(device, &heap, &desc);
     // SAFETY: plain creation; the texture is ours alone until it is
     // returned, written whole by the CPU under its mapping.
     unsafe {
-        device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
-            .ok()?;
+        if made.is_none() {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                .ok()?;
+        }
         let made = made?;
         let none = D3D12_RANGE { Begin: 0, End: 0 };
         for s in 0..count {
@@ -606,6 +608,55 @@ pub(crate) fn cpu_texture(
             written.ok()?;
         }
         Some(made)
+    }
+}
+
+/// Bytes of one heap tiny copies are placed in, one after the other
+/// ([`placed`]).
+const HEAP_BYTES: u64 = 4 << 20;
+
+/// The heap tiny copies are placed in now, and the bytes of it taken.
+static HEAP: Mutex<Option<(ID3D12Heap, u64)>> = Mutex::new(None);
+
+/// A tiny copy placed at 4 KiB in a heap of CPU-written memory (a committed
+/// texture takes 64 KiB and some hundred microseconds to make). Memory is
+/// never placed twice: a full heap is let go, and goes when the last
+/// texture placed in it does (each holds it). `None`: not so (too big for
+/// the small alignment, or refused); made committed instead.
+fn placed(device: &ID3D12Device, heap: &D3D12_HEAP_PROPERTIES, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+    let mut desc = *desc;
+    desc.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    // SAFETY: plain queries and creation.
+    unsafe {
+        let info = device.GetResourceAllocationInfo(0, &[desc]);
+        if info.Alignment != desc.Alignment || info.SizeInBytes > 64 << 10 {
+            return None;
+        }
+        let size = info.SizeInBytes.next_multiple_of(desc.Alignment);
+        let mut held = HEAP.lock().unwrap_or_else(|e| e.into_inner());
+        if held.as_ref().is_none_or(|(_, used)| used + size > HEAP_BYTES) {
+            let mut made: Option<ID3D12Heap> = None;
+            device
+                .CreateHeap(
+                    &D3D12_HEAP_DESC {
+                        SizeInBytes: HEAP_BYTES,
+                        Properties: *heap,
+                        Alignment: 0,
+                        Flags: D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES,
+                    },
+                    &mut made,
+                )
+                .ok()?;
+            *held = Some((made?, 0));
+        }
+        let (h, used) = held.as_ref()?;
+        let (h, at): (ID3D12Heap, u64) = (h.clone(), *used);
+        let mut made: Option<ID3D12Resource> = None;
+        device.CreatePlacedResource(&h, at, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made).ok()?;
+        if let Some((_, used)) = held.as_mut() {
+            *used += size;
+        }
+        made
     }
 }
 
