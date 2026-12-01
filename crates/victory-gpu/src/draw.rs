@@ -1185,6 +1185,15 @@ mod idle_reclaim_tests {
 /// (`crate::resource::make_small`; 256 KiB each at most by default).
 const SMALL_PER_PASS: u32 = 512;
 
+/// With `VICTORY_TEX_PARK=1`: bytes of whole copies a pass lets be made for
+/// want of room at most (in a card hole, else parked in the PC's memory);
+/// past it the slot waits for the next pass, as a slot past
+/// [`SMALL_PER_PASS`] did.
+const PARK_PER_PASS: u64 = 512 << 20;
+
+/// Since the start: slots that waited a pass for [`PARK_PER_PASS`].
+pub(crate) static PARK_PASS_FULL: AtomicU64 = AtomicU64::new(0);
+
 /// Bytes (whole console layouts) of textures made small that a pass with room
 /// lets grow to their levels at most (`crate::resource::grow_small`).
 const GROW_PER_PASS: u64 = 64 << 20;
@@ -4311,6 +4320,14 @@ impl State {
         if !room {
             request_idle_reclaim();
         }
+        // `VICTORY_TEX_PARK=1`: card blocks are made only with room
+        // (`crate::pool::park_card_room`); the bytes of whole copies let be
+        // made this pass with no room (`PARK_PER_PASS`).
+        let mut park_bytes = 0u64;
+        if crate::pool::park_on() {
+            crate::pool::park_card_room(room, memory);
+            crate::pool::park_report(frame, memory);
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -4836,8 +4853,31 @@ impl State {
                             }),
                             _ => false,
                         });
+                    // `VICTORY_TEX_PARK=1`: never made small. Its whole copy
+                    // is made now, in a card hole or else in the PC's memory
+                    // (`crate::pool::park_on`), within a pass's bytes.
+                    let parked = !first_upload
+                        && !tiny
+                        && crate::pool::park_on()
+                        && if park_bytes >= PARK_PER_PASS {
+                            PARK_PASS_FULL.fetch_add(1, Ordering::Relaxed);
+                            false
+                        } else {
+                            match &held {
+                                Some(View::Shader(object, _)) => rest(1, || crate::resource::park_admit(*object as This)),
+                                Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
+                                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                    crate::resource::texture_at(address, resource).is_some_and(crate::resource::park_admit)
+                                }),
+                                _ => false,
+                            }
+                        };
+                    if parked {
+                        park_bytes += placed_len;
+                    }
                     let small = !first_upload
                         && !tiny
+                        && !parked
                         && if small_made >= SMALL_PER_PASS {
                             crate::resource::SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
                             false
@@ -4870,7 +4910,11 @@ impl State {
                         };
                     if small {
                         small_made += 1;
-                    } else if !first_upload && !tiny {
+                    } else if !first_upload && !tiny && !parked && crate::pool::park_on() && park_bytes >= PARK_PER_PASS {
+                        // Not held back for seconds: due again at the next
+                        // pass, which lets the next bytes be made.
+                        break;
+                    } else if !first_upload && !tiny && !parked {
                         refused += 1;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
@@ -5161,6 +5205,9 @@ impl State {
                     let current = crate::host::host().and_then(|h| h.video_memory());
                     (current, crate::resource::room(current))
                 });
+                if crate::pool::park_on() {
+                    crate::pool::park_card_room(room, memory);
+                }
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);

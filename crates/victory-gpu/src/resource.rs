@@ -1876,6 +1876,43 @@ pub(crate) fn small_waiting() -> usize {
     SMALL.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
+/// Since the start, with `VICTORY_TEX_PARK=1` (`crate::pool::park_on`):
+/// textures the card had no room for whose whole copy was let be made (in a
+/// card hole, else parked); those that could not be ([`park_admit`]), which
+/// went the old way.
+#[cfg(windows)]
+pub(crate) static PARK_ADMITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether title texture `this`, which the card has no room for, may have its
+/// whole host copy (the levels its views show) made now with
+/// `VICTORY_TEX_PARK=1`: one the texture pool places (`crate::pool::texture`),
+/// so that what fits no card hole is parked and nothing is made as a
+/// committed texture on the card. Never from its small levels: whole from
+/// the first frame it is shown.
+#[cfg(windows)]
+pub(crate) fn park_admit(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ok = !this.is_null() && {
+        let r = resource(this);
+        r.host.small.load(Relaxed) == 0 && parkable(&r.desc, r.host.clear.is_some(), crate::tiles::wanted())
+    };
+    PARK_ADMITS[usize::from(!ok)].fetch_add(1, Relaxed);
+    ok
+}
+
+/// [`park_admit`]'s test of a texture by its description: one the title
+/// fills, of one sample, with no clear value, of a layout the upload reads
+/// (no XOR mode), and no levels on demand (`tiles`: reserved textures on the
+/// card). The texture pool takes such a one (`host_texture_as`).
+#[cfg(windows)]
+fn parkable(desc: &ResourceDesc, clear: bool, tiles: bool) -> bool {
+    fills(desc)
+        && desc.sample_count <= 1
+        && !clear
+        && !tiles
+        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+}
+
 /// The card has no room for new textures (`room`): title texture `this`,
 /// which has no host copy yet, gets one of its small levels only
 /// ([`small_base`]), and is grown when there is room ([`grow_small`]).
@@ -10125,6 +10162,31 @@ float4 lit() : SV_Target { return 1.0; }
         // Both card (VICTORY_TEXTURE_KEEP=0/1 short idle_ms) and host pressured: card eviction wins.
         assert_eq!(idle_sweep_policy(Some(1_000), (5_000, u64::MAX)), (5_000, u64::MAX, false));
         assert_eq!(idle_sweep_policy(Some(5_000), (1_000, u64::MAX)), (1_000, u64::MAX, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parkable_textures_are_those_the_texture_pool_places() {
+        let (_, mut d) = readback_test_descriptions();
+        d.flags = 0;
+        d.mip_levels = 9;
+        let laid_out = texture_layout(&d).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
+        assert_eq!(parkable(&d, false, false), laid_out);
+        // Not with a clear value, with levels on demand, several samples,
+        // or written by the card (target, depth, unordered access).
+        assert!(!parkable(&d, true, false));
+        assert!(!parkable(&d, false, true));
+        let mut multi = d;
+        multi.sample_count = 4;
+        assert!(!parkable(&multi, false, false));
+        for flags in [1, 2, 4] {
+            let mut written = d;
+            written.flags = flags;
+            assert!(!parkable(&written, false, false), "flags {flags}");
+        }
+        let mut buffer = d;
+        buffer.dimension = BUFFER;
+        assert!(!parkable(&buffer, false, false));
     }
 
     #[test]
