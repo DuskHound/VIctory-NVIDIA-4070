@@ -5016,6 +5016,8 @@ struct Deferred {
     /// whether they write any.
     card_written: crate::indirect::batch::WriteLog,
     card_written_any: bool,
+    /// The host copies read over the bus the prelude copies from (mode 2).
+    card_copied: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Device-local buffers of `HostList::between` left in `COPY_SOURCE` until
     /// `HostList::close` returns them to `COMMON`.
     between_uavs: Vec<(ID3D12Resource, u64)>,
@@ -5085,6 +5087,7 @@ impl Deferred {
         self.card_seen.clear();
         self.card_written = Default::default();
         self.card_written_any = false;
+        self.card_copied.clear();
         self.held.clear();
         // Its placed constants' buffers: back to the card's scratch pool
         // unless a slot still shows them; any the close did not move back to
@@ -12869,7 +12872,7 @@ impl HostList {
             _aliased: aliased_prelude,
             activations,
             submission,
-            card_wait: card_wait && card.is_some(),
+            card_wait: (card_wait || self.card_copied_written()) && card.is_some(),
             card,
         })
     }
@@ -12895,6 +12898,7 @@ impl HostList {
         let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList, fresh: bool| unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
+                let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Own(crate::cardmeter::Own::Prelude));
                 if let Some((ring, copies)) = &plan.card {
                     card_copy::record(list, ring, copies, plan.card_wait);
                 }
@@ -12924,6 +12928,7 @@ impl HostList {
                 for staging in &plan.detiles {
                     staging.record_detile(list, plan.submission);
                 }
+                crate::cardmeter::end(list, timed);
                 list.Close()
             })
         };
@@ -13055,7 +13060,8 @@ impl HostList {
             // The names only feed slow-submission warnings (which print a
             // few) and the card meter's list names: past a few dozen per
             // list they were 100k+ small heap blocks for nothing.
-            let room = if crate::cardmeter::pipelines() { usize::MAX } else { PIPELINE_NAMES_KEPT };
+            // (`crate::cardmeter::times` classes a list by all it binds.)
+            let room = if crate::cardmeter::pipelines() || crate::cardmeter::times() { usize::MAX } else { PIPELINE_NAMES_KEPT };
             if pipelines.len() < room && !pipelines.contains(name) {
                 pipelines.insert(name.to_owned());
             }

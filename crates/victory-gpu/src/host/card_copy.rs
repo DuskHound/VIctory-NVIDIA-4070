@@ -1,5 +1,17 @@
 //! Small placed buffers of descriptor tables copied to the card ahead of
-//! their list (on unless `VICTORY_TABLE_COPY=0`; read in [`on`]).
+//! their list (`VICTORY_TABLE_COPY=1` or `2`; off by default in this tree,
+//! read in [`mode`]).
+//!
+//! Mode 1 is the change as it came (PR 4667): title memory in place only
+//! (renderer port 1, `VICTORY_INPLACE`). In a run without those the decals'
+//! placed views find host copies, windows of title memory outside buffers
+//! mostly, and those lie in the PC's memory as much as title memory in place
+//! does: mode 2 copies from such a copy too, when shaders read it over the
+//! bus and nothing on the card ever wrote it (`Shadow::read_over_bus`). Its
+//! bytes are the CPU's as the submission's sends left them, and the prelude
+//! runs after those sends, so the copy reads what the draw would. A window
+//! declared written by the card after the draw was recorded, by a list
+//! recorded later but sent ahead, makes the prelude wait as for mode 1.
 //!
 //! With renderer port 1 a draw reads the title's buffers where the title has
 //! them, in PC memory: each load crosses the bus. The decals of a city frame
@@ -25,9 +37,34 @@
 use super::*;
 use std::sync::atomic::AtomicU64;
 
+/// `VICTORY_TABLE_COPY`: 0 (unset) off; 1 title memory in place; 2 that and
+/// host copies read over the bus.
+pub(crate) fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(std::env::var("VICTORY_TABLE_COPY").ok().as_deref()))
+}
+
+fn parse_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
 /// Whether small placed buffers of tables are copied to the card.
 pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_TABLE_COPY")
+    mode() > 0
+}
+
+/// Whether a copy whose bytes a table's view reads may be copied from: title
+/// memory in place, or with mode 2 a host copy read over the bus.
+fn eligible(mode: u8, in_place: bool, over_bus: impl FnOnce() -> bool) -> bool {
+    match mode {
+        1 => in_place,
+        2 => in_place || over_bus(),
+        _ => false,
+    }
 }
 
 fn number(name: &str, default: u64) -> u64 {
@@ -142,8 +179,8 @@ impl HostList {
     /// `shadow`) made by this list's prelude lies, on `align` bytes: the
     /// ring and the offset in it, if it is taken ([`take`]). `None`: the draw
     /// reads it in place.
-    pub(crate) fn card_copy(&self, shadow: &crate::shadow::Shadow, address: u64, len: u64, align: u64) -> Option<(ID3D12Resource, u64)> {
-        if !on() || !shadow.in_place() {
+    pub(crate) fn card_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, align: u64) -> Option<(ID3D12Resource, u64)> {
+        if !eligible(mode(), shadow.in_place(), || shadow.read_over_bus()) {
             return None;
         }
         if len == 0 || len > most_bytes() {
@@ -164,6 +201,9 @@ impl HostList {
             Take::Copy(at) => {
                 deferred.card_used = at + len;
                 deferred.card_copies.push((shadow.buffer.clone(), shadow.offset(address), at, len));
+                if !shadow.in_place() {
+                    deferred.card_copied.push(std::sync::Arc::clone(shadow));
+                }
                 deferred.card_seen.insert((address, len), at);
                 STATS[0].fetch_add(1, Ordering::Relaxed);
                 STATS[1].fetch_add(len, Ordering::Relaxed);
@@ -196,6 +236,13 @@ impl HostList {
         }
         let deferred = self.deferred();
         deferred.card_ring.clone().filter(|_| !deferred.card_copies.is_empty()).map(|ring| (ring, deferred.card_copies.clone()))
+    }
+
+    /// Whether a host copy the prelude copies from (mode 2) was declared
+    /// written on the card since: by a list recorded after this one, which
+    /// may be sent ahead of it. The prelude then waits as for mode 1.
+    pub(super) fn card_copied_written(&self) -> bool {
+        on() && self.deferred().card_copied.iter().any(|s| s.card_written())
     }
 
     /// Whether shaders of the list write title memory in place.
@@ -275,6 +322,21 @@ mod tests {
     #[test]
     fn same_range_is_viewed_again() {
         assert_eq!(take(64, 16, false, Some(256), 4, 1024, CAPS), Take::Seen(256));
+    }
+
+    #[test]
+    fn off_unless_asked_and_mode_two_takes_copies_over_the_bus() {
+        assert_eq!(parse_mode(None), 0);
+        assert_eq!(parse_mode(Some("0")), 0);
+        assert_eq!(parse_mode(Some(" 1 ")), 1);
+        assert_eq!(parse_mode(Some("2")), 2);
+        assert_eq!(parse_mode(Some("yes")), 0);
+        assert!(!eligible(0, true, || true));
+        assert!(eligible(1, true, || unreachable!()));
+        assert!(!eligible(1, false, || true));
+        assert!(eligible(2, false, || true));
+        assert!(!eligible(2, false, || false));
+        assert!(eligible(2, true, || unreachable!()));
     }
 
     #[test]

@@ -44,6 +44,111 @@ pub(crate) enum Kind {
     /// Inside one of those: from where a pipeline is bound to where the
     /// next one is, or the list ends ([`begin_named`]).
     Pipeline,
+    /// With [`times`] only: a list of ours, or a stretch of ours inside a
+    /// title's list, the totals above do not name ([`Own`]).
+    Own(Own),
+}
+
+/// What the layer's own lists and stretches timed with [`times`] are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Own {
+    /// The prelude ahead of a title's list (`Host::record_prelude`): depth
+    /// twins, texture uploads and detiles with `VICTORY_PRELUDE_UPLOADS`,
+    /// aliasing, the table copies. A list of its own on the drawing queue.
+    Prelude = 0,
+    /// DLSS's evaluation, inside the title's list that asks for it
+    /// (`crate::streamline`): counted in the title's lists too.
+    Dlss = 1,
+}
+
+const OWNS: usize = 2;
+const OWN_NAMES: [&str; OWNS] = [
+    "preludes ahead of the title's lists (lists of their own)",
+    "DLSS evaluation (inside the title's lists)",
+];
+
+/// The title's lists by what they bind, for [`times`]: a class each.
+const PASS_NAMES: [&str; 5] = [
+    "compute only",
+    "draws (vertex/pixel), no compute",
+    "mesh draws, no compute",
+    "compute and draws mixed",
+    "no pipeline (copies, clears, barriers)",
+];
+
+/// A title list's class in [`PASS_NAMES`] by the pipelines it binds.
+fn pass_class<'a>(names: impl IntoIterator<Item = &'a String>) -> usize {
+    let (mut compute, mut mesh, mut draw) = (false, false, false);
+    for n in names {
+        if n.contains("compute") {
+            compute = true;
+        }
+        if n.contains("mesh") || n.contains("amplification") {
+            mesh = true;
+        } else if n.contains("vertex") || n.contains("pixel") {
+            draw = true;
+        }
+    }
+    match (compute, mesh, draw) {
+        (false, false, false) => 4,
+        (true, false, false) => 0,
+        (false, false, true) => 1,
+        (false, true, _) => 2,
+        (true, _, _) => 3,
+    }
+}
+
+/// Whether the card's time is also kept by class of list for a report every
+/// 600 frames (`VICTORY_CARD_TIMES=1`; off by default): the layer's preludes
+/// and DLSS's evaluation timed too (two more queries and a resolve each), the
+/// title's lists by what they bind, and how much of the frame the card was
+/// busy at all (the union of every timed list on its clock); with it the
+/// windows of title memory asked for most and read over the bus
+/// (`crate::shadow::hot_windows_report`). The tool for the next run.
+pub(crate) fn times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_CARD_TIMES").is_some_and(|v| v == "1"))
+}
+
+/// The ticks the card was busy on intervals of its clock, counted once where
+/// they overlap, and the ticks from the first beginning to the last end.
+/// Sorts `spans`; an interval that does not end after it begins is left out.
+fn union_ticks(spans: &mut [(u64, u64)]) -> (u64, u64) {
+    spans.sort_unstable();
+    let (mut busy, mut open): (u64, Option<(u64, u64)>) = (0, None);
+    let mut range = (u64::MAX, 0);
+    for &(b, e) in spans.iter() {
+        if e <= b {
+            continue;
+        }
+        range = (range.0.min(b), range.1.max(e));
+        open = match open {
+            Some((ob, oe)) if b <= oe => Some((ob, oe.max(e))),
+            Some((ob, oe)) => {
+                busy += oe - ob;
+                Some((b, e))
+            }
+            None => Some((b, e)),
+        };
+    }
+    if let Some((ob, oe)) = open {
+        busy += oe - ob;
+    }
+    (busy, range.1.saturating_sub(range.0))
+}
+
+/// What [`times`] keeps between its reports.
+#[derive(Default)]
+struct Times {
+    /// By [`Own`]: microseconds and lists.
+    own: [(u64, u64); OWNS],
+    /// The title's lists by [`PASS_NAMES`]: microseconds and lists.
+    pass: [(u64, u64); 5],
+    /// The card's busy microseconds (the union), and the microseconds from
+    /// the first timed list to the last, of each read.
+    busy: u64,
+    spanned: u64,
+    frames: u64,
 }
 
 /// Since the last frame-rate line: microseconds and lists of ours that bring
@@ -109,6 +214,10 @@ struct Meter {
     by_pipeline: std::collections::HashMap<String, (u64, u64)>,
     /// Frames since the last table.
     frames: u64,
+    /// With [`times`]: a title list's class ([`pass_class`]) by place, until
+    /// the pair is read, and the totals since the last report.
+    classes: std::collections::HashMap<u32, u8>,
+    times: Times,
     /// What each place held when it was last read: a place the card has
     /// not written since (its list never ran) still holds that, and is
     /// not counted again.
@@ -178,6 +287,8 @@ fn make() -> Option<Meter> {
             by_name: Default::default(),
             by_pipeline: Default::default(),
             frames: 0,
+            classes: Default::default(),
+            times: Times::default(),
             seen: vec![(0, 0); PAIRS as usize],
         })
     }
@@ -208,7 +319,7 @@ pub(crate) fn line(frames: f64) {
 
 /// A list of `kind` begins here: the first timestamp of a pair.
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
-    if !on() {
+    if !on() || matches!(kind, Kind::Own(_)) && !times() {
         return Span::NONE;
     }
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
@@ -281,9 +392,13 @@ pub(crate) fn end_named(list: &ID3D12GraphicsCommandList, span: Span, names: &st
     }
     end(list, span);
     let name = name_of(names);
+    let class = times().then(|| pass_class(names) as u8);
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(m)) = meter.as_mut() {
         m.names.insert(span.0, name);
+        if let Some(class) = class {
+            m.classes.insert(span.0, class);
+        }
     }
 }
 
@@ -298,6 +413,47 @@ fn name_of(names: &std::collections::BTreeSet<String>) -> String {
         (Some(a), None) => format!("1 pipeline: {}", short(a)),
         (Some(a), Some(b)) => format!("{} pipelines: {} / {}", names.len(), short(a), short(b)),
     }
+}
+
+/// `VICTORY_CARD_TIMES`'s report of `t`, per frame of its frames.
+fn report(t: &Times) {
+    let frames = t.frames.max(1) as f64;
+    let ms = |us: u64| us as f64 / 1e3 / frames;
+    let [sync_us, _, check_us, _, _, _] = totals_since();
+    let titled: u64 = t.pass.iter().map(|p| p.0).sum();
+    tracing::info!(
+        "card times by class, ms per frame over {:.0} frames (VICTORY_CARD_TIMES; the card's clock, read a second late): \
+         busy {:.1} (the union of every timed list; {:.1} from the first timed list to the last of each read, the rest idle \
+         or untimed), title's lists {:.1}, preludes {:.1}, sends and rehash {:.1}, compares {:.1}; inside the title's lists \
+         DLSS {:.1}",
+        frames,
+        ms(t.busy),
+        ms(t.spanned),
+        ms(titled),
+        ms(t.own[Own::Prelude as usize].0),
+        ms(sync_us),
+        ms(check_us),
+        ms(t.own[Own::Dlss as usize].0),
+    );
+    for (i, name) in PASS_NAMES.iter().enumerate() {
+        let (us, n) = t.pass[i];
+        tracing::info!("  card times: title's lists, {name}: {:6.2} ms a frame in {:6.1} lists", ms(us), n as f64 / frames);
+    }
+    for (i, name) in OWN_NAMES.iter().enumerate() {
+        let (us, n) = t.own[i];
+        tracing::info!("  card times: {name}: {:6.2} ms a frame in {:6.1}", ms(us), n as f64 / frames);
+    }
+}
+
+/// [`TOTALS`] (sync, check, lists: microseconds and lists) since the last
+/// [`report`], whatever the frame-rate line took.
+fn totals_since() -> [u64; 6] {
+    static LAST: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+    let (now, _) = totals();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let out = std::array::from_fn(|i| now[i].saturating_sub(last[i]));
+    *last = now;
+    out
 }
 
 /// Microseconds between two timestamps of a clock of `frequency` ticks a
@@ -321,6 +477,10 @@ pub(crate) fn collect() {
         return;
     };
     let now = std::time::Instant::now();
+    let timing = times();
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    // The windows' report, once the meter's lock is let go.
+    let mut hot = None;
     while let Some(&(pair, kind, at, _)) = m.pending.front() {
         if now.duration_since(at) < AFTER {
             break;
@@ -336,6 +496,9 @@ pub(crate) fn collect() {
             continue;
         }
         let us = micros(begin, end, m.frequency);
+        if timing && !matches!(kind, Kind::Pipeline) && us > 0 {
+            spans.push((begin, end));
+        }
         match kind {
             Kind::Sync => {
                 TOTALS[0].fetch_add(us, Relaxed);
@@ -345,9 +508,19 @@ pub(crate) fn collect() {
                 TOTALS[2].fetch_add(us, Relaxed);
                 TOTALS[3].fetch_add(1, Relaxed);
             }
+            Kind::Own(own) => {
+                let e = &mut m.times.own[own as usize];
+                e.0 += us;
+                e.1 += 1;
+            }
             Kind::Lists => {
                 TOTALS[4].fetch_add(us, Relaxed);
                 TOTALS[5].fetch_add(1, Relaxed);
+                if let Some(class) = m.classes.remove(&pair) {
+                    let e = &mut m.times.pass[usize::from(class).min(4)];
+                    e.0 += us;
+                    e.1 += 1;
+                }
                 if let Some(name) = m.names.remove(&pair) {
                     let e = m.by_name.entry(name).or_insert((0, 0));
                     e.0 += 1;
@@ -365,6 +538,17 @@ pub(crate) fn collect() {
     }
     let upto = m.pending.front().map_or_else(crate::queue::presented, |&(.., present)| present);
     READ_UPTO.store(upto, Relaxed);
+    if timing {
+        let (busy, spanned) = union_ticks(&mut spans);
+        m.times.busy += micros(0, busy, m.frequency);
+        m.times.spanned += micros(0, spanned, m.frequency);
+        m.times.frames += 1;
+        if m.times.frames >= 600 {
+            let t = std::mem::take(&mut m.times);
+            report(&t);
+            hot = Some(t.frames as f64);
+        }
+    }
     m.frames += 1;
     if m.frames >= 256 {
         let frames = m.frames as f64;
@@ -403,6 +587,10 @@ pub(crate) fn collect() {
         }
         m.frames = 0;
     }
+    drop(meter);
+    if let Some(frames) = hot {
+        crate::shadow::hot_windows_report(frames);
+    }
 }
 
 #[cfg(test)]
@@ -418,6 +606,28 @@ mod tests {
         names.insert("mesh VS_A, pixel PS_B".to_string());
         names.insert("a".repeat(100));
         assert_eq!(name_of(&names), format!("3 pipelines: {} / compute CS_Blur", "a".repeat(60)));
+    }
+
+    #[test]
+    fn title_lists_are_classed_by_what_they_bind() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(pass_class(&set(&[])), 4);
+        assert_eq!(pass_class(&set(&["[compute 3b47]", "[compute 9146]"])), 0);
+        assert_eq!(pass_class(&set(&["[vertex 1d7b, pixel 2b4c]"])), 1);
+        assert_eq!(pass_class(&set(&["[mesh 090e, pixel 823f]", "[vertex 1d7b, pixel 2b4c]"])), 2);
+        assert_eq!(pass_class(&set(&["[compute 5c62]", "[mesh 04b9, pixel 1af4]"])), 3);
+        assert_eq!(pass_class(&set(&["[compute 5c62]", "[vertex 1d7b, pixel 2b4c]"])), 3);
+    }
+
+    #[test]
+    fn the_union_counts_overlaps_once() {
+        let mut none: Vec<(u64, u64)> = Vec::new();
+        assert_eq!(union_ticks(&mut none), (0, 0));
+        // Apart, touching, nested, overlapping; a pair never written (0 long) left out.
+        let mut spans = vec![(50, 60), (0, 10), (10, 20), (12, 15), (18, 30), (70, 70)];
+        assert_eq!(union_ticks(&mut spans), (40, 60));
+        let mut one = vec![(5, 9)];
+        assert_eq!(union_ticks(&mut one), (4, 4));
     }
 
     #[test]
