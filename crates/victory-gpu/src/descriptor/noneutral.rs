@@ -31,11 +31,28 @@
 //! `=2`: also there the tiny copy of the right texture is shown rather than
 //! another texture (only another view of the very texture is kept).
 //!
-//! Neither possible: the neutral texture, counted ([`Counters`]). A slot the
+//! (z) A zero copy ([`zero_view`], [`Way::Zero`]): where none of these is
+//!     possible, a texture of the view's format and dimension holding
+//!     zeros, what an empty target or memory not filled yet reads as.
+//!
+//! None possible: the neutral texture, counted ([`Counters`]). A slot the
 //! host lets go of (its memory unmapped for 3 s, another texture's memory,
 //! evicted) is not touched: the title does not read those.
 //!
-//! Every 600 frames a line says what was done (`textures meanwhile`).
+//! Only views of a texture the title fills, that a shader samples, are
+//! counted as texture slots ([`Class::Texture`]). Views the host cannot make
+//! for another reason ([`Class`]: the title's null views, ray-tracing
+//! structures without a host structure, multisampled views, targets) are
+//! counted apart, and with the switch on never show the neutral texture:
+//! a null view (the title's own null view, as the console reads it), or a
+//! zero copy (a target not rendered yet).
+//!
+//! A title slot whose stand-in stands is asked again at every look until
+//! its view is made: those looks are counted once, as `again`, and keep
+//! what the slot shows (a tiny copy is made again if its bytes changed).
+//!
+//! Every 600 frames a line says what was done (`textures meanwhile`); its
+//! first words are the verdict ([`verdict`]).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -75,8 +92,109 @@ pub(crate) enum Way {
     Tiny,
     /// (c) What the slot showed.
     Kept,
-    /// The neutral texture (or null): nothing else was possible.
+    /// (z) A zero copy of the view's format and dimension.
+    Zero,
+    /// A null view (reads zeros): the title's null views, and views the
+    /// host has no stand-in of their kind for.
+    Null,
+    /// The neutral texture: nothing else was possible.
     Neutral,
+}
+
+impl Way {
+    fn code(self) -> u64 {
+        self as u64
+    }
+
+    fn of_code(code: u64) -> Way {
+        [Way::Ready, Way::Upload, Way::Tiny, Way::Kept, Way::Zero, Way::Null, Way::Neutral]
+            .get(code as usize)
+            .copied()
+            .unwrap_or(Way::Neutral)
+    }
+}
+
+/// What a view the host could not make is ([`class`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// A view of a texture the title fills from its memory, that a shader
+    /// samples: the only kind that is counted as a texture slot and can
+    /// show the neutral texture.
+    Texture,
+    /// The title's null view (no resource, or no memory), or a view of no
+    /// texture dimension: the console reads zeros.
+    Null,
+    /// A ray-tracing structure's view while there is no host structure
+    /// (hardware ray tracing off): null.
+    Structure,
+    /// A multisampled view: no stand-in has samples; null.
+    Multisampled,
+    /// A texture the title renders to or writes (a target, depth or
+    /// unordered access texture): nothing of it is in title memory; an
+    /// empty target reads zeros.
+    Target,
+}
+
+pub(crate) const CLASSES: usize = 5;
+
+/// SRV dimensions that are no sampled texture.
+const UNKNOWN: u32 = 0;
+const BUFFER: u32 = 1;
+const TEXTURE2DMS: u32 = 6;
+const TEXTURE2DMS_ARRAY: u32 = 7;
+const STRUCTURE: u32 = 11;
+
+/// The class of a view from what is known of it: `null`, no resource (or
+/// no memory); `dimension`, the view's SRV dimension (none: the resource's
+/// own); `fills`, the title fills the texture from its memory.
+pub(crate) fn class_of(null: bool, dimension: Option<u32>, fills: bool) -> Class {
+    match dimension {
+        Some(STRUCTURE) => Class::Structure,
+        _ if null => Class::Null,
+        Some(UNKNOWN | BUFFER) => Class::Null,
+        Some(d) if d > STRUCTURE => Class::Null,
+        Some(TEXTURE2DMS | TEXTURE2DMS_ARRAY) => Class::Multisampled,
+        _ if !fills => Class::Target,
+        _ => Class::Texture,
+    }
+}
+
+/// [`class_of`] a texture view (`super::host::is_texture_view`).
+pub(crate) fn class(view: &View) -> Class {
+    match view {
+        View::Shader(r, desc) => {
+            let null = *r == 0;
+            class_of(null, desc.map(|d| d[1]), !null && crate::resource::title_fills(*r as crate::object::This))
+        }
+        View::Placed(false, resource, desc) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            class_of(address == 0, Some(desc[1]), crate::resource::placed_fills(resource))
+        }
+        _ => Class::Null,
+    }
+}
+
+/// Why the host could not make a texture view ([`Counters::unmade`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unmade {
+    /// The title's null view, or no texture dimension.
+    Null,
+    /// A ray-tracing structure's view, no host structure.
+    Structure,
+    /// A view of placed memory whose resource is not made.
+    PlacedNotMade,
+    /// No host copy: the host refused it or put it off (memory pressure).
+    Refused,
+    /// A host copy is there but the view is not one the host allows
+    /// (format, depth, flags).
+    NotAllowed,
+}
+
+const UNMADE: usize = 5;
+
+/// Counts why a texture view was not made.
+pub(crate) fn unmade(why: Unmade) {
+    COUNTS.unmade[why as usize].fetch_add(1, Relaxed);
 }
 
 /// What a slot showed before ([`decide`]).
@@ -105,8 +223,9 @@ pub(crate) struct Facts {
 }
 
 /// The decision ([`self`]): `tiny` makes the tiny copy and tells whether it
-/// could; called at most once, and only when (b) is what remains.
-pub(crate) fn decide(mode: u8, facts: Facts, tiny: impl FnOnce() -> bool) -> Way {
+/// could; called at most once, and only when (b) is what remains; `zero`
+/// the same of the zero copy, only when nothing but it remains.
+pub(crate) fn decide(mode: u8, facts: Facts, tiny: impl FnOnce() -> bool, zero: impl FnOnce() -> bool) -> Way {
     if facts.ready {
         return Way::Ready;
     }
@@ -133,6 +252,9 @@ pub(crate) fn decide(mode: u8, facts: Facts, tiny: impl FnOnce() -> bool) -> Way
     if matches!(facts.before, Before::Other { .. }) {
         return Way::Kept;
     }
+    if zero() {
+        return Way::Zero;
+    }
     Way::Neutral
 }
 
@@ -156,13 +278,18 @@ pub(crate) enum Site {
 
 const SITES: usize = 5;
 
-/// Counters since the start, by [`Site`] where they have one.
+/// Counters since the start, by [`Site`] where they have one. The texture
+/// ones count [`Class::Texture`] views alone, each slot write once: looks at
+/// a title slot whose stand-in stands go to `again`.
 pub(crate) struct Counters {
     pub(crate) written: [AtomicU64; SITES],
     pub(crate) ready: [AtomicU64; SITES],
     pub(crate) upload: AtomicU64,
     pub(crate) tiny: [AtomicU64; SITES],
     pub(crate) kept: [AtomicU64; SITES],
+    pub(crate) zero: [AtomicU64; SITES],
+    /// Texture views shown null: no stand-in of their kind.
+    pub(crate) null: AtomicU64,
     pub(crate) neutral: [AtomicU64; SITES],
     /// Neutral in a table slot the draw declares: read by a draw for sure.
     pub(crate) neutral_read: AtomicU64,
@@ -172,11 +299,27 @@ pub(crate) struct Counters {
     /// ... not marked; the marks could not say (off, or no readback).
     pub(crate) neutral_unmarked: AtomicU64,
     pub(crate) neutral_unknown: AtomicU64,
-    /// Tiny copies made, found in [`CACHE`], and why one could not be made
-    /// ([`NoTiny`]).
+    /// Looks at a title slot whose stand-in stood: not counted again.
+    pub(crate) again: AtomicU64,
+    /// Of them, the tiny copy made again (its bytes changed).
+    pub(crate) again_tiny: AtomicU64,
+    /// Views of the other classes ([`Class`], `[0]` unused): written, and
+    /// shown null, a zero copy, the neutral texture.
+    pub(crate) other: [AtomicU64; CLASSES],
+    pub(crate) other_null: AtomicU64,
+    pub(crate) other_zero: AtomicU64,
+    pub(crate) other_neutral: AtomicU64,
+    /// Why texture views were not made ([`Unmade`]).
+    pub(crate) unmade: [AtomicU64; UNMADE],
+    /// Tiny copies made, found in [`CACHE`] (of them, without reading: one
+    /// checked this frame), of all-zero memory, and why one could not be
+    /// made ([`NoTiny`]); zero copies of texture views by that why.
     pub(crate) tiny_made: AtomicU64,
     pub(crate) tiny_cached: AtomicU64,
+    pub(crate) tiny_fresh: AtomicU64,
+    pub(crate) tiny_zeros: AtomicU64,
     pub(crate) no_tiny: [AtomicU64; NO_TINY],
+    pub(crate) zero_why: [AtomicU64; NO_TINY],
     /// Nanoseconds spent on (a) and (b).
     pub(crate) upload_ns: AtomicU64,
     pub(crate) tiny_ns: AtomicU64,
@@ -189,31 +332,73 @@ pub(crate) static COUNTS: Counters = Counters {
     upload: AtomicU64::new(0),
     tiny: [const { AtomicU64::new(0) }; SITES],
     kept: [const { AtomicU64::new(0) }; SITES],
+    zero: [const { AtomicU64::new(0) }; SITES],
+    null: AtomicU64::new(0),
     neutral: [const { AtomicU64::new(0) }; SITES],
     neutral_read: AtomicU64::new(0),
     neutral_marked: AtomicU64::new(0),
     neutral_unmarked: AtomicU64::new(0),
     neutral_unknown: AtomicU64::new(0),
+    again: AtomicU64::new(0),
+    again_tiny: AtomicU64::new(0),
+    other: [const { AtomicU64::new(0) }; CLASSES],
+    other_null: AtomicU64::new(0),
+    other_zero: AtomicU64::new(0),
+    other_neutral: AtomicU64::new(0),
+    unmade: [const { AtomicU64::new(0) }; UNMADE],
     tiny_made: AtomicU64::new(0),
     tiny_cached: AtomicU64::new(0),
+    tiny_fresh: AtomicU64::new(0),
+    tiny_zeros: AtomicU64::new(0),
     no_tiny: [const { AtomicU64::new(0) }; NO_TINY],
+    zero_why: [const { AtomicU64::new(0) }; NO_TINY],
     upload_ns: AtomicU64::new(0),
     tiny_ns: AtomicU64::new(0),
     tiny_most_ns: AtomicU64::new(0),
 };
 
-/// Counts a slot written at `site` and what it showed (`way`). `index`: a
-/// title slot's, watched for the marks when it shows the neutral texture;
-/// `read`: a table slot the draw declares.
-pub(crate) fn count(site: Site, way: Way, index: Option<u32>, read: bool) {
+/// When counting began (for the rate of tiny copies made).
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Counts a slot written at `site` with a view of `class` and what it
+/// showed (`way`). `index`: a title slot's, watched for the marks when it
+/// shows the neutral texture; `read`: a table slot the draw declares.
+pub(crate) fn count(site: Site, class: Class, way: Way, index: Option<u32>, read: bool) {
+    START.get_or_init(std::time::Instant::now);
     let s = site as usize;
     let c = &COUNTS;
+    if class != Class::Texture {
+        // (Made, or kept: nothing stood in for it; a target made is no
+        // texture slot.)
+        if matches!(way, Way::Ready | Way::Upload | Way::Kept) {
+            return;
+        }
+        c.other[class as usize].fetch_add(1, Relaxed);
+        match way {
+            Way::Null => c.other_null.fetch_add(1, Relaxed),
+            Way::Zero => c.other_zero.fetch_add(1, Relaxed),
+            Way::Neutral => {
+                if read {
+                    c.neutral_read.fetch_add(1, Relaxed);
+                }
+                if let Some(index) = index {
+                    watch(index);
+                }
+                c.other_neutral.fetch_add(1, Relaxed)
+            }
+            // (Made, or kept: nothing stood in for it.)
+            _ => 0,
+        };
+        return;
+    }
     c.written[s].fetch_add(1, Relaxed);
     match way {
         Way::Ready => c.ready[s].fetch_add(1, Relaxed),
         Way::Upload => c.upload.fetch_add(1, Relaxed),
         Way::Tiny => c.tiny[s].fetch_add(1, Relaxed),
         Way::Kept => c.kept[s].fetch_add(1, Relaxed),
+        Way::Zero => c.zero[s].fetch_add(1, Relaxed),
+        Way::Null => c.null.fetch_add(1, Relaxed),
         Way::Neutral => {
             if read {
                 c.neutral_read.fetch_add(1, Relaxed);
@@ -224,6 +409,27 @@ pub(crate) fn count(site: Site, way: Way, index: Option<u32>, read: bool) {
             c.neutral[s].fetch_add(1, Relaxed)
         }
     };
+}
+
+/// A title slot's stand-in, as `super::host::HostHeap` notes it to know a
+/// look at the slot again (the record `key` it stands for, what the slot
+/// holds and how it came to: [`Way`]).
+pub(crate) fn stand_word(raw: usize, way: Way) -> u64 {
+    // (A resource's address is 8-aligned: the way goes in its low bits.)
+    (raw as u64 & !7) | way.code()
+}
+
+/// The [`Way`] a [`stand_word`] holds, if it is of `raw`.
+pub(crate) fn stand_way(word: u64, raw: usize) -> Option<Way> {
+    (word != 0 && word & !7 == raw as u64 & !7).then(|| Way::of_code(word & 7))
+}
+
+/// What a look at a title slot whose stand-in `was` stands does: whether to
+/// make the stand-in again (a tiny copy whose bytes may have changed, or one
+/// of the stand-ins short of the right texture).
+pub(crate) fn again(was: Way) -> bool {
+    COUNTS.again.fetch_add(1, Relaxed);
+    matches!(was, Way::Tiny | Way::Zero | Way::Neutral | Way::Null)
 }
 
 /// Title slots given the neutral texture as the host let their texture go
@@ -302,33 +508,62 @@ fn sum(a: &[AtomicU64]) -> u64 {
     a.iter().map(|n| n.load(Relaxed)).sum()
 }
 
+/// The line's first words: `read` slots that showed the neutral texture
+/// where a draw read them (declared by its table, or marked by a shader),
+/// `unchecked` title slots that showed it where the marks could not say.
+pub(crate) fn verdict(read: u64, unchecked: u64) -> String {
+    match (read, unchecked) {
+        (0, 0) => "CLEAN".to_owned(),
+        (0, n) => format!("UNCHECKED: {n} title slots showed the stand-in, the marks could not say if a draw read them (VICTORY_SAMPLED_MARKS=1 tells)"),
+        (n, _) => format!("{n} slots showed the stand-in where a draw read them"),
+    }
+}
+
 fn report() {
     let c = &COUNTS;
     let each = |a: &[AtomicU64; SITES]| a.each_ref().map(|n| n.load(Relaxed));
-    let no = c.no_tiny.each_ref().map(|n| n.load(Relaxed));
-    let tiny = sum(&c.tiny);
+    let read = c.neutral_read.load(Relaxed) + c.neutral_marked.load(Relaxed);
+    // Watched slots not asked yet are not unchecked: asked at the next one.
+    let unchecked = c.neutral_unknown.load(Relaxed);
+    let minutes = START.get().map_or(0.0, |s| s.elapsed().as_secs_f64() / 60.0).max(1.0 / 60.0);
+    let made = c.tiny_made.load(Relaxed);
     tracing::info!(
-        "textures meanwhile (VICTORY_NO_NEUTRAL={}), since the start: texture slots written {} ({:?} by site: later, at once, shown after, new later, table), ready at once {}, (a) made after their upload in the reading draw's list {}, (b) tiny copies of the right texture {} ({:?}; {} made, {} found made), (c) kept what they showed {} ({:?}); neutral shown {} ({:?}; of title slots, what they showed: {:?} nothing, the neutral texture already, a texture not of a record, another dimension or a buffer, another texture), neutral shown and read by a draw {} (declared by its table) + {} (marked by a shader since, at most; {} not marked, {} the marks could not say); neutral as their texture was let go {} (not read); no tiny copy: {:?} (not a texture, dimension, layout, XOR, format, slices, too big, unmapped, zeros, not made); time: (a) {:.1} ms, (b) {:.1} ms, the longest (b) {} us",
+        "textures meanwhile (VICTORY_NO_NEUTRAL={}), since the start: {}; texture slots (a texture the title fills, sampled) written {} ({:?} by site: later, at once, shown after, new later, table), ready at once {}, (a) made after their upload in the reading draw's list {}, (b) tiny copies of the right texture {} ({:?}; {} made, {} found made, {} of them checked this frame already; {} of all-zero memory), (c) kept what they showed {} ({:?}), (z) zero copies {} ({:?}; the right one unreadable: {:?}), null {}; neutral shown {} ({:?}; of title slots, what they showed: {:?} nothing, the neutral texture already, a texture not of a record, another dimension or a buffer, another texture), neutral shown and read by a draw {} (declared by its table) + {} (marked by a shader since, at most; {} not marked, {} the marks could not say); looks again at a slot whose stand-in stood {} (not counted above; {} tiny copies made again); neutral as their texture was let go {} (not read); not textures to sample, their own: written {:?} (-, the title's null views, ray-tracing structures without a host structure, multisampled, targets), shown null {}, a zero copy {}, neutral {}; why the host made no view: {:?} (null, structure, placed texture not made, host refused or put off, view the host does not allow); no tiny copy: {:?} (not a texture, dimension, layout, XOR, format, slices, too big, unmapped, zeros, not made); cost: tiny copies made {:.0} a minute, (a) {:.1} ms, (b) {:.1} ms, the longest (b) {} us",
         mode(),
+        verdict(read, unchecked),
         sum(&c.written),
         each(&c.written),
         sum(&c.ready),
         c.upload.load(Relaxed),
-        tiny,
+        sum(&c.tiny),
         each(&c.tiny),
-        c.tiny_made.load(Relaxed),
+        made,
         c.tiny_cached.load(Relaxed),
+        c.tiny_fresh.load(Relaxed),
+        c.tiny_zeros.load(Relaxed),
         sum(&c.kept),
         each(&c.kept),
+        sum(&c.zero),
+        each(&c.zero),
+        c.zero_why.each_ref().map(|n| n.load(Relaxed)),
+        c.null.load(Relaxed),
         sum(&c.neutral),
         each(&c.neutral),
         SHOWED.each_ref().map(|n| n.load(Relaxed)),
         c.neutral_read.load(Relaxed),
         c.neutral_marked.load(Relaxed),
         c.neutral_unmarked.load(Relaxed),
-        c.neutral_unknown.load(Relaxed),
+        unchecked,
+        c.again.load(Relaxed),
+        c.again_tiny.load(Relaxed),
         LET_GO.load(Relaxed),
-        no,
+        c.other.each_ref().map(|n| n.load(Relaxed)),
+        c.other_null.load(Relaxed),
+        c.other_zero.load(Relaxed),
+        c.other_neutral.load(Relaxed),
+        c.unmade.each_ref().map(|n| n.load(Relaxed)),
+        c.no_tiny.each_ref().map(|n| n.load(Relaxed)),
+        made as f64 / minutes,
         c.upload_ns.load(Relaxed) as f64 / 1e6,
         c.tiny_ns.load(Relaxed) as f64 / 1e6,
         c.tiny_most_ns.load(Relaxed) / 1000,
@@ -346,6 +581,9 @@ pub(crate) enum NoTiny {
     Slices,
     TooBig,
     Unmapped,
+    /// (No longer: all-zero memory is what the texture holds, its tiny
+    /// copy is made. Kept for the line's columns.)
+    #[allow(dead_code)]
     Zeros,
     NotMade,
 }
@@ -355,22 +593,35 @@ const NO_TINY: usize = 10;
 /// The largest side of a tiny copy, in texels.
 pub(crate) const TINY_TEXELS: u32 = 16;
 /// The most array slices (cube faces) a tiny copy has.
-pub(crate) const MOST_SLICES: u32 = 18;
-/// The most title memory read for one: a single 2D texture reads only the
-/// start of its memory (its smallest levels lie there), an array all of it.
+pub(crate) const MOST_SLICES: u32 = 256;
+/// The most title memory read at once for one: a single 2D texture reads
+/// only the start of its memory (its smallest levels lie there), an array
+/// all of it; else ([`gather`]) the span a slice's level lies in.
 const MOST_READ: u64 = 1 << 20;
+/// The most title memory [`gather`] reads for one tiny copy.
+const MOST_GATHER: u64 = 4 << 20;
 
 /// The level of a `width` x `height` texture of `mips` levels a tiny copy is
 /// made of: the largest whose sides are at most [`TINY_TEXELS`], else the
 /// last.
+#[cfg(test)]
 pub(crate) fn tiny_level(width: u32, height: u32, mips: u32) -> u32 {
+    tiny_level_of(width, height, 1, mips)
+}
+
+/// The tiny level (as `tiny_level`) of a texture `depth` deep (3D; else 1).
+pub(crate) fn tiny_level_of(width: u32, height: u32, depth: u32, mips: u32) -> u32 {
     let last = mips.max(1) - 1;
-    (0..=last).find(|&l| (width >> l).max(1) <= TINY_TEXELS && (height >> l).max(1) <= TINY_TEXELS).unwrap_or(last)
+    let fits = |l: u32| [width, height, depth].iter().all(|&s| (s >> l).max(1) <= TINY_TEXELS);
+    (0..=last).find(|&l| fits(l)).unwrap_or(last)
 }
 
 /// SRV dimensions (the title's view words' second word).
+const TEXTURE1D: u32 = 2;
+const TEXTURE1D_ARRAY: u32 = 3;
 const TEXTURE2D: u32 = 4;
 const TEXTURE2D_ARRAY: u32 = 5;
+const TEXTURE3D: u32 = 8;
 const TEXTURECUBE: u32 = 9;
 const TEXTURECUBE_ARRAY: u32 = 10;
 
@@ -395,10 +646,82 @@ pub(crate) fn tiny_slices(dimension: u32, first: u32, count: u32, slices: u32) -
     Ok((first, count))
 }
 
+/// Level `level` of slices `first..first + count` of a texture in `layout`
+/// (3D: its depth slices, `first` 0), element by element through
+/// [`victory_formats::texture::Layout::offset`]: any layout it addresses (the
+/// XOR modes, arrays too large to read whole, 3D). `read(offset, bytes)`
+/// fills `bytes` from the texture's memory at `offset`, false if it cannot
+/// (memory not mapped). Linear rows of the level's elements, a slice after
+/// the other.
+pub(crate) fn gather(
+    layout: &victory_formats::texture::Layout,
+    level: u32,
+    first: u32,
+    count: u32,
+    mut read: impl FnMut(u64, &mut [u8]) -> bool,
+) -> Result<Vec<u8>, NoTiny> {
+    let m = *layout.mips.get(level as usize).ok_or(NoTiny::Layout)?;
+    let eb = layout.desc.element_bytes as usize;
+    let elements = m.width as usize * m.height as usize;
+    let plane = elements * eb;
+    let mut out = vec![0u8; plane * count as usize];
+    let mut offsets = Vec::with_capacity(elements);
+    let mut span = Vec::new();
+    let mut total = 0u64;
+    for s in 0..count {
+        offsets.clear();
+        for y in 0..m.height {
+            for x in 0..m.width {
+                let at = layout.offset(level, x, y, first + s).map_err(|e| match e {
+                    victory_formats::texture::Error::Unsupported => NoTiny::Xor,
+                    _ => NoTiny::Layout,
+                })?;
+                offsets.push(at);
+            }
+        }
+        let lo = offsets.iter().copied().min().ok_or(NoTiny::Layout)?;
+        let hi = offsets.iter().copied().max().ok_or(NoTiny::Layout)? + eb as u64;
+        total += hi - lo;
+        if hi - lo > MOST_READ || total > MOST_GATHER {
+            return Err(NoTiny::TooBig);
+        }
+        span.clear();
+        span.resize((hi - lo) as usize, 0);
+        if !read(lo, &mut span) {
+            return Err(NoTiny::Unmapped);
+        }
+        let out = &mut out[s as usize * plane..(s as usize + 1) * plane];
+        for (i, &at) in offsets.iter().enumerate() {
+            let at = (at - lo) as usize;
+            out[i * eb..(i + 1) * eb].copy_from_slice(&span[at..at + eb]);
+        }
+    }
+    Ok(out)
+}
+
+/// The texture a texture view is of and the view's words (a view without
+/// a description: the resource's own, `crate::resource::own_view_words`).
+fn view_words(view: &View) -> Result<(crate::object::This, [u32; 10]), NoTiny> {
+    match view {
+        View::Shader(r, Some(words)) if *r != 0 => Ok((*r as crate::object::This, *words)),
+        View::Shader(r, None) if *r != 0 => {
+            let this = *r as crate::object::This;
+            Ok((this, crate::resource::own_view_words(this).ok_or(NoTiny::NotTexture)?))
+        }
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let this = crate::resource::texture_at(address, resource).ok_or(NoTiny::NotTexture)?;
+            Ok((this, desc[..10].try_into().map_err(|_| NoTiny::NotTexture)?))
+        }
+        _ => Err(NoTiny::NotTexture),
+    }
+}
+
 /// A tiny copy made, by what it was made of: the title memory and its
-/// description, the view's format and slices; and the digest of its bytes.
+/// description, the view's format and slices; the digest of its bytes and
+/// the frame they were last read in.
 type Key = (u64, [u32; 4], u32, u32, u32);
-static CACHE: Mutex<Option<std::collections::HashMap<Key, (ID3D12Resource, u64)>>> = Mutex::new(None);
+static CACHE: Mutex<Option<std::collections::HashMap<Key, (ID3D12Resource, u64, u64)>>> = Mutex::new(None);
 static CACHE_ORDER: Mutex<std::collections::VecDeque<Key>> = Mutex::new(std::collections::VecDeque::new());
 const CACHE_MOST: usize = 512;
 
@@ -417,30 +740,21 @@ pub(crate) fn tiny_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<
 }
 
 fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resource, NoTiny> {
-    let (this, words) = match view {
-        View::Shader(r, Some(words)) => (*r as crate::object::This, *words),
-        View::Placed(false, resource, desc) if resource[0] != 1 => {
-            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            let this = crate::resource::texture_at(address, resource).ok_or(NoTiny::NotTexture)?;
-            (this, desc[..10].try_into().map_err(|_| NoTiny::NotTexture)?)
-        }
-        _ => return Err(NoTiny::NotTexture),
-    };
+    use victory_formats::texture::Dimension;
+    let (this, words) = view_words(view)?;
     let dimension = words[1];
-    if !matches!(dimension, TEXTURE2D | TEXTURE2D_ARRAY | TEXTURECUBE | TEXTURECUBE_ARRAY) {
+    let volume = dimension == TEXTURE3D;
+    if !volume && !matches!(dimension, TEXTURE2D | TEXTURE2D_ARRAY | TEXTURECUBE | TEXTURECUBE_ARRAY) {
         return Err(NoTiny::Dimension);
     }
-    let (memory, desc) = crate::resource::texture_memory(this).ok_or(NoTiny::NotTexture)?;
-    let texture = crate::resource::texture_layout(&desc).ok_or(NoTiny::Layout)?;
-    let [plane] = texture.planes.as_slice() else {
+    let (layout, memory, _) = crate::resource::title_texture(this).ok_or(NoTiny::Layout)?;
+    let want = if volume { Dimension::Tex3d } else { Dimension::Tex2d };
+    if layout.desc.samples != 1 || layout.desc.dimension != want {
         return Err(NoTiny::Layout);
-    };
-    let layout = &plane.layout;
-    if layout.desc.swizzle.xor() {
-        return Err(NoTiny::Xor);
     }
-    if layout.desc.samples != 1 || layout.thick || layout.desc.dimension != victory_formats::texture::Dimension::Tex2d {
-        return Err(NoTiny::Layout);
+    let xor = layout.desc.swizzle.xor();
+    if !layout.addressable() {
+        return Err(if xor { NoTiny::Xor } else { NoTiny::Layout });
     }
     let format = crate::resource::pc_format(words[0]);
     let element = (u64::from(layout.desc.element_bytes), u64::from(layout.desc.block));
@@ -450,36 +764,62 @@ fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resou
     if crate::resource::DEPTH_FORMATS.iter().any(|&(typed, _)| typed == format) {
         return Err(NoTiny::Format);
     }
+    let depth = if volume { layout.desc.depth } else { 1 };
+    let level = tiny_level_of(layout.desc.width, layout.desc.height, depth, layout.desc.mips);
+    let m = *layout.mips.get(level as usize).ok_or(NoTiny::Layout)?;
     // The view's slices: words 4.. after format, dimension, mapping, pad:
     // a 2D array's most detailed mip, mips, first slice, size; a cube
-    // array's most detailed mip, mips, first face, cubes.
-    let (first, count) = tiny_slices(dimension, words[6], words[7], layout.slices)?;
-    let level = tiny_level(layout.desc.width, layout.desc.height, layout.desc.mips);
-    let m = *layout.mips.get(level as usize).ok_or(NoTiny::Layout)?;
-    let read = if layout.slices == 1 { layout.bytes_from(level) } else { layout.size };
-    if read > MOST_READ {
-        return Err(NoTiny::TooBig);
-    }
-    let read = read as usize;
-    if crate::texture::mapped_bytes(memory, read) < read as u64 {
-        return Err(NoTiny::Unmapped);
-    }
-    let mut tiled = vec![0u8; read];
-    if !crate::host::read_into(memory, &mut tiled) {
-        return Err(NoTiny::Unmapped);
+    // array's most detailed mip, mips, first face, cubes. 3D: the level's
+    // depth slices.
+    let (first, count) = if volume { (0, m.depth) } else { tiny_slices(dimension, words[6], words[7], layout.slices)? };
+    let key: Key = (memory as u64, [layout.desc.width, layout.desc.height, layout.desc.mips, layout.slices], format, first, count);
+    let width = m.width * layout.desc.block;
+    let height = m.height * layout.desc.block;
+    let srv = tiny_srv(dimension, format, words[2], count);
+    let host = crate::host::host().ok_or(NoTiny::NotMade)?;
+    let frame = crate::frame::current();
+    // Read already this frame (each draw's table copy asks again): as it was.
+    let fresh = {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.as_ref().and_then(|c| c.get(&key)).filter(|(_, _, f)| *f == frame).map(|(t, _, _)| t.clone())
+    };
+    if let Some(tiny) = fresh {
+        COUNTS.tiny_cached.fetch_add(1, Relaxed);
+        COUNTS.tiny_fresh.fetch_add(1, Relaxed);
+        // SAFETY: a slot of our heap, a live texture of the view's format
+        // and dimension.
+        unsafe { host.device.CreateShaderResourceView(&tiny, Some(&srv), at) };
+        return Ok(tiny);
     }
     let eb = layout.desc.element_bytes as usize;
     let row = m.width as usize * eb;
     let plane = row * m.height as usize;
-    let mut linear = vec![0u8; plane * count as usize];
-    for s in 0..count {
-        let out = &mut linear[s as usize * plane..(s as usize + 1) * plane];
-        layout.detile(&tiled, level, first + s, out, row, plane).map_err(|_| NoTiny::Layout)?;
-    }
-    drop(tiled);
+    let whole = if layout.slices == 1 { layout.bytes_from(level) } else { layout.size };
+    let linear = if !xor && !volume && !layout.thick && whole <= MOST_READ {
+        let read = whole as usize;
+        if crate::texture::mapped_bytes(memory as *const u8, read) < read as u64 {
+            return Err(NoTiny::Unmapped);
+        }
+        let mut tiled = vec![0u8; read];
+        if !crate::host::read_into(memory as *const u8, &mut tiled) {
+            return Err(NoTiny::Unmapped);
+        }
+        let mut linear = vec![0u8; plane * count as usize];
+        for s in 0..count {
+            let out = &mut linear[s as usize * plane..(s as usize + 1) * plane];
+            layout.detile(&tiled, level, first + s, out, row, plane).map_err(|_| NoTiny::Layout)?;
+        }
+        linear
+    } else {
+        gather(&layout, level, first, count, |offset, bytes| {
+            let at = (memory as *const u8).wrapping_add(offset as usize);
+            crate::texture::mapped_bytes(at, bytes.len()) >= bytes.len() as u64 && crate::host::read_into(at, bytes)
+        })?
+    };
     if linear.iter().all(|&b| b == 0) {
-        // Not streamed in yet: black would pop as gray does.
-        return Err(NoTiny::Zeros);
+        // Not streamed in yet, or black: zeros are what the texture holds
+        // now, and what the console reads.
+        COUNTS.tiny_zeros.fetch_add(1, Relaxed);
     }
     let digest = {
         use std::hash::{Hash, Hasher};
@@ -487,14 +827,12 @@ fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resou
         linear.hash(&mut h);
         h.finish()
     };
-    let key: Key = (memory as u64, [layout.desc.width, layout.desc.height, layout.desc.mips, layout.slices], format, first, count);
-    let width = m.width * layout.desc.block;
-    let height = m.height * layout.desc.block;
-    let srv = tiny_srv(dimension, format, words[2], count);
-    let host = crate::host::host().ok_or(NoTiny::NotMade)?;
     let cached = {
-        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache.as_ref().and_then(|c| c.get(&key)).filter(|(_, d)| *d == digest).map(|(t, _)| t.clone())
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.as_mut().and_then(|c| c.get_mut(&key)).filter(|(_, d, _)| *d == digest).map(|entry| {
+            entry.2 = frame;
+            entry.0.clone()
+        })
     };
     let tiny = match cached {
         Some(t) => {
@@ -502,11 +840,12 @@ fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resou
             t
         }
         None => {
-            let t = cpu_texture(&host.device, width, height, count, format, &linear, row, plane).ok_or(NoTiny::NotMade)?;
+            let shape = if volume { Shape::Volume } else { Shape::Flat };
+            let t = cpu_texture(&host.device, shape, width, height, count, format, &linear, row, plane).ok_or(NoTiny::NotMade)?;
             COUNTS.tiny_made.fetch_add(1, Relaxed);
             let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
             let cache = cache.get_or_insert_with(Default::default);
-            if cache.insert(key, (t.clone(), digest)).is_none() {
+            if cache.insert(key, (t.clone(), digest, frame)).is_none() {
                 let mut order = CACHE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 order.push_back(key);
                 while order.len() > CACHE_MOST {
@@ -525,10 +864,82 @@ fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resou
     Ok(tiny)
 }
 
+/// Zero copies made, by format and view dimension ([`zero_view`]).
+static ZEROS: Mutex<Option<std::collections::HashMap<(u32, u32), ID3D12Resource>>> = Mutex::new(None);
+
+/// The shape and slices of the zero copy for a view of `dimension`; `None`:
+/// none (no texture dimension, multisampled).
+pub(crate) fn zero_shape(dimension: u32) -> Option<(Shape, u32)> {
+    Some(match dimension {
+        TEXTURE1D | TEXTURE1D_ARRAY => (Shape::Line, 1),
+        TEXTURE2D | TEXTURE2D_ARRAY => (Shape::Flat, 1),
+        TEXTURECUBE | TEXTURECUBE_ARRAY => (Shape::Flat, 6),
+        TEXTURE3D => (Shape::Volume, 1),
+        _ => return None,
+    })
+}
+
+/// (z) A texture of the format and dimension of `view` holding zeros, its
+/// view written at `at`: what an empty target, or memory not filled yet,
+/// reads as (an array reads slice 0 for every slice: an index past the end
+/// is clamped). One a side (a block of a compressed format). `None` where
+/// there is none (no texture dimension, a format the host has no texture
+/// of).
+pub(crate) fn zero_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let words = match view {
+        View::Shader(_, Some(words)) => *words,
+        View::Shader(r, None) if *r != 0 => crate::resource::own_view_words(*r as crate::object::This)?,
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[..10].try_into().ok()?,
+        _ => return None,
+    };
+    let dimension = words[1];
+    let (shape, count) = zero_shape(dimension)?;
+    let format = crate::resource::pc_format(words[0]);
+    let (bytes, block) = crate::resource::element(format)?;
+    if format == 0 || crate::resource::DEPTH_FORMATS.iter().any(|&(typed, _)| typed == format) {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let made = {
+        let zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
+        zeros.as_ref().and_then(|z| z.get(&(format, dimension))).cloned()
+    };
+    let zero = match made {
+        Some(z) => z,
+        None => {
+            let side = block as u32;
+            let height = if shape == Shape::Line { 1 } else { side };
+            let row = bytes as usize;
+            let linear = vec![0u8; row * count as usize];
+            // A view of a typeless family's member: the texture of the family.
+            let own = crate::resource::family(format);
+            let z = cpu_texture(&host.device, shape, side, height, count, own, &linear, row, row)
+                .or_else(|| cpu_texture(&host.device, shape, side, height, count, format, &linear, row, row))?;
+            let mut zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
+            zeros.get_or_insert_with(Default::default).entry((format, dimension)).or_insert(z).clone()
+        }
+    };
+    let srv = tiny_srv(dimension, format, words[2], count);
+    // SAFETY: a slot of our heap, a live texture of the view's dimension
+    // and of the view format's family.
+    unsafe { host.device.CreateShaderResourceView(&zero, Some(&srv), at) };
+    Some(zero)
+}
+
 /// The view of a tiny copy of `count` slices for a title view of
 /// `dimension`, `format` and component `mapping`.
 pub(crate) fn tiny_srv(dimension: u32, format: u32, mapping: u32, count: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let (view_dimension, anonymous) = match dimension {
+        TEXTURE1D => (
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() } },
+        ),
+        TEXTURE1D_ARRAY => (
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV { MipLevels: 1, ArraySize: count, ..Default::default() },
+            },
+        ),
         TEXTURE2D => (
             D3D12_SRV_DIMENSION_TEXTURE2D,
             D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
@@ -538,6 +949,10 @@ pub(crate) fn tiny_srv(dimension: u32, format: u32, mapping: u32, count: u32) ->
             D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: count, ..Default::default() },
             },
+        ),
+        TEXTURE3D => (
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } },
         ),
         TEXTURECUBE => (
             D3D12_SRV_DIMENSION_TEXTURECUBE,
@@ -558,13 +973,25 @@ pub(crate) fn tiny_srv(dimension: u32, format: u32, mapping: u32, count: u32) ->
     }
 }
 
-/// A one-level texture of `count` slices in memory the CPU writes (a custom
-/// heap: write-combined pages in the PC's memory), filled with `linear`
-/// (`row` bytes a row of elements, `plane` a slice) before this returns:
-/// nothing on the card has to run before a shader reads it.
+/// What a texture the CPU writes is ([`cpu_texture`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shape {
+    /// 2D, `count` array slices.
+    Flat,
+    /// 3D, `count` deep.
+    Volume,
+    /// 1D, `count` array slices (`height` 1).
+    Line,
+}
+
+/// A one-level texture of `shape` and `count` slices in memory the CPU
+/// writes (a custom heap: write-combined pages in the PC's memory), filled
+/// with `linear` (`row` bytes a row of elements, `plane` a slice) before
+/// this returns: nothing on the card has to run before a shader reads it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cpu_texture(
     device: &ID3D12Device,
+    shape: Shape,
     width: u32,
     height: u32,
     count: u32,
@@ -579,10 +1006,15 @@ pub(crate) fn cpu_texture(
         MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
         ..Default::default()
     };
+    let (dimension, height) = match shape {
+        Shape::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, height.max(1)),
+        Shape::Volume => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, height.max(1)),
+        Shape::Line => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
+    };
     let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Dimension: dimension,
         Width: u64::from(width.max(1)),
-        Height: height.max(1),
+        Height: height,
         DepthOrArraySize: u16::try_from(count.max(1)).ok()?,
         MipLevels: 1,
         Format: DXGI_FORMAT(format as i32),
@@ -600,8 +1032,10 @@ pub(crate) fn cpu_texture(
         }
         let made = made?;
         let none = D3D12_RANGE { Begin: 0, End: 0 };
-        for s in 0..count {
-            let bytes = linear.get(s as usize * plane..(s as usize + 1) * plane)?;
+        // A 3D texture is one subresource, its depth slices `plane` apart.
+        let (subresources, each) = if shape == Shape::Volume { (1, plane * count as usize) } else { (count, plane) };
+        for s in 0..subresources {
+            let bytes = linear.get(s as usize * each..(s as usize + 1) * each)?;
             made.Map(s, Some(&none), None).ok()?;
             let written = made.WriteToSubresource(s, None, bytes.as_ptr().cast(), row as u32, plane as u32);
             made.Unmap(s, None);
@@ -681,12 +1115,12 @@ mod tests {
     /// and no tiny copy is asked for.
     #[test]
     fn off_nothing_changes() {
-        let never = || -> bool { panic!("no tiny copy while off") };
-        assert_eq!(decide(0, facts(true, false, Before::Nothing), never), Way::Ready);
-        assert_eq!(decide(0, facts(false, false, Before::Nothing), never), Way::Neutral);
-        assert_eq!(decide(0, facts(false, false, Before::Other { kept: true }), never), Way::Kept);
-        assert_eq!(decide(0, facts(false, false, Before::Other { kept: false }), never), Way::Neutral);
-        assert_eq!(decide(0, facts(false, false, Before::Same), never), Way::Kept);
+        let never = || -> bool { panic!("no tiny or zero copy while off") };
+        assert_eq!(decide(0, facts(true, false, Before::Nothing), never, never), Way::Ready);
+        assert_eq!(decide(0, facts(false, false, Before::Nothing), never, never), Way::Neutral);
+        assert_eq!(decide(0, facts(false, false, Before::Other { kept: true }), never, never), Way::Kept);
+        assert_eq!(decide(0, facts(false, false, Before::Other { kept: false }), never, never), Way::Neutral);
+        assert_eq!(decide(0, facts(false, false, Before::Same), never, never), Way::Kept);
     }
 
     /// On, in the order (a), (b), (c); neutral only where none is possible.
@@ -694,21 +1128,22 @@ mod tests {
     fn on_upload_then_tiny_then_kept() {
         for mode in [1, 2] {
             let never = || -> bool { panic!("no tiny copy needed") };
-            assert_eq!(decide(mode, facts(true, true, Before::Nothing), never), Way::Ready);
-            assert_eq!(decide(mode, facts(false, true, Before::Nothing), never), Way::Upload);
-            assert_eq!(decide(mode, facts(false, true, Before::Other { kept: false }), never), Way::Upload);
+            assert_eq!(decide(mode, facts(true, true, Before::Nothing), never, never), Way::Ready);
+            assert_eq!(decide(mode, facts(false, true, Before::Nothing), never, never), Way::Upload);
+            assert_eq!(decide(mode, facts(false, true, Before::Other { kept: false }), never, never), Way::Upload);
             // Another view of the very texture beats both.
-            assert_eq!(decide(mode, facts(false, true, Before::Same), never), Way::Kept);
-            assert_eq!(decide(mode, facts(false, false, Before::Nothing), || true), Way::Tiny);
-            assert_eq!(decide(mode, facts(false, false, Before::Nothing), || false), Way::Neutral);
-            assert_eq!(decide(mode, facts(false, false, Before::Other { kept: false }), || true), Way::Tiny);
-            assert_eq!(decide(mode, facts(false, false, Before::Other { kept: false }), || false), Way::Kept);
+            assert_eq!(decide(mode, facts(false, true, Before::Same), never, never), Way::Kept);
+            assert_eq!(decide(mode, facts(false, false, Before::Nothing), || true, never), Way::Tiny);
+            assert_eq!(decide(mode, facts(false, false, Before::Nothing), || false, || false), Way::Neutral);
+            assert_eq!(decide(mode, facts(false, false, Before::Nothing), || false, || true), Way::Zero);
+            assert_eq!(decide(mode, facts(false, false, Before::Other { kept: false }), || true, never), Way::Tiny);
+            assert_eq!(decide(mode, facts(false, false, Before::Other { kept: false }), || false, never), Way::Kept);
         }
         // A texture `VICTORY_KEEP_SHOWN` keeps: kept at 1, the right one's
         // tiny copy at 2 (kept if there is none).
-        assert_eq!(decide(1, facts(false, false, Before::Other { kept: true }), || panic!()), Way::Kept);
-        assert_eq!(decide(2, facts(false, false, Before::Other { kept: true }), || true), Way::Tiny);
-        assert_eq!(decide(2, facts(false, false, Before::Other { kept: true }), || false), Way::Kept);
+        assert_eq!(decide(1, facts(false, false, Before::Other { kept: true }), || panic!(), || panic!()), Way::Kept);
+        assert_eq!(decide(2, facts(false, false, Before::Other { kept: true }), || true, || panic!()), Way::Tiny);
+        assert_eq!(decide(2, facts(false, false, Before::Other { kept: true }), || false, || panic!()), Way::Kept);
     }
 
     /// Neutral is the answer only for a slot that showed nothing it could
@@ -720,7 +1155,7 @@ mod tests {
                 for upload in [false, true] {
                     for before in [Before::Nothing, Before::Same, Before::Other { kept: false }, Before::Other { kept: true }] {
                         for tiny in [false, true] {
-                            let way = decide(mode, facts(ready, upload, before), || tiny);
+                            let way = decide(mode, facts(ready, upload, before), || tiny, || false);
                             let neutral = !ready && !upload && before == Before::Nothing && !tiny;
                             assert_eq!(way == Way::Neutral, neutral, "{mode} {ready} {upload} {before:?} {tiny}");
                         }
@@ -746,12 +1181,143 @@ mod tests {
         assert_eq!(tiny_slices(TEXTURE2D, 3, 7, 1), Ok((0, 1)));
         assert_eq!(tiny_slices(TEXTURE2D_ARRAY, 2, 3, 8), Ok((2, 3)));
         assert_eq!(tiny_slices(TEXTURE2D_ARRAY, 0, u32::MAX, 4), Ok((0, 4)));
-        assert_eq!(tiny_slices(TEXTURE2D_ARRAY, 0, 64, 64), Err(NoTiny::Slices));
+        assert_eq!(tiny_slices(TEXTURE2D_ARRAY, 0, 64, 64), Ok((0, 64)));
+        assert_eq!(tiny_slices(TEXTURE2D_ARRAY, 0, 300, 300), Err(NoTiny::Slices));
         assert_eq!(tiny_slices(TEXTURECUBE, 0, 0, 6), Ok((0, 6)));
         assert_eq!(tiny_slices(TEXTURECUBE, 0, 0, 1), Err(NoTiny::Slices));
         assert_eq!(tiny_slices(TEXTURECUBE_ARRAY, 6, 2, 18), Ok((6, 12)));
-        assert_eq!(tiny_slices(TEXTURECUBE_ARRAY, 0, 4, 24), Err(NoTiny::Slices));
+        assert_eq!(tiny_slices(TEXTURECUBE_ARRAY, 0, 4, 24), Ok((0, 24)));
+        assert_eq!(tiny_slices(TEXTURECUBE_ARRAY, 0, 2, 9), Err(NoTiny::Slices));
         assert_eq!(tiny_slices(8, 0, 1, 1), Err(NoTiny::Dimension));
+    }
+
+    /// A 3D texture's tiny level is at most sixteen deep too.
+    #[test]
+    fn the_tiny_level_of_a_volume() {
+        assert_eq!(tiny_level_of(64, 64, 64, 7), 2);
+        assert_eq!(tiny_level_of(16, 16, 128, 8), 3);
+        assert_eq!(tiny_level_of(16, 16, 1, 5), 0);
+    }
+
+    /// Only a view of a texture the title fills is a texture slot; the
+    /// title's null views, structures, multisampled views and targets are
+    /// counted apart.
+    #[test]
+    fn what_a_view_the_host_could_not_make_is() {
+        // (null, dimension, fills)
+        assert_eq!(class_of(false, Some(TEXTURE2D), true), Class::Texture);
+        assert_eq!(class_of(false, Some(TEXTURECUBE_ARRAY), true), Class::Texture);
+        assert_eq!(class_of(false, Some(TEXTURE3D), true), Class::Texture);
+        assert_eq!(class_of(false, None, true), Class::Texture);
+        // The title's null view, of any dimension.
+        assert_eq!(class_of(true, Some(TEXTURE2D), false), Class::Null);
+        assert_eq!(class_of(true, Some(TEXTURECUBE), false), Class::Null);
+        assert_eq!(class_of(true, None, false), Class::Null);
+        // A ray-tracing structure's view has no resource either.
+        assert_eq!(class_of(true, Some(STRUCTURE), false), Class::Structure);
+        assert_eq!(class_of(false, Some(STRUCTURE), false), Class::Structure);
+        // No texture dimension.
+        assert_eq!(class_of(false, Some(BUFFER), true), Class::Null);
+        assert_eq!(class_of(false, Some(UNKNOWN), true), Class::Null);
+        assert_eq!(class_of(false, Some(12), true), Class::Null);
+        assert_eq!(class_of(false, Some(TEXTURE2DMS), false), Class::Multisampled);
+        assert_eq!(class_of(false, Some(TEXTURE2DMS_ARRAY), true), Class::Multisampled);
+        // A target, depth or unordered access texture.
+        assert_eq!(class_of(false, Some(TEXTURE2D), false), Class::Target);
+        assert_eq!(class_of(false, None, false), Class::Target);
+    }
+
+    /// Zero copies: one of the view's dimension (a cube's six faces), none
+    /// where there is no texture dimension or samples.
+    #[test]
+    fn zero_copies_by_dimension() {
+        assert_eq!(zero_shape(TEXTURE1D), Some((Shape::Line, 1)));
+        assert_eq!(zero_shape(TEXTURE1D_ARRAY), Some((Shape::Line, 1)));
+        assert_eq!(zero_shape(TEXTURE2D), Some((Shape::Flat, 1)));
+        assert_eq!(zero_shape(TEXTURE2D_ARRAY), Some((Shape::Flat, 1)));
+        assert_eq!(zero_shape(TEXTURECUBE), Some((Shape::Flat, 6)));
+        assert_eq!(zero_shape(TEXTURECUBE_ARRAY), Some((Shape::Flat, 6)));
+        assert_eq!(zero_shape(TEXTURE3D), Some((Shape::Volume, 1)));
+        for none in [UNKNOWN, BUFFER, TEXTURE2DMS, TEXTURE2DMS_ARRAY, STRUCTURE] {
+            assert_eq!(zero_shape(none), None, "{none}");
+        }
+    }
+
+    /// A slot's stand-in word: what it holds and how, for the next look.
+    #[test]
+    fn a_stand_in_is_known_again_by_what_the_slot_holds() {
+        let raw = 0x1ef8_2839_a000usize;
+        for way in [Way::Tiny, Way::Kept, Way::Zero, Way::Null, Way::Neutral] {
+            let word = stand_word(raw, way);
+            assert_eq!(stand_way(word, raw), Some(way));
+            assert_eq!(stand_way(word, raw + 8), None);
+        }
+        // A null view holds nothing.
+        assert_eq!(stand_way(stand_word(0, Way::Null), 0), Some(Way::Null));
+        assert_eq!(stand_way(0, 0), None);
+        // Made again where the right texture may come in; kept stays.
+        assert!(again(Way::Tiny) && again(Way::Zero) && again(Way::Neutral));
+        assert!(!again(Way::Kept));
+    }
+
+    /// The line's first words.
+    #[test]
+    fn the_verdict() {
+        assert_eq!(verdict(0, 0), "CLEAN");
+        assert!(verdict(3, 0).starts_with("3 slots showed the stand-in where a draw read them"));
+        assert!(verdict(3, 9).starts_with("3 slots"));
+        assert!(verdict(0, 9).starts_with("UNCHECKED: 9 title slots"));
+    }
+
+    /// [`gather`] reads what [`victory_formats::texture::Layout::detile`]
+    /// does, of layouts detile reads whole: an array, an XOR mode (each
+    /// console), a 3D texture.
+    #[test]
+    fn gather_reads_what_detile_does() {
+        use victory_formats::texture::{Desc, Dimension, Layout, PipeConfig, Swizzle};
+        let cases = [
+            (Dimension::Tex2d, 256, 128, 12, 9, 4, Swizzle::SW_64KB_S, None),
+            (Dimension::Tex2d, 64, 64, 1, 7, 8, Swizzle::SW_4KB_S, None),
+            (Dimension::Tex2d, 256, 256, 1, 9, 4, Swizzle::SW_64KB_D_X, Some(PipeConfig::Pipes8Packers4)),
+            (Dimension::Tex2d, 256, 256, 3, 9, 4, Swizzle::SW_64KB_D_X, Some(PipeConfig::Pipes32Packers8)),
+            (Dimension::Tex3d, 64, 64, 32, 7, 4, Swizzle::SW_64KB_S, None),
+        ];
+        for (dimension, width, height, depth, mips, bytes, swizzle, xor) in cases {
+            let desc = Desc { dimension, width, height, depth, mips, element_bytes: bytes, block: 1, samples: 1, swizzle };
+            let mut layout = Layout::new(&desc).unwrap();
+            if let Some(config) = xor {
+                layout.configure_xor(config);
+            }
+            assert!(layout.addressable(), "{desc:?}");
+            let tiled: Vec<u8> = (0..layout.size).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+            let volume = dimension == Dimension::Tex3d;
+            let level = tiny_level_of(width, height, if volume { depth } else { 1 }, mips);
+            let m = layout.mips[level as usize];
+            let (first, count) = if volume { (0, m.depth) } else { (depth.min(2) - 1, depth.min(2)) };
+            let row = m.width as usize * bytes as usize;
+            let plane = row * m.height as usize;
+            let mut want = vec![0u8; plane * count as usize];
+            if volume {
+                layout.detile(&tiled, level, 0, &mut want, row, plane).unwrap();
+            } else {
+                for s in 0..count {
+                    let out = &mut want[s as usize * plane..(s as usize + 1) * plane];
+                    layout.detile(&tiled, level, first + s, out, row, plane).unwrap();
+                }
+            }
+            let mut asked = 0;
+            let got = gather(&layout, level, first, count, |at, out| {
+                asked += out.len();
+                out.copy_from_slice(&tiled[at as usize..at as usize + out.len()]);
+                true
+            })
+            .unwrap();
+            assert_eq!(got, want, "{desc:?} level {level}");
+            // Only the spans its elements lie in.
+            assert!(asked as u64 <= MOST_GATHER, "{desc:?}: {asked}");
+            // Memory that cannot be read: unmapped.
+            assert_eq!(gather(&layout, level, first, count, |_, _| false), Err(NoTiny::Unmapped));
+        }
     }
 
     /// On the card `VICTORY_ADAPTER` names (never the RTX 5070): a texture
@@ -771,7 +1337,7 @@ mod tests {
         let began = std::time::Instant::now();
         let n = 200;
         for _ in 0..n {
-            let t = cpu_texture(device, 4, 4, 1, DXGI_FORMAT_BC1_UNORM.0 as u32, &block, 8, 8);
+            let t = cpu_texture(device, Shape::Flat, 4, 4, 1, DXGI_FORMAT_BC1_UNORM.0 as u32, &block, 8, 8);
             assert!(t.is_some(), "a BC1 texture in CPU-written memory");
         }
         eprintln!("a 4x4 BC1 texture in CPU-written memory, made and written: {:.1} us each", began.elapsed().as_secs_f64() * 1e6 / n as f64);
@@ -779,7 +1345,7 @@ mod tests {
             (4u32, 1u32, DXGI_FORMAT_BC1_UNORM, &block, 8usize, 8usize),
             (8, 2, DXGI_FORMAT_R8G8B8A8_UNORM, &rgba, 32, 256),
         ] {
-            let t = cpu_texture(device, width, width, count, format.0 as u32, bytes, row, plane).expect("made");
+            let t = cpu_texture(device, Shape::Flat, width, width, count, format.0 as u32, bytes, row, plane).expect("made");
             // The bytes back through a copy on the card.
             let back = host.read_back_buffer(64 * 1024).expect("read-back memory");
             let list = host.new_list().expect("a list");
@@ -825,6 +1391,48 @@ mod tests {
                 }
                 back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
             }
+        }
+    }
+
+    /// On the card `VICTORY_ADAPTER` names: the other shapes a stand-in
+    /// takes (a 3D tiny copy, 1D and typeless zero copies) are made, and a
+    /// view of each written.
+    #[test]
+    fn volumes_lines_and_zero_copies_are_made() {
+        let Some(host) = crate::pagebuf::test_card() else {
+            return;
+        };
+        let device = &host.device;
+        let rgba = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+        let volume: Vec<u8> = (0..4 * 4 * 4 * 4).map(|i| i as u8).collect();
+        let t = cpu_texture(device, Shape::Volume, 4, 4, 4, rgba, &volume, 16, 64).expect("a 3D texture");
+        // SAFETY: a plain query.
+        assert_eq!(unsafe { t.GetDesc() }.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+        let line = cpu_texture(device, Shape::Line, 1, 1, 1, rgba, &[0; 4], 4, 4).expect("a 1D texture");
+        // SAFETY: a plain query.
+        assert_eq!(unsafe { line.GetDesc() }.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE1D);
+        // A typeless family's texture, as zero copies are made.
+        let typeless = crate::resource::family(rgba);
+        let z = cpu_texture(device, Shape::Flat, 1, 1, 6, typeless, &[0; 24], 4, 4).expect("a typeless texture of six slices");
+        // SAFETY: plain creation.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 3,
+                ..Default::default()
+            })
+        }
+        .expect("a heap");
+        // SAFETY: slots of a live heap, live textures of the views' kinds.
+        unsafe {
+            let at = heap.GetCPUDescriptorHandleForHeapStart();
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            device.CreateShaderResourceView(&t, Some(&tiny_srv(TEXTURE3D, rgba, 0, 4)), at);
+            let at1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + step };
+            device.CreateShaderResourceView(&line, Some(&tiny_srv(TEXTURE1D, rgba, 0, 1)), at1);
+            let at2 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + 2 * step };
+            device.CreateShaderResourceView(&z, Some(&tiny_srv(TEXTURECUBE, rgba, 0, 6)), at2);
+            device.GetDeviceRemovedReason().expect("the device is there");
         }
     }
 }
