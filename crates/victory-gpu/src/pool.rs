@@ -1009,7 +1009,14 @@ pub(crate) fn card_over(memory: Option<[u64; 4]>, target: u64) -> bool {
 
 fn park_holes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_TEX_PARK_HOLES"))
+    // On unless `VICTORY_TEX_PARK_HOLES=0`. With holes shut over the target the
+    // card never came back under it (what is not texture keeps it there), so
+    // every new copy was parked for the rest of the run: 73,277 textures and
+    // 7.1 GB in PC memory with 2.1 GB free in the card's own blocks, 12.9 fps
+    // and 41.5 GB committed (run q-base, 2026-12-01); with holes used: 2,382
+    // parked (692 MB), 14.0 fps, 33.3 GB, and still no slot refused or held
+    // (run q-holes).
+    *ON.get_or_init(|| std::env::var("VICTORY_TEX_PARK_HOLES").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether a texture pass that found `room` (`crate::resource::room`) with
