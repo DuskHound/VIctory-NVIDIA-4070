@@ -12,6 +12,11 @@ use std::ptr::NonNull;
 
 use victory_formats::texture;
 
+/// `VICTORY_DEMOTE=1`: textures unused longest made small while the card is
+/// over its budget.
+#[cfg(windows)]
+mod demote;
+
 use crate::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
     guid,
@@ -3656,6 +3661,8 @@ pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     let flush = FLUSH_ASKED.swap(0, Relaxed);
+    // (Its own thread, started once; nothing when off.)
+    demote::start();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;

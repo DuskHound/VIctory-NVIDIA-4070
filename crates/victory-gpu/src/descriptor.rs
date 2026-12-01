@@ -2226,6 +2226,76 @@ pub(crate) fn evictable_slots(
     )
 }
 
+/// How the slots of one host texture were used, for demotion
+/// (`crate::resource`'s `demote`, `VICTORY_DEMOTE=1`).
+#[cfg(windows)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct SlotUse {
+    /// Slots that show it.
+    pub(crate) slots: u32,
+    /// A draw's table showed one of them after the cutoff, or a shader
+    /// marked one picked by index (`crate::sampled`).
+    pub(crate) used: bool,
+    /// One of them is picked by index and no marks say whether a shader
+    /// read it, or is no title slot (a dynamic one, a sampler heap's):
+    /// whether it was used is not known.
+    pub(crate) unknown: bool,
+}
+
+#[cfg(windows)]
+impl SlotUse {
+    /// What one slot's look adds: whether a table showed it after the
+    /// cutoff (`lately`), whether it is a title slot a draw's table shows
+    /// (`tabled`) or one shaders pick by index (`indexed`), and for such
+    /// one what the marks say (`sampled`: `None` without them).
+    pub(crate) fn add(&mut self, lately: bool, tabled: bool, indexed: bool, sampled: Option<bool>) {
+        self.slots += 1;
+        self.used |= lately;
+        if tabled {
+            return;
+        }
+        match (indexed, sampled) {
+            (true, Some(true)) => self.used = true,
+            (true, Some(false)) => {}
+            _ => self.unknown = true,
+        }
+    }
+
+    /// Shown by slots, none of them used since the cutoff, as far as is known.
+    pub(crate) fn idle(&self) -> bool {
+        self.slots > 0 && !self.used && !self.unknown
+    }
+}
+
+/// For demotion (`crate::resource`, `VICTORY_DEMOTE=1`): how the slots that
+/// show the host textures `raws` (raw pointers) were used after frame
+/// `cutoff`, by raw pointer. A texture no slot shows is not in it. Only
+/// looks: nothing is changed, and the slots keep what they show.
+#[cfg(windows)]
+pub(crate) fn slot_use(
+    raws: &std::collections::HashSet<usize>,
+    frame: u64,
+    cutoff: u64,
+) -> std::collections::HashMap<usize, SlotUse> {
+    let mut out: std::collections::HashMap<usize, SlotUse> = std::collections::HashMap::new();
+    if raws.is_empty() {
+        return out;
+    }
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        for (index, raw, _, ok, lately, indexed) in host.slots_showing(raws, frame, cutoff) {
+            let sampled = if indexed { crate::sampled::sampled_since(index, cutoff) } else { None };
+            out.entry(raw).or_default().add(lately, ok, indexed, sampled);
+        }
+    }
+    out
+}
+
 /// For slot eviction aside (`crate::resource`, `VICTORY_SLOT_EVICT_ASIDE`):
 /// whether every one of `slots`, found by
 /// [`evictable_slots`] a while ago to show host texture `raw`, still does

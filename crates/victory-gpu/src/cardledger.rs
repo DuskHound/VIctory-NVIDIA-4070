@@ -25,6 +25,14 @@
 //! what DLSS and Streamline make inside their own libraries, and resources
 //! of creation sites that are not told here.
 //!
+//! The shared kind is also split by where its memory was made ([`Origin`]:
+//! the heap type, a resource of its own or a block) and what it is for
+//! ([`Use`]: told by the caller with [`shared_use`], or by a [`retag`] to a
+//! card kind, such as a title buffer's copy the card had no room for). The
+//! report gives that split in lines of its own. A buffer cut from a block
+//! (`crate::pool`) has no notice of its own: its block counts it, under the
+//! block's origin, with no use.
+//!
 //! Off by default; `VICTORY_CARD_LEDGER=1` turns it on. Every call returns
 //! at once when it is off. [`report`], called once a frame, logs the kinds
 //! every 600 frames.
@@ -128,6 +136,75 @@ const NAMES: [(Kind, &str); KINDS] = [
     (Kind::Shared, "shared"),
 ];
 
+/// Where memory of the PC the card shares ([`Kind::Shared`]) was made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Origin {
+    /// An upload buffer of its own.
+    Upload,
+    /// A read-back buffer of its own.
+    ReadBack,
+    /// A buffer of its own in write-back memory of the PC the card reads
+    /// and writes (`CUSTOM`, `L0`: `Host::shared_buffer`).
+    PcMapped,
+    /// A block that upload buffers are cut from (`crate::pool`).
+    UploadBlock,
+    /// A block that such shared buffers are cut from.
+    PcBlock,
+    /// Anything else.
+    Other,
+}
+
+const ORIGINS: usize = 6;
+const ORIGIN_NAMES: [&str; ORIGINS] = ["upload", "read-back", "pc-mapped", "upload-block", "pc-block", "other"];
+
+/// What memory of the PC the card shares is for, beside the card kinds a
+/// [`retag`] may name (a title buffer's copy, a window, an arena ...).
+/// Numbered after the kinds: a use is a kind's number or one of these.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+#[allow(dead_code)]
+pub(crate) enum Use {
+    /// The host's copy of a title buffer (`crate::shadow`).
+    TitleCopy = KINDS as u8,
+    /// A title buffer's copy the card had no room for, made in the PC.
+    CardRefused,
+    /// The PC side of a window or copy that has two.
+    SecondSide,
+    /// A copy of title memory made for the host (`shadow` `copy_of`).
+    CopyOf,
+    /// A ray-tracing arena the card had no room for.
+    RtSpill,
+    /// A view of title memory by address (`shadow` `exact`).
+    TitleView,
+    /// Scratch chunks of command lists.
+    ListScratch,
+    /// Upload buffers of command lists.
+    ListUpload,
+    /// Buffers title memory is fetched into.
+    Fetch,
+    /// Staging of textures, a buffer of its own or a block.
+    TexStaging,
+    /// Read backs of textures.
+    TexBack,
+}
+
+/// The names of the uses after the kinds, in [`Use`]'s order.
+const USE_NAMES: [&str; 11] =
+    ["title-copy", "card-refused", "second-side", "copy-of", "rt-spill", "title-view", "list-scratch", "list-upload", "fetch", "tex-staging", "tex-back"];
+const USES: usize = KINDS + USE_NAMES.len();
+/// The use of what no caller named ([`Kind::Shared`]'s number).
+const UNNAMED: u8 = Kind::Shared as u8;
+
+/// The name of use `n`: a kind's, "unnamed" for [`UNNAMED`], or one of [`USE_NAMES`].
+fn use_name(n: usize) -> &'static str {
+    match n {
+        n if n == UNNAMED as usize => "unnamed",
+        n if n < KINDS => NAMES[n].1,
+        n => USE_NAMES.get(n - KINDS).copied().unwrap_or("?"),
+    }
+}
+
 /// Frames between two reports.
 const EVERY: u64 = 600;
 /// A log line stays under this many characters.
@@ -143,8 +220,16 @@ struct Row {
     freed: AtomicU64,
 }
 
+/// Live bytes and count of one origin and use of the shared kind.
+struct Pair {
+    live: AtomicU64,
+    count: AtomicU64,
+}
+
 struct Ledger {
     rows: [Row; KINDS],
+    /// The shared kind by origin and use: the same bytes as its row.
+    shared: [[Pair; USES]; ORIGINS],
     /// The frame of the last report (`u64::MAX`: none yet).
     reported: AtomicU64,
 }
@@ -169,6 +254,7 @@ impl Ledger {
         Ledger {
             rows: [const { Row { live: AtomicU64::new(0), count: AtomicU64::new(0), made: AtomicU64::new(0), freed: AtomicU64::new(0) } };
                 KINDS],
+            shared: [const { [const { Pair { live: AtomicU64::new(0), count: AtomicU64::new(0) } }; USES] }; ORIGINS],
             reported: AtomicU64::new(u64::MAX),
         }
     }
@@ -223,6 +309,23 @@ impl Ledger {
         row.freed.fetch_add(before.saturating_sub(bytes), Relaxed);
     }
 
+    fn shared_add(&self, origin: Origin, usage: u8, bytes: u64) {
+        let pair = &self.shared[origin as usize][usize::from(usage).min(USES - 1)];
+        pair.live.fetch_add(bytes, Relaxed);
+        pair.count.fetch_add(1, Relaxed);
+    }
+
+    fn shared_sub(&self, origin: Origin, usage: u8, bytes: u64) {
+        let pair = &self.shared[origin as usize][usize::from(usage).min(USES - 1)];
+        take(&pair.live, bytes);
+        take(&pair.count, 1);
+    }
+
+    /// The shared figures, origin by origin, use by use: live bytes and count.
+    fn shared_samples(&self) -> SharedSamples {
+        std::array::from_fn(|o| std::array::from_fn(|u| (self.shared[o][u].live.load(Relaxed), self.shared[o][u].count.load(Relaxed))))
+    }
+
     fn samples(&self) -> [Sample; KINDS] {
         std::array::from_fn(|i| {
             let row = &self.rows[i];
@@ -230,6 +333,9 @@ impl Ledger {
         })
     }
 }
+
+/// [`Ledger::shared_samples`]: (live bytes, count) by origin, then use.
+type SharedSamples = [[(u64, u64); USES]; ORIGINS];
 
 static LEDGER: Ledger = Ledger::new();
 
@@ -291,14 +397,33 @@ pub(crate) fn set(kind: Kind, bytes: u64, count: u64) {
 pub(crate) struct Held {
     kind: AtomicU8,
     bytes: u64,
+    /// Of the shared kind: where it was made and what it is for.
+    origin: Origin,
+    usage: AtomicU8,
 }
 
 impl Held {
     /// Counts `bytes` as `kind` in the process's ledger, on or off: callers
-    /// ask [`on`] first.
-    fn new(kind: Kind, bytes: u64) -> Held {
+    /// ask [`on`] first. Of the shared kind, also under `origin` and use
+    /// `usage` ([`Use`], a kind's number, or [`UNNAMED`]).
+    fn new(kind: Kind, bytes: u64, origin: Origin, usage: u8) -> Held {
         LEDGER.add(kind, bytes);
-        Held { kind: AtomicU8::new(kind as u8), bytes }
+        if kind == Kind::Shared {
+            LEDGER.shared_add(origin, usage, bytes);
+        }
+        Held { kind: AtomicU8::new(kind as u8), bytes, origin, usage: AtomicU8::new(usage) }
+    }
+
+    /// Of the shared kind: it is for `usage` from now on. (Of the others: nothing.)
+    fn set_use(&self, usage: u8) {
+        if self.kind() != Kind::Shared {
+            return;
+        }
+        let before = self.usage.swap(usage, Relaxed);
+        if before != usage {
+            LEDGER.shared_sub(self.origin, before, self.bytes);
+            LEDGER.shared_add(self.origin, usage, self.bytes);
+        }
     }
 
     fn kind(&self) -> Kind {
@@ -313,13 +438,17 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        LEDGER.sub(self.kind(), self.bytes);
+        let kind = self.kind();
+        LEDGER.sub(kind, self.bytes);
+        if kind == Kind::Shared {
+            LEDGER.shared_sub(self.origin, self.usage.load(Relaxed), self.bytes);
+        }
     }
 }
 
 #[cfg(windows)]
 mod object {
-    use super::{Held, Kind, on};
+    use super::{Held, Kind, Origin, UNNAMED, Use, on};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU32, Ordering};
     use windows::Win32::Graphics::Direct3D12::*;
@@ -377,8 +506,9 @@ mod object {
 
     /// Counts `bytes` as `kind` until `object` goes. An object counted
     /// before is counted anew (the host releases the notice it held).
-    fn hang(object: &ID3D12Object, kind: Kind, bytes: u64) {
-        let notice = Box::into_raw(Box::new(Notice { methods: &NOTICE.0, references: AtomicU32::new(1), held: Held::new(kind, bytes) }));
+    fn hang(object: &ID3D12Object, kind: Kind, bytes: u64, origin: Origin, usage: u8) {
+        let held = Held::new(kind, bytes, origin, usage);
+        let notice = Box::into_raw(Box::new(Notice { methods: &NOTICE.0, references: AtomicU32::new(1), held }));
         // SAFETY: a COM object of ours with one reference, which this drops
         // at the end; the object takes its own. Refused, the drop takes the
         // bytes out again.
@@ -405,6 +535,27 @@ mod object {
         }
     }
 
+    /// Where memory of heap properties `heap` that is [`Kind::Shared`] was
+    /// made: by heap type, and whether it is a block (`block`) or a resource
+    /// of its own.
+    pub(super) fn origin_of(heap: &D3D12_HEAP_PROPERTIES, block: bool) -> Origin {
+        let l0 = heap.Type == D3D12_HEAP_TYPE_CUSTOM && heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0;
+        match heap.Type {
+            D3D12_HEAP_TYPE_UPLOAD if block => Origin::UploadBlock,
+            D3D12_HEAP_TYPE_UPLOAD => Origin::Upload,
+            D3D12_HEAP_TYPE_READBACK => Origin::ReadBack,
+            _ if l0 && block => Origin::PcBlock,
+            _ if l0 => Origin::PcMapped,
+            _ => Origin::Other,
+        }
+    }
+
+    /// The first use of what is counted as `counted` and its caller called
+    /// `said`: the caller's kind when the heap made it shared, else unnamed.
+    pub(super) fn first_use(counted: Kind, said: Kind) -> u8 {
+        if counted == Kind::Shared && said != Kind::Shared { said as u8 } else { UNNAMED }
+    }
+
     /// A committed resource was made on `device`: it is counted as `kind`
     /// (or as its heap type says, [`kind_in`]) with the bytes the host says
     /// a resource of its description takes, until it goes.
@@ -426,7 +577,8 @@ mod object {
             (heap, if info.SizeInBytes == u64::MAX { width } else { info.SizeInBytes })
         };
         let Ok(object) = resource.cast::<ID3D12Object>() else { return };
-        hang(&object, kind_in(&heap, kind), bytes);
+        let counted = kind_in(&heap, kind);
+        hang(&object, counted, bytes, origin_of(&heap, false), first_use(counted, kind));
     }
 
     /// A heap was made: it is counted whole as `kind` (or as its type says)
@@ -438,16 +590,41 @@ mod object {
         // SAFETY: a plain query of a live heap.
         let desc = unsafe { heap.GetDesc() };
         let Ok(object) = heap.cast::<ID3D12Object>() else { return };
-        hang(&object, kind_in(&desc.Properties, kind), desc.SizeInBytes);
+        let counted = kind_in(&desc.Properties, kind);
+        hang(&object, counted, desc.SizeInBytes, origin_of(&desc.Properties, true), first_use(counted, kind));
     }
 
     /// A resource or heap counted before is of kind `kind` from now on.
     /// Nothing happens to one that was never counted, or that is counted as
-    /// shared or as mapped card memory (its heap type decided that).
+    /// mapped card memory (its heap type decided that). One counted as
+    /// shared stays shared: `kind` becomes its use ([`shared_use`]), as a
+    /// title buffer's copy the card had no room for.
     pub(crate) fn retag(object: &impl Interface, kind: Kind) {
         if !on() {
             return;
         }
+        with_held(object, |held| {
+            let now = held.kind();
+            if now == Kind::Shared {
+                held.set_use(kind as u8);
+            } else if mapped(now) == mapped(kind) {
+                held.retag(kind);
+            }
+        });
+    }
+
+    /// A resource counted as shared (memory of the PC) is for `usage`.
+    /// Nothing happens to one counted otherwise, or not counted (a buffer
+    /// cut from a block: its block counts it).
+    pub(crate) fn shared_use(object: &impl Interface, usage: Use) {
+        if !on() {
+            return;
+        }
+        with_held(object, |held| held.set_use(usage as u8));
+    }
+
+    /// Runs `f` with what `object` counts, if it counts anything.
+    fn with_held(object: &impl Interface, f: impl FnOnce(&Held)) {
         let Ok(object) = object.cast::<ID3D12Object>() else { return };
         let mut size = std::mem::size_of::<*mut c_void>() as u32;
         let mut unknown: *mut c_void = std::ptr::null_mut();
@@ -459,11 +636,7 @@ mod object {
             if object.GetPrivateData(&KEY, &mut size, Some((&raw mut unknown).cast())).is_err() || unknown.is_null() {
                 return;
             }
-            let held = &(*unknown.cast::<Notice>()).held;
-            let now = held.kind();
-            if now != Kind::Shared && mapped(now) == mapped(kind) {
-                held.retag(kind);
-            }
+            f(&(*unknown.cast::<Notice>()).held);
             release(unknown);
         }
     }
@@ -495,7 +668,7 @@ mod object {
 }
 
 #[cfg(windows)]
-pub(crate) use object::{heap, made, retag, swap_chain};
+pub(crate) use object::{heap, made, retag, shared_use, swap_chain};
 
 /// Whether [`report`] would log in frame `frame`: asked before the caller
 /// asks DXGI for the memory figures.
@@ -527,7 +700,7 @@ pub(crate) fn report(frame: u64, memory: Option<[u64; 4]>) {
     let mut samples = LEDGER.samples();
     #[cfg(windows)]
     split_spare(&mut samples, crate::pool::empty_texture_blocks());
-    for line in lines(frame, &samples, memory) {
+    for line in lines(frame, &samples, &LEDGER.shared_samples(), memory) {
         tracing::info!("{line}");
     }
 }
@@ -556,7 +729,7 @@ fn mb(bytes: u64) -> u64 {
 /// something as "name MB (count)", largest first. Each line is under
 /// [`LINE`] characters; kinds that do not fit in two lines are told as how
 /// many more there are and what they hold together.
-fn lines(frame: u64, samples: &[Sample; KINDS], memory: Option<[u64; 4]>) -> Vec<String> {
+fn lines(frame: u64, samples: &[Sample; KINDS], shared_by: &SharedSamples, memory: Option<[u64; 4]>) -> Vec<String> {
     let sum = local(samples);
     let shared = samples[Kind::Shared as usize];
     let (made, freed) = samples.iter().fold((0, 0), |(m, f), s| (m + s.made, f + s.freed));
@@ -582,19 +755,41 @@ fn lines(frame: u64, samples: &[Sample; KINDS], memory: Option<[u64; 4]>) -> Vec
         mb(made),
         mb(freed)
     )];
-    let mut kinds: Vec<(&str, Sample)> =
-        NAMES.iter().filter(|(kind, _)| *kind != Kind::Shared).map(|&(kind, name)| (name, samples[kind as usize])).filter(|(_, s)| s.live > 0 || s.count > 0).collect();
-    kinds.sort_by(|a, b| b.1.live.cmp(&a.1.live).then(a.0.cmp(b.0)));
+    let kinds: Vec<(String, u64, u64)> = NAMES
+        .iter()
+        .filter(|(kind, _)| *kind != Kind::Shared)
+        .map(|&(kind, name)| (name.to_string(), samples[kind as usize].live, samples[kind as usize].count))
+        .filter(|&(_, live, count)| live > 0 || count > 0)
+        .collect();
+    pack(&mut out, ["card ledger kinds, MB (count):", "card ledger kinds, the rest:"], kinds);
+    let mut shared = Vec::new();
+    for (o, uses) in shared_by.iter().enumerate() {
+        for (u, &(live, count)) in uses.iter().enumerate() {
+            if live > 0 || count > 0 {
+                shared.push((format!("{}/{}", ORIGIN_NAMES[o], use_name(u)), live, count));
+            }
+        }
+    }
+    pack(&mut out, ["card ledger shared by origin/use, MB (count):", "card ledger shared, the rest:"], shared);
+    out
+}
+
+/// Adds `items` (name, live bytes, count) to `out`, largest first, as
+/// "name MB (count)" in at most two lines under [`LINE`] characters that
+/// begin with `heads`; what does not fit is told as how many more there are
+/// and what they hold together. Nothing for no items.
+fn pack(out: &mut Vec<String>, heads: [&str; 2], mut items: Vec<(String, u64, u64)>) {
+    items.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     // (Room is left at the end of a line for the words that say what did not fit.)
     const TAIL: usize = 40;
     let mut at = 0;
-    for head in ["card ledger kinds, MB (count):", "card ledger kinds, the rest:"] {
-        if at == kinds.len() {
+    for head in heads {
+        if at == items.len() {
             break;
         }
         let mut line = String::from(head);
-        while let Some((name, s)) = kinds.get(at) {
-            let item = format!(" {name} {} ({}),", mb(s.live), s.count);
+        while let Some((name, live, count)) = items.get(at) {
+            let item = format!(" {name} {} ({count}),", mb(*live));
             if line.len() + item.len() + TAIL >= LINE {
                 break;
             }
@@ -604,12 +799,11 @@ fn lines(frame: u64, samples: &[Sample; KINDS], memory: Option<[u64; 4]>) -> Vec
         line.pop();
         out.push(line);
     }
-    if at < kinds.len() {
-        let rest: u64 = kinds[at..].iter().map(|(_, s)| s.live).sum();
-        let line = out.last_mut().expect("a line of kinds");
-        line.push_str(&format!(", and {} more with {} MB", kinds.len() - at, mb(rest)));
+    if at < items.len() {
+        let rest: u64 = items[at..].iter().map(|&(_, live, _)| live).sum();
+        let line = out.last_mut().expect("a line of items");
+        line.push_str(&format!(", and {} more with {} MB", items.len() - at, mb(rest)));
     }
-    out
 }
 
 #[cfg(test)]
@@ -703,7 +897,7 @@ mod tests {
         // (The process's ledger, which nothing else writes in tests: the
         // switch is off. This test alone uses these two kinds.)
         let before = LEDGER.samples();
-        let held = Held::new(Kind::External, 7 * MIB);
+        let held = Held::new(Kind::External, 7 * MIB, Origin::Other, UNNAMED);
         held.retag(Kind::Indirect);
         let now = LEDGER.samples();
         assert_eq!(now[Kind::External as usize].live, before[Kind::External as usize].live);
@@ -742,7 +936,7 @@ mod tests {
         l.add(Kind::BufferCopy, 24 * MIB);
         l.add(Kind::AccelStructure, 400 * MIB);
         l.add(Kind::Shared, 2000 * MIB);
-        let out = lines(1200, &l.samples(), Some([11_200 * MIB, 12_800 * MIB, 16_000 * MIB, 2_500 * MIB]));
+        let out = lines(1200, &l.samples(), &l.shared_samples(), Some([11_200 * MIB, 12_800 * MIB, 16_000 * MIB, 2_500 * MIB]));
         assert_eq!(out.len(), 2);
         assert_eq!(
             out[0],
@@ -752,9 +946,9 @@ mod tests {
         // Largest first, shared not among them, kinds with nothing left out.
         assert_eq!(out[1], "card ledger kinds, MB (count): tex-block-used 3000 (1), buffer-copy 1024 (2), accel 400 (1)");
         // More counted than DXGI says: the difference is negative.
-        let out = lines(1800, &l.samples(), Some([11_200 * MIB, 4_000 * MIB, 0, 0]));
+        let out = lines(1800, &l.samples(), &l.shared_samples(), Some([11_200 * MIB, 4_000 * MIB, 0, 0]));
         assert!(out[0].contains("unaccounted = used - sum = -424 MB"), "{}", out[0]);
-        let out = lines(1800, &l.samples(), None);
+        let out = lines(1800, &l.samples(), &l.shared_samples(), None);
         assert!(out[0].contains("DXGI gave no figures"), "{}", out[0]);
     }
 
@@ -768,7 +962,7 @@ mod tests {
             l.set(*kind, (90_000 + i as u64) * MIB, 1_234_567);
         }
         let big = 99_999 * MIB;
-        let out = lines(u64::from(u32::MAX), &l.samples(), Some([big, big, big, big]));
+        let out = lines(u64::from(u32::MAX), &l.samples(), &l.shared_samples(), Some([big, big, big, big]));
         assert!((2..=3).contains(&out.len()), "{out:?}");
         for line in &out {
             assert!(line.len() < LINE, "{} characters: {line}", line.len());
@@ -783,8 +977,89 @@ mod tests {
     }
 
     #[test]
+    fn uses_are_numbered_after_the_kinds_in_the_order_of_their_names() {
+        assert_eq!(Use::TitleCopy as usize, KINDS);
+        assert_eq!(Use::TexBack as usize, USES - 1);
+        assert_eq!(use_name(Use::CardRefused as usize), "card-refused");
+        assert_eq!(use_name(Use::TexBack as usize), "tex-back");
+        assert_eq!(use_name(UNNAMED as usize), "unnamed");
+        assert_eq!(use_name(Kind::BufferCopy as usize), "buffer-copy");
+    }
+
+    #[test]
+    fn shared_bytes_are_split_by_origin_and_use_and_move_with_the_use() {
+        let l = Ledger::new();
+        l.add(Kind::Shared, 8 * MIB);
+        l.shared_add(Origin::PcMapped, UNNAMED, 8 * MIB);
+        l.add(Kind::Shared, 2 * MIB);
+        l.shared_add(Origin::Upload, Use::ListUpload as u8, 2 * MIB);
+        // Told what it is for: the bytes move from unnamed to that use.
+        l.shared_sub(Origin::PcMapped, UNNAMED, 8 * MIB);
+        l.shared_add(Origin::PcMapped, Kind::BufferCopy as u8, 8 * MIB);
+        let by = l.shared_samples();
+        assert_eq!(by[Origin::PcMapped as usize][UNNAMED as usize], (0, 0));
+        assert_eq!(by[Origin::PcMapped as usize][Kind::BufferCopy as usize], (8 * MIB, 1));
+        assert_eq!(by[Origin::Upload as usize][Use::ListUpload as usize], (2 * MIB, 1));
+        // The split adds up to the shared row.
+        let sum: u64 = by.iter().flatten().map(|&(live, _)| live).sum();
+        assert_eq!(sum, l.samples()[Kind::Shared as usize].live);
+        let out = lines(600, &l.samples(), &by, None);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[1], "card ledger shared by origin/use, MB (count): pc-mapped/buffer-copy 8 (1), upload/list-upload 2 (1)");
+    }
+
+    #[test]
+    fn a_held_shared_resource_leaves_under_the_use_it_has_then() {
+        // (The process's ledger; this test alone uses this origin and these uses.)
+        let before = LEDGER.shared_samples();
+        let held = Held::new(Kind::Shared, 3 * MIB, Origin::Other, UNNAMED);
+        held.set_use(Use::RtSpill as u8);
+        let now = LEDGER.shared_samples();
+        assert_eq!(now[Origin::Other as usize][Use::RtSpill as usize].0, before[Origin::Other as usize][Use::RtSpill as usize].0 + 3 * MIB);
+        drop(held);
+        assert_eq!(LEDGER.shared_samples()[Origin::Other as usize][Use::RtSpill as usize], before[Origin::Other as usize][Use::RtSpill as usize]);
+        // A card kind has no use: telling one changes nothing.
+        let card = Held::new(Kind::Window, MIB, Origin::Other, UNNAMED);
+        card.set_use(Use::Fetch as u8);
+        assert_eq!(LEDGER.shared_samples()[Origin::Other as usize][Use::Fetch as usize], before[Origin::Other as usize][Use::Fetch as usize]);
+    }
+
+    #[test]
+    fn shared_lines_stay_under_400_characters_with_every_origin_and_use() {
+        let l = Ledger::new();
+        for o in [Origin::Upload, Origin::ReadBack, Origin::PcMapped, Origin::UploadBlock, Origin::PcBlock, Origin::Other] {
+            for u in 0..USES {
+                l.shared_add(o, u as u8, 99_999 * MIB);
+            }
+        }
+        let out = lines(600, &l.samples(), &l.shared_samples(), None);
+        assert_eq!(out.len(), 3, "{out:?}");
+        for line in &out {
+            assert!(line.len() < LINE, "{} characters: {line}", line.len());
+        }
+        assert!(out[2].contains(" more with "), "{}", out[2]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_heap_type_says_where_shared_memory_was_made() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let of = |kind: D3D12_HEAP_TYPE| D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+        assert_eq!(object::origin_of(&of(D3D12_HEAP_TYPE_UPLOAD), false), Origin::Upload);
+        assert_eq!(object::origin_of(&of(D3D12_HEAP_TYPE_UPLOAD), true), Origin::UploadBlock);
+        assert_eq!(object::origin_of(&of(D3D12_HEAP_TYPE_READBACK), false), Origin::ReadBack);
+        let l0 = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, MemoryPoolPreference: D3D12_MEMORY_POOL_L0, ..Default::default() };
+        assert_eq!(object::origin_of(&l0, false), Origin::PcMapped);
+        assert_eq!(object::origin_of(&l0, true), Origin::PcBlock);
+        // A caller's card kind on a heap of the PC is its first use.
+        assert_eq!(object::first_use(Kind::Shared, Kind::OtherLocal), Kind::OtherLocal as u8);
+        assert_eq!(object::first_use(Kind::Shared, Kind::Shared), UNNAMED);
+        assert_eq!(object::first_use(Kind::BufferCopy, Kind::BufferCopy), UNNAMED);
+    }
+
+    #[test]
     fn nothing_counted_is_one_line() {
-        let out = lines(600, &Ledger::new().samples(), None);
+        let out = lines(600, &Ledger::new().samples(), &Ledger::new().shared_samples(), None);
         assert_eq!(out, ["card ledger, frame 600: sum 0 MB on the card; DXGI gave no figures; shared: ours 0 MB (0); made 0 MB, freed 0 MB since the start"]);
     }
 }

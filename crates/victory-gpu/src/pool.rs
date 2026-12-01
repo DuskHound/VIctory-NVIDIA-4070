@@ -255,6 +255,38 @@ impl Ranges {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
+        Some(self.split(start, size, at, len))
+    }
+
+    /// The free range that holds `len` bytes at a multiple of `align` with
+    /// the least left over: where it begins, and what it leaves.
+    fn tightest(&self, len: u64, align: u64) -> Option<(u64, u64)> {
+        let mut best: Option<(u64, u64)> = None;
+        for (&start, &size) in &self.0 {
+            let at = start.next_multiple_of(align);
+            if at + len <= start + size {
+                let left = size - len;
+                if best.is_none_or(|(_, b)| left < b) {
+                    best = Some((start, left));
+                    if left == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// `len` bytes at a multiple of `align` from the free range that begins
+    /// at `start`: where they are; `None` if they do not fit there.
+    fn take_in(&mut self, start: u64, len: u64, align: u64) -> Option<u64> {
+        let size = *self.0.get(&start)?;
+        let at = start.next_multiple_of(align);
+        (at + len <= start + size).then(|| self.split(start, size, at, len))
+    }
+
+    /// Takes `len` bytes at `at` out of the free range `start`, `size`.
+    fn split(&mut self, start: u64, size: u64, at: u64, len: u64) -> u64 {
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -262,7 +294,7 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        at
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -322,15 +354,113 @@ struct Pool<B> {
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
     making_ahead: usize,
+    /// How a piece's place is chosen ([`Fit`]).
+    fit: Fit,
 }
+
+/// How [`Pool::cut`] chooses where a piece goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fit {
+    /// The fullest block with room first ([`fullest_first`]), its lowest
+    /// place that fits.
+    Fullest,
+    /// As [`Fit::Best`] with `VICTORY_TEX_COMPACT=1` ([`tex_compact`]), else
+    /// as [`Fit::Fullest`]: the pools of textures.
+    Textures,
+    /// The free range with the least left over ([`Pool::best_fit`]), while
+    /// the blocks that hold something have [`COMPACT_SLACK`] free.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Best,
+}
+
+/// `VICTORY_TEX_COMPACT=1` (off by default): textures are cut from the free
+/// range of their pool that fits them closest ([`Pool::best_fit`]) instead of
+/// the lowest place of the fullest block. The card's figures in a downtown
+/// drive (RTX 5070, Series X, card ledger): 600 to 860 MB free inside texture
+/// blocks that hold something, while textures waited for card room. A hole
+/// filled by the texture that fits it best leaves the wide ranges for the
+/// wide textures, which otherwise opened new blocks; blocks under a quarter
+/// full come last, so they still empty and go ([`Pool::reclaim`]).
+fn tex_compact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_TEX_COMPACT");
+        if on {
+            tracing::info!(
+                "texture blocks: textures go to the free range that fits them closest while {} MiB or more are free in blocks that hold something (VICTORY_TEX_COMPACT=1)",
+                COMPACT_SLACK >> 20
+            );
+        }
+        on
+    })
+}
+
+/// Free bytes in the blocks that hold something under which [`Fit::Best`]
+/// cuts as [`Fit::Fullest`] does: a block's worth.
+const COMPACT_SLACK: u64 = BLOCK;
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
         Self::with_budget(most, &SPARES)
     }
 
+    /// A pool of textures ([`Fit::Textures`]).
+    const fn textures(most: usize) -> Pool<B> {
+        let mut pool = Self::new(most);
+        pool.fit = Fit::Textures;
+        pool
+    }
+
     const fn with_budget(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0 }
+        Pool {
+            blocks: Vec::new(),
+            free_bytes: 0,
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            budget,
+            retry_growth_at: 0,
+            making_ahead: 0,
+            fit: Fit::Fullest,
+        }
+    }
+
+    /// Whether a piece is placed by [`Pool::best_fit`] now.
+    fn best_fits(&self) -> bool {
+        let best = match self.fit {
+            Fit::Fullest => false,
+            Fit::Textures => tex_compact(),
+            Fit::Best => true,
+        };
+        best && self.slack() >= COMPACT_SLACK
+    }
+
+    /// The free bytes of the blocks that hold something (not those of
+    /// empty blocks).
+    fn slack(&self) -> u64 {
+        let empty: u64 = self.blocks.iter().flatten().filter(|b| b.free.whole(b.size)).map(|b| b.size).sum();
+        self.free_bytes.saturating_sub(empty)
+    }
+
+    /// Where `len` bytes at a multiple of `align` go in a ripe block: the
+    /// free range that fits them with the least left over, of a block a
+    /// quarter full or more; of the sparser ones (the empty ones among
+    /// them) only if none of those fits; between ranges that leave the
+    /// same, the fuller block. The block and the place, cut; `None`: no
+    /// ripe block has room.
+    fn best_fit(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
+        let mut best: Option<(bool, u64, std::cmp::Reverse<u64>, usize, u64)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block.as_ref().filter(|b| ripe.is(b)) else { continue };
+            let Some((start, left)) = block.free.tightest(len, align) else { continue };
+            let key = (block.held * 4 < block.size, left, std::cmp::Reverse(block.held), i, start);
+            if best.is_none_or(|b| key < b) {
+                best = Some(key);
+            }
+        }
+        let (.., i, start) = best?;
+        let at = self.blocks[i].as_mut()?.free.take_in(start, len, align)?;
+        Some((i, at))
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -399,19 +529,23 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        // The fullest block with room first ([`fullest_first`]), else the
-        // first one with room.
-        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
-        if fullest_first() {
-            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
-        }
-        for i in order {
-            if let Some(block) = self.blocks[i].as_mut()
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if self.best_fits() {
+            found = self.best_fit(len, align, ripe);
+        } else {
+            // The fullest block with room first ([`fullest_first`]), else the
+            // first one with room.
+            let mut order: Vec<usize> = (0..self.blocks.len()).collect();
+            if fullest_first() {
+                order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
+            }
+            for i in order {
+                if let Some(block) = self.blocks[i].as_mut()
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -601,10 +735,10 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::textures(SPARE_KEPT));
 /// Blocks of their own for the textures placed at multiples of 4 KiB
 /// ([`small_placement`], [`small_apart`]).
-static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::textures(SPARE_KEPT));
 
 /// Whether the textures placed at multiples of 4 KiB are cut from blocks of
 /// their own, never beside a texture of 64 KiB multiples
@@ -980,6 +1114,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
                     *lock(&STAGING_GROWTH) = growth;
                 }
                 crate::host::name(&buffer, || "staging of textures (a block)".into());
+                crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TexStaging);
                 Some((Upload(buffer, data), size))
             }
             Err((size, error)) => {
@@ -1869,6 +2004,102 @@ mod tests {
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), blocks - 1);
         assert_eq!(pool.fullness().iter().sum::<u64>(), pool.blocks() as u64);
+    }
+
+    #[test]
+    fn ranges_give_the_tightest_fit_and_take_there() {
+        let mut r = Ranges::new(1 << 20);
+        let a = r.take(1 << 16, 1 << 16).unwrap();
+        let _b = r.take(1 << 17, 1 << 16).unwrap();
+        let c = r.take(1 << 16, 1 << 16).unwrap();
+        r.give(a, 1 << 16);
+        // Free: 64 KiB at 0 and the wide rest after `c`.
+        assert_eq!(r.tightest(1 << 16, 1 << 16), Some((0, 0)));
+        let rest = c + (1 << 16);
+        assert_eq!(r.tightest(1 << 17, 1 << 16), Some((rest, (1 << 20) - rest - (1 << 17))));
+        assert_eq!(r.take_in(0, 1 << 16, 1 << 16), Some(0));
+        assert_eq!(r.take_in(0, 1 << 16, 1 << 16), None);
+        assert_eq!(r.tightest(1 << 20, 1 << 16), None);
+    }
+
+    /// A pool of two blocks: the first full but for a hole of three pieces
+    /// of `BLOCK / 16` (at piece 4) and one of one piece (at piece 9); the
+    /// second a quarter full. A block's worth free in all.
+    fn holed(fit: Fit) -> Pool<u32> {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.fit = fit;
+        let mut n = 0;
+        let mut pieces = Vec::new();
+        while pieces.len() < 20 {
+            pieces.push(
+                pool.take(BLOCK / 16, 65536, 0, || {
+                    n += 1;
+                    Some(n)
+                })
+                .unwrap()
+                .0,
+            );
+        }
+        assert_eq!(pool.blocks(), 2);
+        let first = pieces[0].block;
+        for p in pieces.iter().filter(|p| p.block == first && [4, 5, 6, 9].contains(&(p.start / (BLOCK / 16)))) {
+            pool.give(*p, 0);
+        }
+        pool.rested(REST);
+        pool
+    }
+
+    #[test]
+    fn best_fit_fills_the_closest_hole_and_keeps_wide_ranges() {
+        let mut best = holed(Fit::Best);
+        assert!(best.best_fits());
+        let p = best.take(BLOCK / 16, 65536, REST, || None).unwrap().0;
+        assert_eq!(p.start, 9 * (BLOCK / 16), "the hole that fits exactly");
+        // As before: the lowest place of the fullest block.
+        let mut fullest = holed(Fit::Fullest);
+        assert!(!fullest.best_fits());
+        let p = fullest.take(BLOCK / 16, 65536, REST, || None).unwrap().0;
+        assert_eq!(p.start, 4 * (BLOCK / 16));
+        // Textures follow the switch, off in tests.
+        assert!(!holed(Fit::Textures).best_fits());
+        // Under a block of slack, best fit is off.
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.fit = Fit::Best;
+        let _ = pool.take(BLOCK / 2, 65536, 0, || Some(1)).unwrap();
+        let _ = pool.take(BLOCK / 4, 65536, 0, || None).unwrap();
+        assert!(!pool.best_fits());
+    }
+
+    #[test]
+    fn best_fit_passes_over_sparse_blocks_while_a_fuller_one_has_room() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.fit = Fit::Best;
+        let mut n = 0;
+        let mut make = || {
+            n += 1;
+            Some(n)
+        };
+        // A full block but for a hole of two pieces, and a sparse block
+        // (one piece).
+        let mut dense = Vec::new();
+        while dense.len() < 16 {
+            dense.push(pool.take(BLOCK / 16, 65536, 0, &mut make).unwrap().0);
+        }
+        let sparse = pool.take(BLOCK / 16, 65536, 0, &mut make).unwrap().0;
+        assert_ne!(sparse.block, dense[0].block);
+        pool.give(dense[3], 0);
+        pool.give(dense[4], 0);
+        pool.rested(REST);
+        assert!(pool.best_fits());
+        // The sparse block's range would leave more, and it is under a
+        // quarter full: the hole of the dense block, both pieces.
+        for _ in 0..2 {
+            let p = pool.take(BLOCK / 16, 65536, REST, || None).unwrap().0;
+            assert_eq!(p.block, dense[0].block);
+        }
+        // Full now: the sparse block.
+        let p = pool.take(BLOCK / 16, 65536, REST, || None).unwrap().0;
+        assert_eq!(p.block, sparse.block);
     }
 
     #[test]

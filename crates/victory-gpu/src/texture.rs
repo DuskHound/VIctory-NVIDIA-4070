@@ -3702,6 +3702,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 return None;
             }
             let (buffer, data) = host.upload_buffer(upload_bytes)?;
+            crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TexStaging);
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",

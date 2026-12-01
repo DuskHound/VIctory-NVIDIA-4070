@@ -221,6 +221,7 @@ impl CardCpu {
             }
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
+        crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TitleCopy);
         Some((Self::Shared(buffer), data))
     }
 
@@ -262,9 +263,11 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<CardSide>, counted: &Ato
             return None;
         }
         let (buffer, data) = host.shared_buffer(size)?;
+        crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
         return Some((buffer, data, None));
     }
     let (buffer, data) = host.shared_buffer(size)?;
+    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CardRefused);
     Some(match make_card(size) {
         Some((gpu, on_card)) => (gpu, data, Some((CardCpu::Shared(buffer), on_card))),
         None => (buffer, data, None),
@@ -696,6 +699,7 @@ fn card_for(size: u64) -> Option<CardSide> {
         return None;
     }
     let (buffer, _) = host.shared_buffer(size)?;
+    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::SecondSide);
     CARD_SYSTEM_BYTES.fetch_add(size, Ordering::Relaxed);
     Some((buffer, false))
 }
@@ -1005,6 +1009,7 @@ fn window_card_for(size: u64) -> Option<CardSide> {
     // The second side is system memory: it is counted in the placement ledger, not against
     // the windows' device-local budget.
     let (buffer, _) = host.shared_buffer(size)?;
+    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::SecondSide);
     CARD_SYSTEM_BYTES.fetch_add(size, Ordering::Relaxed);
     Some((buffer, false))
 }
@@ -9671,6 +9676,7 @@ mod land_tests {
     /// is never looked at here), all bytes 0 on the CPU's side.
     fn copy_of(title: usize, len: usize) -> Option<Shadow> {
         let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
+        crate::cardledger::shared_use(&buffer, crate::cardledger::Use::CopyOf);
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
@@ -10836,6 +10842,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         Some(buffer) => (buffer, Arena::OnCard),
         None => {
             let buffer = host.shared_buffer(len)?.0;
+            crate::cardledger::shared_use(&buffer, crate::cardledger::Use::RtSpill);
             ARENA_SPILLED_BYTES.fetch_add(len, Ordering::Relaxed);
             (buffer, Arena::Spilled)
         }
@@ -11478,6 +11485,7 @@ impl ExactStore {
             // Allocate completely outside all locks so list threads never
             // serialize on D3D12 resource creation.
             let (buffer, data) = host()?.shared_buffer(alloc_size)?;
+            crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TitleView);
             crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
