@@ -67,6 +67,7 @@ fn a_copy_held_page_by_page_is_title_memory_on_the_card() {
         sent: Default::default(),
         touched: Default::default(),
         me: Default::default(),
+        nomirror: Default::default(),
         size: BYTES as u64,
         arena: super::Arena::No,
         system: true,
