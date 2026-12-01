@@ -17547,6 +17547,12 @@ impl Meter {
                         slots[9],
                     );
                 }
+                if crate::texture::claim::on() {
+                    tracing::info!(
+                        "slots of textures picked by index passed over in the last 5 seconds as another run of the pass                          worked on them (VICTORY_TEX_PASS_CLAIM=1): {}",
+                        crate::texture::claim::PASSED.swap(0, Ordering::Relaxed)
+                    );
+                }
                 let shown = crate::draw::HEAP_TEXTURE_SHOWN.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 let nothing = crate::draw::HEAP_TEXTURE_NOTHING.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 let ahead_of = crate::draw::HEAP_TEXTURE_BEFORE.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);

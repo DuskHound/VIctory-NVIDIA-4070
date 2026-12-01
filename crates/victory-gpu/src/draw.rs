@@ -4455,6 +4455,11 @@ impl State {
         let mut claim_cache: std::collections::VecDeque<(usize, Option<crate::descriptor::host::TextureRecheck<'_>>)> =
             std::collections::VecDeque::new();
         use crate::descriptor::host::Told;
+        // Slots another run of the frame works on are passed over
+        // (`VICTORY_TEX_PASS_CLAIM=1`, `crate::texture::claim`); let go
+        // after `tells`, so what came of them is told first.
+        let mut slot_claims = (frame_pass && crate::texture::claim::on())
+            .then(|| crate::texture::claim::RunClaims::new(&crate::texture::claim::CLAIMS, std::ptr::from_ref(host) as usize));
         for pos in 0..due.len() {
             let cached_claim = if claim_cache.front().is_some_and(|&(p, _)| p == pos) {
                 claim_cache.pop_front().map(|(_, c)| c)
@@ -4474,6 +4479,11 @@ impl State {
                 // Already left the queue (finished by a concurrent pass, read
                 // through a table, made stale, or overwritten with a non-texture):
                 // nothing to tell back (`TextureQueue::same` would drop it).
+                continue;
+            }
+            if let Some(slot_claims) = slot_claims.as_mut()
+                && !slot_claims.take(index)
+            {
                 continue;
             }
             outcome(slot_outcome::TAKEN);
@@ -5036,6 +5046,10 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        if let Some(mut slot_claims) = slot_claims.take() {
+            slot_claims.release();
+            crate::texture::claim::PASSED.fetch_add(slot_claims.passed, Ordering::Relaxed);
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
