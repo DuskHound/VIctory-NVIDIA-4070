@@ -72,10 +72,13 @@ pub(crate) const MOST_VIEWS: usize = 8;
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Whether the switch is on (`VICTORY_GPU_OWNED=1`, also through
-/// `VICTORY_AB=15,VICTORY_GPU_OWNED`).
+/// `VICTORY_AB=15,VICTORY_GPU_OWNED`), or `VICTORY_LAZY_BACK=1`, which
+/// is this trap with blocks eager for a while after a touch ([`lazy_back`]).
 pub(crate) fn on() -> bool {
-    crate::asked_for!("VICTORY_GPU_OWNED")
+    crate::asked_for!("VICTORY_GPU_OWNED") || lazy_back::on()
 }
+
+pub(crate) mod lazy_back;
 
 /// The blocks owned by the card right now, one for each copy.
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -501,6 +504,7 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     let write = record.ExceptionInformation[0] == 1;
     STATS[if write { 2 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+    lazy_back::faulted(write);
     if materialize_block(block, true, write) {
         EXCEPTION_CONTINUE_EXECUTION
     } else {
@@ -556,15 +560,27 @@ fn read_back(entry: &Entry, at: usize, was_write: bool, aliases: &[(usize, u32)]
         // engine's life, and the `COPY` queue has finished.
         let bytes = unsafe { std::slice::from_raw_parts(engine.bytes.cast_const(), BLOCK) };
         unreserve(aliases);
-        // SAFETY: `at` is the first byte of a 64 KiB block of committed
-        // title memory, its protection just given back.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, BLOCK) };
+        // `VICTORY_LAZY_BACK`: merged as a landing merges, only the bytes
+        // the card changed against those sent up, into title memory and the
+        // copy's CPU side; a title write made after the copy was sent up and
+        // before the block was armed stays.
+        let merged = lazy_back::on() && entry.shadow.merge_from_gpu_owned(at, bytes);
+        if !merged {
+            // SAFETY: `at` is the first byte of a 64 KiB block of committed
+            // title memory, its protection just given back.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, BLOCK) };
+        }
         // The write-watch learns of the bytes after they are in, so the
         // copy's notes can be made newer than it.
         if was_write {
             crate::watch::wrote(at, BLOCK);
         }
-        entry.shadow.sync_from_gpu_owned(at, bytes);
+        if merged {
+            entry.shadow.stamp_from_gpu_owned(at, BLOCK);
+        } else {
+            entry.shadow.sync_from_gpu_owned(at, bytes);
+        }
+        lazy_back::brought();
         true
     };
     if !copied {
@@ -609,7 +625,12 @@ fn materialize_block(block: usize, demote: bool, was_write: bool) -> bool {
         static SAID: Once = Once::new();
         SAID.call_once(|| tracing::warn!("GPU_OWNED: a block came back without a COPY queue; its bytes stay as they were"));
     }
-    if demote && !was_write {
+    if demote && lazy_back::on() {
+        // Eager for a while after any touch, then lazy again.
+        let views: Vec<usize> = aliases.iter().map(|&(view, _)| view / BLOCK).collect();
+        lazy_back::touched(entry.canonical, &views);
+        STATS[3].fetch_add(1, Ordering::Relaxed);
+    } else if demote && !was_write {
         for &(view, _) in &aliases {
             DEMOTED_BITS.set(view / BLOCK);
         }
@@ -710,6 +731,7 @@ pub(crate) fn drop_range(at: usize, len: usize) {
 /// `Arc<Shadow>` can go. With the switch turned off (`VICTORY_AB`), every
 /// block is brought back.
 pub(crate) fn sweep_idle(idle_frames: u64) {
+    lazy_back::tick();
     if !has_any() {
         return;
     }
@@ -746,13 +768,15 @@ pub(crate) fn arm(items: &[(Arc<Shadow>, usize)], fence: u64) -> Option<PendingF
     let slot = pending.state.clone();
     let frame = crate::frame::current();
     let mut seen: Vec<usize> = Vec::new();
+    let mut left = 0;
     for (shadow, address) in items {
         if seen.contains(address) {
             continue;
         }
         seen.push(*address);
-        arm_one(shadow, *address, &slot, frame);
+        left += u64::from(arm_one(shadow, *address, &slot, frame));
     }
+    lazy_back::left(left);
     if !seen.is_empty() {
         STATS[0].fetch_add(seen.len() as u64, Ordering::Relaxed);
         if frame.is_multiple_of(300) {
@@ -766,11 +790,12 @@ pub(crate) fn arm(items: &[(Arc<Shadow>, usize)], fence: u64) -> Option<PendingF
     Some(pending)
 }
 
-/// One block of one submission's declaration.
-fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u64) {
+/// One block of one submission's declaration. Whether it is left on the
+/// card (armed, or armed again for this submission).
+fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u64) -> bool {
     let block = address / BLOCK;
     if is_demoted(block) || !shadow.block_ready_for_gpu_owned(address, address, address + BLOCK) {
-        return;
+        return false;
     }
     if let Some(entry) = entry_of(block) {
         if entry.shadow_id == shadow.id() {
@@ -780,7 +805,7 @@ fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u
             if !entry.gone.load(Ordering::Acquire) {
                 *entry.fence.lock().unwrap_or_else(|e| e.into_inner()) = slot.clone();
                 entry.last_frame.store(frame, Ordering::Release);
-                return;
+                return true;
             }
         } else {
             // Another copy's bytes are under it: bring them back first.
@@ -792,10 +817,10 @@ fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u
         views.push(address);
     }
     if views.len() > MOST_VIEWS {
-        return;
+        return false;
     }
     let Some(card_off) = shadow.offset_in(address as u64) else {
-        return;
+        return false;
     };
     // The guards hold the block read-only, or clean; the trap is ours from
     // here on.
@@ -819,7 +844,7 @@ fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u
             // Another thread armed it while we looked at the views.
             drop(map);
             drop(held);
-            return;
+            return false;
         }
         for &view in &views {
             map.push((view / BLOCK, entry.clone()));
@@ -854,9 +879,10 @@ fn arm_one(shadow: &Arc<Shadow>, address: usize, slot: &Arc<FenceSlot>, frame: u
             OWNED_BITS.clear(view / BLOCK);
         }
         ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
-        return;
+        return false;
     }
     *entry.aliases.lock().unwrap_or_else(|e| e.into_inner()) = done;
+    true
 }
 
 #[cfg(test)]

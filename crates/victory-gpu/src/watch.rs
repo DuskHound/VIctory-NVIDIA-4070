@@ -4954,6 +4954,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         record_write_epoch(at, len);
     }
     crate::texback::remapped(at, len);
+    crate::readwatch::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
@@ -4981,6 +4982,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         record_write_epoch(at, len);
     }
     crate::texback::remapped(at, len);
+    crate::readwatch::remapped(at, len);
     #[cfg(windows)]
     crate::hwrt::title_memory_freed(at, len);
     let mut g = title_memory_changed(at, len);
