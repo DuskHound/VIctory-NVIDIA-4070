@@ -1103,6 +1103,7 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
+        hashed: impl Fn(&Shadow) -> bool,
     ) {
         let source = from.unwrap_or(&self.memory.buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1123,7 +1124,9 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_has_before();
+            // (`hashed`: whether the copy's hashes are made, as the caller
+            // was told when the sends were taken: `crate::host::split2`.)
+            let hashed = hashed(shadow);
             if let Some(was) = state
                 && hashed
                 && (!copy_runs.is_empty() || copy.has_pairs())
@@ -1163,6 +1166,50 @@ impl Own {
                 crate::barstat::rb(list, last);
             }
         }
+    }
+
+    /// `VICTORY_SPLIT_CHECK=1` ([`super::split2::check`]): the bytes this
+    /// submission sends, as they are now (when it is prepared), to be
+    /// compared with what the card is given ([`Own::changed_since`]). Up to
+    /// 64 MiB; a bigger send is not checked.
+    pub(super) fn seal(&self) -> Option<Vec<u8>> {
+        self.copied();
+        let used = usize::try_from(self.used).ok().filter(|&n| n <= 64 << 20)?;
+        // SAFETY: the memory's mapping, `used` bytes of it written by the take.
+        Some(unsafe { std::slice::from_raw_parts(self.memory.data as *const u8, used) }.to_vec())
+    }
+
+    /// Of [`Own::seal`]'s bytes: the first that is no longer as it was, as
+    /// the copy of `dirty` it goes to (its index) and the offset in that copy
+    /// (for a pair: the word it stores); and how many bytes differ.
+    pub(super) fn changed_since(
+        &self,
+        sealed: &[u8],
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    ) -> Option<(Option<(usize, usize)>, usize)> {
+        // SAFETY: as in `seal`; the memory is the submission's until it has run.
+        let now = unsafe { std::slice::from_raw_parts(self.memory.data as *const u8, sealed.len()) };
+        let differ = super::split2::differing(sealed, now)?;
+        let first = differ.0 as u64;
+        let mut at = None;
+        for (i, copy) in self.plan.copies.iter().enumerate().take(dirty.len()) {
+            if let Some(&(a, from, _)) = self.plan.copy_runs(copy).iter().find(|&&(_, from, n)| (from..from + n as u64).contains(&first)) {
+                at = Some((i, a + (first - from) as usize));
+                break;
+            }
+            let pairs = std::iter::once(&copy.pairs).chain(&self.plan.extra[copy.extra.0 as usize..(copy.extra.0 + copy.extra.1) as usize]);
+            for &(p, words) in pairs {
+                if (p..p + u64::from(words) * 8).contains(&first) {
+                    let pair = ((first - p) / 8 * 8 + p) as usize;
+                    let word = sealed.get(pair..pair + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    at = Some((i, word as usize));
+                }
+            }
+            if at.is_some() {
+                break;
+            }
+        }
+        Some((at, differ.1))
     }
 
     /// The memory, to be kept until the submission has run.

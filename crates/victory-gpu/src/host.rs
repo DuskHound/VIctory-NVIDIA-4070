@@ -5761,6 +5761,11 @@ pub(crate) fn off_line() -> bool {
 /// A published submission is sent or the host fails: the sender alone takes
 /// from [`SENDS`] and does every one; a failed send or signal, a lost card or
 /// a panic on it is [`fail`], as on the one thread before.
+///
+/// `VICTORY_SUBMIT_SPLIT=2`: the same, without the four ways mode 1 can
+/// send a wrong frame ([`split2`]): a submission with fills left for later,
+/// blocks left on the card or no send memory of its own is sent by the
+/// line's thread, and the record goes by the hashes its take saw.
 fn split_send() -> bool {
     // With `VICTORY_AB` naming it (diagnostics builds) it goes on and off
     // while the title runs; a submission sent here first waits for those
@@ -5768,7 +5773,7 @@ fn split_send() -> bool {
     // The copy queue is asked for last: only a run with the switch on makes
     // it here, before the first submission is published, and the answer
     // stays (the thread that lands flights takes the same one).
-    crate::asked_for!("VICTORY_SUBMIT_SPLIT")
+    (crate::asked_for!("VICTORY_SUBMIT_SPLIT") || split2::on())
         && relay_exact()
         && relay_copy()
         && send::own()
@@ -5861,6 +5866,15 @@ struct CardTake<'a> {
     /// `VICTORY_PAGE_BUFFERS`: per copy held page by page, the tiles that get memory right
     /// before the list of this take's send goes to the queue (`crate::pagebuf`).
     pages: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::pagebuf::Plan)>,
+    /// `VICTORY_SUBMIT_SPLIT=2` (or the check): the copies of the take that
+    /// had their "before" hashes when it was made, by address, sorted
+    /// ([`split2`], case 4). With mode 2 the record goes by these alone.
+    befores: Option<Vec<usize>>,
+    /// `VICTORY_SPLIT_CHECK=1`: the bytes of the sends as taken
+    /// (`send::Own::seal`), and with no memory of its own the CPU sides'
+    /// dirty bytes as they were at the take (copy index, offset, bytes).
+    sealed: Option<Vec<u8>>,
+    sides: Option<Vec<(usize, usize, Vec<u8>)>>,
 }
 
 /// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
@@ -6091,6 +6105,9 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// `VICTORY_SPLIT_CHECK=1`: its fills' upload memory as published
+    /// (destination, source, bytes), checked before its lists go.
+    fills: Option<Vec<(usize, usize, Vec<u8>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -6147,6 +6164,7 @@ fn wait_sent() {
         sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
     }
     SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    split2::add(split2::stat::WAITED_SENT_US, waiting.elapsed().as_micros() as u64);
 }
 
 /// The thread that sends published submissions ([`split_send`]), in order.
@@ -7952,6 +7970,7 @@ fn recycled(
     Some((buffer, data))
 }
 mod send;
+pub(crate) mod split2;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -8758,6 +8777,39 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        // What the take saw of the copies' hashes ([`split2`], case 4).
+        let befores = (split2::on() || split2::check()).then(|| {
+            let mut had: Vec<usize> = dirty
+                .iter()
+                .map(|(s, _)| s)
+                .chain(declared.iter().map(|d| &d.0))
+                .chain(looked.iter(&declared).map(|l| &l.0))
+                .filter(|s| s.card_has_before())
+                .map(|s| Arc::as_ptr(s) as usize)
+                .collect();
+            had.sort_unstable();
+            had.dedup();
+            had
+        });
+        let (sealed, sides) = if split2::check() {
+            match &own {
+                Some(own) => (own.seal(), None),
+                None => {
+                    let mut sides = Vec::new();
+                    for (i, (shadow, ranges)) in dirty.iter().enumerate() {
+                        for &(a, b) in ranges.iter() {
+                            let mut bytes = vec![0u8; b - a];
+                            // SAFETY: the range lies inside the copy; `bytes` has room.
+                            unsafe { shadow.read_side(a, bytes.as_mut_ptr(), b - a) };
+                            sides.push((i, a, bytes));
+                        }
+                    }
+                    (None, Some(sides))
+                }
+            }
+        } else {
+            (None, None)
+        };
         Some(CardTake {
             declared,
             looked,
@@ -8766,6 +8818,9 @@ impl Host {
             whole,
             own,
             pages,
+            befores,
+            sealed,
+            sides,
         })
     }
 
@@ -8782,7 +8837,25 @@ impl Host {
             whole,
             own,
             pages,
+            befores,
+            sealed,
+            sides,
         } = take;
+        // Whether a copy's hashes are there for this record: with mode 2 as
+        // the take saw them, whatever a later take made since ([`split2`],
+        // case 4); else as they are now, as before (the check counts where
+        // the two differ).
+        let had = |shadow: &crate::shadow::Shadow| -> bool {
+            let now = shadow.card_has_before();
+            let Some(befores) = &befores else {
+                return now;
+            };
+            let then = befores.binary_search(&(std::ptr::from_ref(shadow) as usize)).is_ok();
+            if now != then {
+                split2::add(split2::stat::BEFORES_LATE, 1);
+            }
+            if split2::on() { then && now } else { now }
+        };
         let shared = CARD_SHARED.get()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
@@ -8831,12 +8904,13 @@ impl Host {
                             }
                         }
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
-                            upload_slot.as_ref().and_then(upq::Slot::bounce));
+                            upload_slot.as_ref().and_then(upq::Slot::bounce), |shadow| had(shadow));
                     }
-                    for (shadow, ranges) in &dirty {
+                    for (dirty_at, (shadow, ranges)) in dirty.iter().enumerate() {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
+                        let before = before.filter(|_| had(shadow));
                         if own.is_none() && !ranges.is_empty() {
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
@@ -8845,7 +8919,12 @@ impl Host {
                             } else {
                                 self.snapshot_private_ranges(list, &shadow.buffer, |a, to, n| {
                                     // (In this unsafe block: the range lies inside the copy; `to` has room.)
-                                    shadow.read_side(a, to, n)
+                                    shadow.read_side(a, to, n);
+                                    // `VICTORY_SPLIT_CHECK`: what is read now against the take's ([`split2`], case 2).
+                                    if let Some(sides) = &sides {
+                                        let now = std::slice::from_raw_parts(to.cast_const(), n);
+                                        split2::side_check(sides, dirty_at, shadow.span().0 as usize, a, now, sent_as);
+                                    }
                                 }, ranges, &mut fallback_uploads);
                             }
                         }
@@ -8875,7 +8954,7 @@ impl Host {
                     let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
                     let jobs_cap = (shared.jobs.2 / 8) as u32;
                     for (shadow, ranges) in &dirty {
-                        let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
+                        let (Some(before_gpu), size) = (shadow.card_before_gpu().filter(|_| had(shadow)), shadow.card_hash_size()) else {
                             continue;
                         };
                         // No twin (it cost the card the copy's size again,
@@ -8948,6 +9027,20 @@ impl Host {
                     list.Close()?;
                     if let Some(own) = &own {
                         own.copied();
+                        // `VICTORY_SPLIT_CHECK`: the sends as the card gets them, against the take's.
+                        if let Some(sealed) = &sealed {
+                            split2::add(split2::stat::CHECKED, 1);
+                            if let Some((at, n)) = own.changed_since(sealed, &dirty) {
+                                split2::mismatch(split2::stat::MISMATCH_SENDS, || match at {
+                                    Some((i, offset)) => format!(
+                                        "{n} bytes sent up (take {sent_as}) changed after the take; the first to the copy at {:#x}, title address {:#x}",
+                                        dirty[i].0.span().0,
+                                        dirty[i].0.span().0 as usize + offset
+                                    ),
+                                    None => format!("{n} bytes sent up (take {sent_as}) changed after the take"),
+                                });
+                            }
+                        }
                     }
                     before_send(&self.queue);
                     // `VICTORY_PAGE_BUFFERS`: the tiles this send writes for the first time get
@@ -8985,7 +9078,7 @@ impl Host {
             if ranges.is_empty() {
                 continue;
             }
-            let twin = shadow.card_has_before();
+            let twin = had(shadow);
             let lazy_copy = twin && lazy::on(shadow);
             let start = shadow.span().0 as usize;
             for &(from, to) in normalized_ranges(ranges, &mut scratch.0.ranges) {
@@ -9014,6 +9107,7 @@ impl Host {
             for shadow in declared.iter().map(|d| &d.0).chain(plan._synced.iter()) {
                 if lazy::on(shadow)
                     && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
+                    && had(shadow)
                     && !copies.iter().any(|s| Arc::ptr_eq(s, shadow))
                 {
                     copies.push(shadow);
@@ -9028,7 +9122,7 @@ impl Host {
             }
         }
         for (shadow, from, len) in looked.iter(&declared) {
-            let twin = shadow.card_has_before();
+            let twin = had(shadow);
             if twin && let Some(span) = shadow.card_span(*from, from + len) {
                 scratch.0.prepared.push((shadow.clone(), *from, from + len, span, true, true, false));
             }
@@ -10378,6 +10472,9 @@ impl Host {
             bury(FINISHED.load(Ordering::Acquire));
         }
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if apart || split2::check() || split2::lane_pairs() {
+            split2::maybe_line();
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -10489,6 +10586,24 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        // `VICTORY_SPLIT_CHECK=1`: the fills' upload memory as it was published.
+        if let Some(fills) = h.fills.take() {
+            for (dst, src, was) in fills {
+                // SAFETY: the fill's upload memory, kept with its list until the flight lands.
+                let now = unsafe { std::slice::from_raw_parts(dst as *const u8, was.len()) };
+                if let Some((first, n)) = split2::differing(&was, now) {
+                    split2::mismatch(split2::stat::MISMATCH_FILLS, || {
+                        format!(
+                            "submission {}: {n} of {} bytes of a fill (title memory {src:#x}) changed between publishing and sending, \
+                             first at {:#x} of its upload memory",
+                            h.number,
+                            was.len(),
+                            dst + first
+                        )
+                    });
+                }
+            }
+        }
         // The blocks left on the card are made no-access here, the fence value
         // they wait for published before anything reads them.
         let _gpu_owned = crate::gpu_owned::arm(&h.gpu_owned, h.fence);
@@ -10512,6 +10627,7 @@ impl Host {
         split.part(5);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        split2::add(split2::stat::SENDER_US, began.elapsed().as_micros() as u64);
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -10836,6 +10952,9 @@ impl Host {
         // what they write.
         // Or the reads are done on the card, behind the flights.
         let mut own = if late { self.card_steps(runs, publish && off_line()) } else { None };
+        // The slots left for the sender ([`off_line`]), taken now: the list of
+        // the steps on the card is one of the submission's below.
+        let later_slots = own.as_mut().and_then(card_steps::Taken::slots);
         ahead.part(12);
         next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
@@ -11135,6 +11254,41 @@ impl Host {
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
         let flown = late && relay();
+        // `VICTORY_SUBMIT_SPLIT`: fills left for later and blocks left on the
+        // card go with the submission only when it is sent here ([`split2`],
+        // cases 1 and 3): with mode 2 such a submission is not published, and
+        // is sent here behind every one published; with mode 1 the check counts
+        // them.
+        let put_off_fills = own.as_ref().is_some_and(|own| !own.put_off().is_empty());
+        let kept = if publish {
+            split2::keep_before_take(!put_beside.is_empty(), put_off_fills, !batch.gpu_owned.is_empty() && crate::gpu_owned::on())
+        } else {
+            None
+        };
+        let publish = match kept {
+            Some(why) if split2::on() => {
+                split2::add(split2::stat::KEPT + why as usize, 1);
+                wait_sent();
+                false
+            }
+            Some(why) => {
+                if split2::check() {
+                    let stat = if why == split2::Keep::GpuOwned { split2::stat::ARMED_LATE } else { split2::stat::DROPPED_FILLS };
+                    split2::mismatch(stat, || match why {
+                        split2::Keep::GpuOwned => format!(
+                            "submission {this_submission}: {} blocks left on the card are armed by the sender, after it was published",
+                            batch.gpu_owned.len()
+                        ),
+                        _ => format!(
+                            "submission {this_submission}: its fills left for later ({why:?}) are never made: it is published, and only \
+                             the sending here makes them"
+                        ),
+                    });
+                }
+                publish
+            }
+            None => publish,
+        };
         // (Published: the thread that sends it waits, for the flights it sent.)
         if flown && !publish && self.card_results_low() {
             snapped(&mut snapping);
@@ -11152,7 +11306,7 @@ impl Host {
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
-        let (card, take) = if publish {
+        let (mut card, mut take) = if publish {
             (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
         } else {
             (self.card_before(&declared, &picked, flown), None)
@@ -11164,6 +11318,28 @@ impl Host {
         if let Some(own) = take.as_ref().and_then(|t| t.own.as_ref()) {
             own.copied();
         }
+        // Mode 2: a take with bytes to send and no memory of its own for them is
+        // recorded now, by this thread, before the next submission's refreshes
+        // write the CPU sides it reads ([`split2`], case 2): behind every one
+        // published (its number is above theirs), as the sender would have, and
+        // the submission is sent here.
+        let own_none = publish
+            && split2::on()
+            && take.as_ref().is_some_and(|t| t.own.is_none() && t.dirty.iter().any(|(_, r)| !r.is_empty()));
+        let publish = match split2::keep_after_take(own_none) {
+            Some(_) => {
+                split2::add(split2::stat::KEPT + split2::Keep::OwnNone as usize, 1);
+                wait_sent();
+                if flown && self.card_results_low() {
+                    // (As the sender: until the flights ahead have landed. This
+                    // one is not in the line yet; every one there is ahead.)
+                    sender_wait(|line| !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(_))));
+                }
+                card = take.take().and_then(|t| self.card_record(t, None, flown));
+                false
+            }
+            _ => publish,
+        };
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             let carded = card.is_some() || take.is_some();
@@ -11178,7 +11354,55 @@ impl Host {
             lists.push(Some(check));
         }
         split.part(4);
+        // `VICTORY_LANE_PAIRS=1`: what this preparing read and wrote ([`split2::Touch`]).
+        if late && split2::lane_pairs() {
+            let mut touch = split2::Touch {
+                unknown: waited_for_flights || settled_for_sweep || !settled.is_zero() || own.is_some() || !put_beside.is_empty(),
+                ..Default::default()
+            };
+            for list in runs {
+                for step in &list.deferred().copies {
+                    match step {
+                        Step::Refresh(shadow, ..) | Step::GpuWrite(shadow, ..) | Step::GpuOwned(shadow, ..) => {
+                            touch.copies.push(std::sync::Arc::as_ptr(shadow) as usize);
+                        }
+                        Step::Texture(staging) => touch.copies.push(std::sync::Arc::as_ptr(staging) as usize),
+                        Step::Copy(..) | Step::Run(_) | Step::Placed(_) => touch.title_writes = true,
+                        Step::Fill(..) | Step::Host(..) | Step::Plane(..) => touch.title_reads = true,
+                    }
+                }
+            }
+            for (shadow, _) in &declared {
+                touch.copies.push(std::sync::Arc::as_ptr(shadow) as usize);
+            }
+            split2::note_pair(touch.seal(), started.elapsed().as_micros() as u64);
+        }
+        if late {
+            split2::add(split2::stat::SUBMISSIONS, 1);
+            split2::add(split2::stat::PREP_US, started.elapsed().saturating_sub(settled).as_micros() as u64);
+        }
         if publish {
+            split2::add(split2::stat::PUBLISHED, 1);
+            // `VICTORY_SPLIT_CHECK=1`: the fills made on the CPU, as published,
+            // to be compared with what the card is given (up to 8 MiB).
+            let fills = split2::check().then(|| {
+                let mut fills = Vec::new();
+                let mut total = 0usize;
+                for list in runs {
+                    for (i, step) in list.deferred().copies.iter().enumerate() {
+                        if let &Step::Fill(dst, src, len, _) = step
+                            && !own.as_ref().is_some_and(|own| own.takes(list, i))
+                            && !beside::has(&put_beside, list, i)
+                            && total + len <= 8 << 20
+                        {
+                            total += len;
+                            // SAFETY: the fill's upload memory, `len` bytes, written by now.
+                            fills.push((dst, src, unsafe { std::slice::from_raw_parts(dst as *const u8, len) }.to_vec()));
+                        }
+                    }
+                }
+                fills
+            });
             // Its fence value now, under the lock: what is sent later, by
             // any thread, signals a higher one.
             *submitted += 1;
@@ -11202,7 +11426,8 @@ impl Host {
                 flown,
                 gpu_owned: std::mem::take(&mut batch.gpu_owned),
                 heaps: heaps_synced,
-                slots: own.as_mut().and_then(card_steps::Taken::slots),
+                slots: later_slots,
+                fills,
             };
             let sent = Sent {
                 number: this_submission,
@@ -11226,6 +11451,12 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // The slots its steps on the card fill, if they were left for the
+        // sender and the submission was kept here after all ([`split2`]):
+        // after the records, as the sender writes them.
+        if let Some(slots) = later_slots {
+            slots.write();
+        }
         split.part(15);
         let prepared = std::time::Instant::now();
         next("submit: sending");
