@@ -4780,6 +4780,45 @@ impl HostHeap {
             .collect()
     }
 
+    /// For texture residency (`crate::resource`'s `texres`,
+    /// `VICTORY_TEX_RESIDENCY=1`): every slot (title or dynamic) showing one
+    /// of the host textures `raws`, as (index, raw, whether it is a title
+    /// slot of a view heap, its table stamp without [`TABLED_READ`]: the
+    /// frame plus one, in 31 bits, in which a draw's table last showed it;
+    /// 0 never). Only looks.
+    pub(crate) fn slots_stamped(&self, raws: &std::collections::HashSet<usize>) -> Vec<(u32, usize, bool, u32)> {
+        self.kept
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let i = i as u32;
+                let raw = {
+                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                };
+                if !raws.contains(&raw) {
+                    return None;
+                }
+                let title = i < self.count && !self.sampler;
+                Some((i, raw, title, self.tabled_stamp(i) & !TABLED_READ))
+            })
+            .collect()
+    }
+
+    /// For texture residency: what slot `index` shows now (raw pointer)
+    /// and its table stamp as [`HostHeap::slots_stamped`] gives it.
+    pub(crate) fn slot_stamped(&self, index: u32) -> (Option<usize>, u32) {
+        (self.raw_in(index), self.tabled_stamp(index) & !TABLED_READ)
+    }
+
+    /// For texture residency: a texture evicted to its tiny copy is read
+    /// again; the next draw that picks from this heap runs a texture pass
+    /// first ([`HostHeap::hurry_pass`]) so that its whole copy is made and
+    /// shown as soon as it can be.
+    pub(crate) fn hurry_residency(&self) {
+        self.hurry.pending.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// [`HostHeap::slots_showing`] again for one slot found there, when the
     /// look ran a while ago (`crate::resource` slot eviction aside,
     /// `VICTORY_SLOT_EVICT_ASIDE`; memory stack by skornuta,
@@ -7994,7 +8033,7 @@ impl HostHeap {
     /// texture (or the neutral one) for draws that read the new one.
     pub(crate) fn hurry_pass(&self, frame: u64) -> Option<std::sync::MutexGuard<'_, ()>> {
         use std::sync::atomic::Ordering::Relaxed;
-        if !hurry_on() || self.hurry.pending.load(Relaxed) == 0 {
+        if !(hurry_on() || crate::resource::tex_residency_on()) || self.hurry.pending.load(Relaxed) == 0 {
             return None;
         }
         if self.hurry.frame.swap(frame, Relaxed) != frame {
@@ -8023,9 +8062,11 @@ impl HostHeap {
     }
 
     /// The guard the frame's own texture pass holds while it runs, with
-    /// `VICTORY_KEEP_SHOWN=3` (no hurry pass runs beside it); else none.
+    /// `VICTORY_KEEP_SHOWN=3` or `VICTORY_TEX_RESIDENCY=1` (no hurry pass
+    /// runs beside it); else none.
     pub(crate) fn texture_pass_guard(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
-        hurry_on().then(|| self.hurry.pass.lock().unwrap_or_else(|e| e.into_inner()))
+        (hurry_on() || crate::resource::tex_residency_on())
+            .then(|| self.hurry.pass.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 

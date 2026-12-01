@@ -1185,6 +1185,9 @@ const SMALL_PER_PASS: u32 = 512;
 /// Bytes (whole console layouts) of textures made small that a pass with room
 /// lets grow to their levels at most (`crate::resource::grow_small`).
 const GROW_PER_PASS: u64 = 64 << 20;
+/// [`GROW_PER_PASS`] with texture residency (`VICTORY_TEX_RESIDENCY=1`),
+/// which keeps the room for them.
+const GROW_PER_PASS_RESIDENCY: u64 = 256 << 20;
 /// Free bytes of the texture pool kept when copies made small grow there with
 /// the card short of room (`grow_small`).
 const GROW_KEEP_FREE: u64 = 512 << 20;
@@ -4322,7 +4325,13 @@ impl State {
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
-            if room {
+            if room && crate::resource::tex_residency_on() {
+                // Texture residency made the room: the textures made small
+                // for want of room grow first, and more of them a pass,
+                // then the slots held back are due.
+                crate::resource::grow_small(GROW_PER_PASS_RESIDENCY);
+                host.texture_slots_room(frame);
+            } else if room {
                 host.texture_slots_room(frame);
                 // And the textures made small for want of room get their
                 // levels, a part each pass (their copies are made at the
@@ -4727,7 +4736,22 @@ impl State {
                     // its slot shows it, blurred, not the neutral texture or
                     // the texture it showed before; it grows when there is
                     // room (`resource::grow_small`).
+                    // A texture evicted to its tiny copy by texture
+                    // residency: that copy is made whatever the room (it
+                    // is tiny), so that its slots let the whole one go.
+                    let tiny = !first_upload
+                        && crate::resource::tex_residency_watching()
+                        && match &held {
+                            Some(View::Shader(object, _)) => crate::resource::tex_residency_evicted(*object as This),
+                            Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                crate::resource::texture_at(address, resource)
+                                    .is_some_and(crate::resource::tex_residency_evicted)
+                            }),
+                            _ => false,
+                        };
                     let small = !first_upload
+                        && !tiny
                         && if small_made >= SMALL_PER_PASS {
                             crate::resource::SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
                             false
@@ -4760,7 +4784,7 @@ impl State {
                         };
                     if small {
                         small_made += 1;
-                    } else if !first_upload {
+                    } else if !first_upload && !tiny {
                         refused += 1;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {

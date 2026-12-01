@@ -2296,6 +2296,155 @@ pub(crate) fn slot_use(
     out
 }
 
+/// A slot that shows a host texture, as texture residency remembers it
+/// (`crate::resource`'s `texres`, `VICTORY_TEX_RESIDENCY=1`).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WatchSlot {
+    pub(crate) heap: usize,
+    pub(crate) heap_id: u64,
+    pub(crate) index: u32,
+}
+
+/// When the slots that show one host texture were last used, for texture
+/// residency. A slot counts as used in a frame only when a draw's table
+/// showed it then (the table binds it directly) or a shader marked it then
+/// (`crate::sampled`: it sampled the texture through it); a slot that only
+/// points at the texture does not.
+#[cfg(windows)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LastUse {
+    /// Slots that show it.
+    pub(crate) slots: u32,
+    /// One of them is no title slot of a view heap (a list's dynamic slot,
+    /// a sampler heap's), or the marks cannot say for it: its use is not
+    /// known, and the texture is never evicted.
+    pub(crate) unknown: bool,
+    /// The last frame in which one of them was used (0: none known).
+    pub(crate) last: u64,
+    /// The title slots, to look at again cheaply while it is evicted.
+    pub(crate) watch: Vec<WatchSlot>,
+}
+
+#[cfg(windows)]
+impl LastUse {
+    /// What one slot adds: whether it is a title slot of a view heap, the
+    /// frame a draw's table last showed it (`None`: never), and what the
+    /// marks say (`None`: they cannot say; `Some(None)`: never marked).
+    pub(crate) fn add(&mut self, title: bool, tabled: Option<u64>, marked: Option<Option<u64>>) {
+        self.slots += 1;
+        if !title {
+            self.unknown = true;
+            return;
+        }
+        if let Some(frame) = tabled {
+            self.last = self.last.max(frame);
+        }
+        match marked {
+            None => self.unknown = true,
+            Some(Some(frame)) => self.last = self.last.max(frame),
+            Some(None) => {}
+        }
+    }
+}
+
+/// The frame a table stamp ([`host::HostHeap::slots_stamped`]: the frame
+/// plus one in 31 bits; 0 never) is of, seen from frame `frame`.
+#[cfg(windows)]
+pub(crate) fn tabled_frame(stamp: u32, frame: u64) -> Option<u64> {
+    const MASK: u32 = 0x7fff_ffff;
+    let stamp = stamp & MASK;
+    if stamp == 0 {
+        return None;
+    }
+    let now = (frame as u32).wrapping_add(1) & MASK;
+    let age = now.wrapping_sub(stamp) & MASK;
+    Some(frame.saturating_sub(u64::from(age)))
+}
+
+/// For texture residency: when the slots that show the host textures `raws`
+/// were last used ([`LastUse`]), by raw pointer, seen from frame `frame`.
+/// The marks speak for a slot only once a readback of them completed in
+/// frame `marks_from` or later. A texture no slot shows is not in it. Only
+/// looks.
+#[cfg(windows)]
+pub(crate) fn last_use(
+    raws: &std::collections::HashSet<usize>,
+    frame: u64,
+    marks_from: u64,
+) -> std::collections::HashMap<usize, LastUse> {
+    let mut out: std::collections::HashMap<usize, LastUse> = std::collections::HashMap::new();
+    if raws.is_empty() {
+        return out;
+    }
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        let heap_id = host.id();
+        for (index, raw, title, stamp) in host.slots_stamped(raws) {
+            let marked = crate::sampled::last_marked(index, marks_from);
+            let entry = out.entry(raw).or_default();
+            entry.add(title, tabled_frame(stamp, frame), marked);
+            if title {
+                entry.watch.push(WatchSlot { heap: at, heap_id, index });
+            }
+        }
+    }
+    out
+}
+
+/// For texture residency: of the slots `watch`, those that still show one
+/// of the host textures `raws`: the latest frame after `since` in which
+/// one of them was used (as [`LastUse`] counts use), with the raw pointer
+/// that slot showed then; `None`: none used since.
+#[cfg(windows)]
+pub(crate) fn watched_use(watch: &[WatchSlot], raws: &[usize], since: u64, frame: u64) -> Option<(u64, usize)> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut best: Option<(u64, usize)> = None;
+    for slot in watch {
+        if !heaps.iter().any(|&(_, _, h)| h == slot.heap) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(slot.heap as *const Heap) }.host.get() else {
+            continue;
+        };
+        if host.id() != slot.heap_id {
+            continue;
+        }
+        let (Some(raw), stamp) = host.slot_stamped(slot.index) else {
+            continue;
+        };
+        if !raws.contains(&raw) {
+            continue;
+        }
+        let tabled = tabled_frame(stamp, frame).unwrap_or(0);
+        let marked = crate::sampled::last_marked(slot.index, 0).flatten().unwrap_or(0);
+        let used = tabled.max(marked);
+        if used > since && best.is_none_or(|(f, _)| used > f) {
+            best = Some((used, raw));
+        }
+    }
+    best
+}
+
+/// For texture residency: every view heap runs a texture pass before the
+/// next draw that picks from it ([`host::HostHeap::hurry_residency`]).
+#[cfg(windows)]
+pub(crate) fn hurry_residency() {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            host.hurry_residency();
+        }
+    }
+}
+
 /// For slot eviction aside (`crate::resource`, `VICTORY_SLOT_EVICT_ASIDE`):
 /// whether every one of `slots`, found by
 /// [`evictable_slots`] a while ago to show host texture `raw`, still does

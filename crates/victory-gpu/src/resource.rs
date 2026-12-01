@@ -17,6 +17,37 @@ use victory_formats::texture;
 #[cfg(windows)]
 mod demote;
 
+/// `VICTORY_TEX_RESIDENCY=1`: the card kept under a target by evicting the
+/// textures no shader sampled for longest whole, to tiny copies.
+#[cfg(windows)]
+mod texres;
+
+/// Whether texture residency is on (`VICTORY_TEX_RESIDENCY=1` with
+/// `VICTORY_SAMPLED_MARKS=1`).
+#[cfg(windows)]
+pub(crate) fn tex_residency_on() -> bool {
+    texres::on()
+}
+
+/// Whether texture residency has textures evicted to their tiny copies.
+#[cfg(windows)]
+pub(crate) fn tex_residency_watching() -> bool {
+    texres::watching()
+}
+
+/// A readback of the sampled marks completed (`crate::sampled`).
+#[cfg(windows)]
+pub(crate) fn tex_residency_poke() {
+    texres::poke();
+}
+
+/// Whether title texture `this` is evicted to its tiny copy by texture
+/// residency: its tiny copy is made whatever the room.
+#[cfg(windows)]
+pub(crate) fn tex_residency_evicted(this: This) -> bool {
+    texres::evicted_tiny(this)
+}
+
 use crate::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
     guid,
@@ -3115,6 +3146,12 @@ fn face_headroom_bytes() -> u64 {
 /// available backend caps this at 80 % to leave more room for other GPU work.
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
+    // Texture residency keeps the card at its target by evicting what no
+    // shader samples: the room it makes is room for the textures waiting
+    // (the face headroom is kept inside the target, as inside the line).
+    if texres::on() {
+        return texres::target(budget) + face_headroom_bytes();
+    }
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let percent = if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
         Some(room_percent())
@@ -3683,6 +3720,7 @@ pub(crate) fn let_go_idle() {
     let flush = FLUSH_ASKED.swap(0, Relaxed);
     // (Its own thread, started once; nothing when off.)
     demote::start();
+    texres::start();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;

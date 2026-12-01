@@ -222,7 +222,9 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
         consume_readback(m, copy_frame);
         m.pending_fence.store(0, Release);
     }
-    let cadence = sweep_cadence(crate::descriptor::host::any_held_textures());
+    // (Texture residency watching textures evicted to their tiny copies:
+    // the quick cadence, so that one read again is back within frames.)
+    let cadence = sweep_cadence(crate::descriptor::host::any_held_textures() || crate::resource::tex_residency_watching());
     let last = m.last_copy_frame.load(Relaxed);
     if frame < last.saturating_add(cadence) {
         return false;
@@ -291,6 +293,8 @@ fn consume_readback(m: &Marks, frame: u64) {
             PENDING_AGAIN_ANY.store(true, Relaxed);
         }
     }
+    // Texture residency looks at the slots of its evicted textures now.
+    crate::resource::tex_residency_poke();
     let now = crate::host::now_ms();
     if now >= LAST_LOG_MS.load(Relaxed) + 5000 {
         LAST_LOG_MS.store(now, Relaxed);
@@ -347,6 +351,27 @@ impl ReadbackHistory {
         marked
     }
 
+    /// The frame of the last completed readback that had slot `index`
+    /// marked (`Some(None)`: none had), or `None` when the marks cannot say:
+    /// no readback completed in frame `from` or later yet, a slot past the
+    /// marks, or a scan writing it now.
+    fn last_marked(&self, index: u32, from: u64) -> Option<Option<u64>> {
+        let completed = self.completed.load(Acquire);
+        if completed == 0 || completed < from {
+            return None;
+        }
+        let stamp = self.seen.get(index as usize)?.load(Relaxed);
+        if stamp == 0 {
+            return Some(None);
+        }
+        let age = (completed as u32).max(1).wrapping_sub(stamp);
+        // (A scan in progress may have written a newer frame: not known.)
+        if (age as i32) < 0 {
+            return None;
+        }
+        Some(Some(completed.saturating_sub(u64::from(age))))
+    }
+
     fn marked_since(&self, index: u32, cutoff: impl FnOnce(u64) -> u64) -> Option<bool> {
         let completed = self.completed.load(Acquire);
         let cutoff = cutoff(completed);
@@ -366,6 +391,14 @@ impl ReadbackHistory {
 /// Whether a shader marked slot `index` in frame `cutoff` or later.
 pub(crate) fn sampled_since(index: u32, cutoff: u64) -> Option<bool> {
     MARKS.get()?.as_ref()?.history.marked_since(index, |_| cutoff)
+}
+
+/// For texture residency (`crate::resource`'s `texres`): the frame of the
+/// last completed readback in which a shader had marked slot `index`
+/// (`Some(None)`: never), or `None` when the marks cannot say (off, no
+/// readback completed in frame `from` or later).
+pub(crate) fn last_marked(index: u32, from: u64) -> Option<Option<u64>> {
+    MARKS.get()?.as_ref()?.history.last_marked(index, from)
 }
 
 /// Whether the slot was marked in the latest completed sample's lookback
@@ -420,6 +453,20 @@ mod tests {
         assert_eq!(latest(0), Some(false));
         assert_eq!(latest(4), Some(true));
         assert_eq!(history.marked_since(33, |_| 20), Some(true));
+    }
+
+    #[test]
+    fn the_last_mark_is_the_frame_of_its_readback() {
+        let history = super::ReadbackHistory::new(64);
+        assert_eq!(history.last_marked(0, 0), None, "no readback yet");
+        history.consume(30, &[1, 0], |_| {});
+        assert_eq!(history.last_marked(0, 0), Some(Some(30)));
+        assert_eq!(history.last_marked(1, 0), Some(None));
+        assert_eq!(history.last_marked(0, 31), None, "a readback this old cannot speak for frame 31 on");
+        history.consume(60, &[2, 0], |_| {});
+        assert_eq!(history.last_marked(0, 0), Some(Some(30)));
+        assert_eq!(history.last_marked(1, 40), Some(Some(60)));
+        assert_eq!(history.last_marked(64, 0), None, "past the marks");
     }
 
     #[test]
