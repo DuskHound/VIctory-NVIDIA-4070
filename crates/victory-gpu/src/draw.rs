@@ -2805,6 +2805,7 @@ impl State {
         const RENDER_TARGET: u32 = 0x4;
         if !self.targets_synced {
             for &t in &self.targets {
+                list.target_written(t as This);
                 crate::list::ensure_state(list, t as This, RENDER_TARGET);
                 crate::readwatch::written(t as This, crate::readwatch::TARGET);
             }

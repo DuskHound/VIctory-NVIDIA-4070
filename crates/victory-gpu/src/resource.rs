@@ -136,6 +136,14 @@ pub(crate) fn readback_test_descriptions() -> (HeapProperties, ResourceDesc) {
     )
 }
 
+/// As [`readback_test_descriptions`], a 256x256 R8_UNORM render target: the
+/// kind the title's water reads on the CPU (#4533).
+#[cfg(test)]
+pub(crate) fn target_readback_test_descriptions() -> (HeapProperties, ResourceDesc) {
+    let (heap, desc) = readback_test_descriptions();
+    (heap, ResourceDesc { format: 61, flags: 1, ..desc })
+}
+
 const _: () = assert!(size_of::<HeapProperties>() == 20);
 const _: () = assert!(size_of::<HeapDesc>() == 48);
 // normal_placed (descriptor.rs) clears the padding words on either side of these spans.

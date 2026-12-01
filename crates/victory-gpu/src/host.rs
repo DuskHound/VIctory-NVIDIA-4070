@@ -12462,6 +12462,25 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
+        self.want_back(resource);
+    }
+
+    /// A draw being prepared renders into title texture `resource`, or a
+    /// clear clears it: as [`Self::texture_written`]. Only unordered access
+    /// was copied back before, but the title's CPU also reads targets: its
+    /// water reads a 256x256 R8_UNORM target around the player from two
+    /// places in its code, about ten times a second, and found memory nothing
+    /// had written, so rivers and pools pushed the player and vehicles out
+    /// (#4533). `VICTORY_TEXTURE_BACK_TARGETS=0`: targets are not copied back.
+    pub(crate) fn target_written(&self, resource: crate::object::This) {
+        if crate::toggled!("VICTORY_TEXTURE_BACK_TARGETS") {
+            self.want_back(resource);
+        }
+    }
+
+    /// Title texture `resource` is written on the card: if it is of a kind
+    /// copied back ([`crate::texback`]), the list copies it when it closes.
+    fn want_back(&self, resource: crate::object::This) {
         if !crate::texback::wanted(resource) {
             return;
         }
