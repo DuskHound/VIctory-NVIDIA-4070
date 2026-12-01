@@ -566,7 +566,7 @@ pub(crate) fn single_view() -> bool {
 }
 
 /// Activations, by where they were recorded, and what followed them.
-static EVENTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static EVENTS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 const EV_IN_LIST: usize = 0;
 const EV_PRELUDE: usize = 1;
 const EV_DISCARDS: usize = 2;
@@ -607,6 +607,9 @@ const EV_LAYER_REVIVALS: usize = 16;
 /// both read what the console reads there.
 const EV_CONFLICT_LAYER_STAND_IN: usize = 17;
 const EV_CONFLICT_LAYER_VOUCHED: usize = 18;
+/// In-list activations with the aliasing barrier only: the texture's own
+/// write was still the last on every page ([`Touch::kept`]).
+const EV_KEPT: usize = 19;
 /// Aliased textures alive and the bytes their host layouts span.
 static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -965,6 +968,15 @@ pub(crate) struct Touch {
     pub(crate) conflict: Option<ReadConflict>,
     /// The write that activates it sets every texel: no discard.
     pub(crate) init: bool,
+    /// Mode 2: the texture's own write was the last write on every one of
+    /// its pages in this list, and since then other textures only read
+    /// them or moved to read states ([`ListAliasTracker::record_use_site`]):
+    /// its memory and compression data are still its own, so the
+    /// activation is the aliasing barrier only, no discard. A discard there
+    /// threw away the whole texture where the console loses nothing (a
+    /// texture blended into or written in part after another texture's
+    /// read of a shared page, often a stale table slot).
+    pub(crate) kept: bool,
 }
 
 /// Per-command-list tracker for aliased transient RTs.
@@ -1296,6 +1308,12 @@ impl<T: Clone> ListAliasTracker<T> {
         if self.check_reads {
             self.note_vouch(serial, fp, is_write || matches!(via, Via::Bind | Via::Other));
         }
+        // Mode 2: whether this list's last write on every page of it is
+        // its own (asked before this write is added).
+        let own_pages = self.strict && is_write && {
+            let (other, unwritten) = self.split_by_local_writes(serial, fp);
+            other.is_none() && unwritten.is_empty() && !fp.ranges.is_empty()
+        };
         let (mut had_other, mut had_same) = (false, false);
         for &(start, count) in &fp.ranges {
             if count == 0 {
@@ -1345,16 +1363,21 @@ impl<T: Clone> ListAliasTracker<T> {
             {
                 c.wrote = true;
             }
-            return Touch { activate: is_write && had_other, conflict, init };
+            let activate = is_write && had_other;
+            let kept = activate && own_pages && !init;
+            if kept {
+                EVENTS[EV_KEPT].fetch_add(1, Ordering::Relaxed);
+            }
+            return Touch { activate, conflict, init, kept };
         }
         if !is_write {
-            return Touch { activate: false, conflict, init: false };
+            return Touch { activate: false, conflict, init: false, kept: false };
         }
         if self.writes.last().is_none_or(|w| w.serial != serial) {
             self.writes.push(FinalWrite { serial, footprint: fp.clone(), via });
         }
         if had_other {
-            return Touch { activate: true, conflict, init };
+            return Touch { activate: true, conflict, init, kept: false };
         }
         if !had_same {
             self.prelude_candidates.push(FirstWrite {
@@ -1365,7 +1388,7 @@ impl<T: Clone> ListAliasTracker<T> {
                 init,
             });
         }
-        Touch { activate: false, conflict, init }
+        Touch { activate: false, conflict, init, kept: false }
     }
 
     /// At submission, before [`ListAliasTracker::resolve_prelude`] adds this
@@ -1856,7 +1879,11 @@ pub(crate) fn report(frame: u64) {
         // unordered access only, and those whose first write is a clear
         // of every texel.
         activations_uav_only = take(&EVENTS[EV_UAV_ONLY]),
+        // (Counts the kept ones below too.)
         activations_init_by_clear = take(&EVENTS[EV_INIT_BY_CLEAR]),
+        // In-list activations with the barrier only: the texture's own
+        // write was still the last on all its pages (others only read).
+        activations_kept = take(&EVENTS[EV_KEPT]),
         without_init = take(&EVENTS[EV_NO_INIT]),
         late_reads_skipped = take(&EVENTS[EV_LATE_SKIPPED]),
         // Reads of tiles another texture wrote since. Hazards (0 is what
@@ -1880,6 +1907,12 @@ pub(crate) fn report(frame: u64) {
         conflicts_layer_vouched = take(&EVENTS[EV_CONFLICT_LAYER_VOUCHED]),
         layer_sites = %layer_sites,
         console_same = bind + other,
+        // The same reads seen from the host: D3D12 leaves another
+        // resource's tiles undefined for this one (its own layout and
+        // compression data, and the discard of its activation), so these
+        // read what the console reads only if the title ignores what it
+        // reads there (a stale slot). Not 0: aliasing can show garbage.
+        host_undefined_reads = bind + other,
         conflicts_bound = bind,
         conflicts_copied = other,
         conflicts_bound_writer = take(&EVENTS[EV_CONFLICT_BOUND_WRITER]),
@@ -2905,6 +2938,66 @@ mod strict_tests {
         assert!(!l2.record_touch(2, &2, &fp, SRV));
         assert!(!l2.record_touch(2, &2, &fp, RTV));
         assert_eq!(l2.resolve_prelude(&mut owners), vec![2]);
+    }
+
+    #[test]
+    fn strict_keeps_a_texture_others_only_read_since_its_own_write() {
+        // A written, B (sharing page 6) only read, A written again (a
+        // blend or a partial write): the barrier only, A's bytes kept.
+        let a = AliasFootprint::new(3, &[4, 5, 6]);
+        let b = AliasFootprint::new(3, &[6, 7]);
+        let mut l = ListAliasTracker::<u64>::new(true);
+        let t = l.record_use(10, &10, &a, RTV, Via::Bind);
+        assert!(!t.activate && !t.kept);
+        assert!(!l.record_use(11, &11, &b, SRV, Via::Bind).activate);
+        let t = l.record_use(10, &10, &a, RTV, Via::Bind);
+        assert!(t.activate, "another texture touched its pages");
+        assert!(t.kept, "but only read them: no discard");
+        // A barrier of B's to a read state changes nothing either.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(10, &10, &a, UAV, Via::Bind);
+        l.record_use(11, &11, &b, SRV, Via::Barrier);
+        let t = l.record_use(10, &10, &a, UAV, Via::Bind);
+        assert!(t.activate && t.kept);
+    }
+
+    #[test]
+    fn strict_discards_where_another_texture_wrote_or_the_list_did_not_write_it() {
+        let a = AliasFootprint::new(3, &[4, 5, 6]);
+        let b = AliasFootprint::new(3, &[6, 7]);
+        // B wrote page 6 after A: A's write is a full activation.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(10, &10, &a, RTV, Via::Bind);
+        l.record_use(11, &11, &b, RTV, Via::Bind);
+        let t = l.record_use(10, &10, &a, RTV, Via::Bind);
+        assert!(t.activate && !t.kept);
+        // A read first, B read, A written: this list never wrote A's pages,
+        // what the lists before left there is unknown here: discarded.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(10, &10, &a, SRV, Via::Bind);
+        l.record_use(11, &11, &b, SRV, Via::Bind);
+        let t = l.record_use(10, &10, &a, RTV, Via::Bind);
+        assert!(t.activate && !t.kept);
+        // A wrote only some of its pages in the list (a copy into one
+        // footprint, then the whole): not kept either.
+        let part = AliasFootprint::new(3, &[4]);
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(12, &12, &part, RTV, Via::Bind);
+        l.record_use(10, &10, &a, RTV, Via::Bind);
+        l.record_use(11, &11, &b, SRV, Via::Bind);
+        let t = l.record_use(12, &12, &part, RTV, Via::Bind);
+        assert!(t.activate && !t.kept, "page 4's last write is texture 10's");
+        // A whole clear is the initialisation: activated, not counted kept.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(10, &10, &a, RTV, Via::Bind);
+        l.record_use(11, &11, &b, SRV, Via::Bind);
+        let t = l.record_use_init(10, &10, &a, RTV, Via::Other, true);
+        assert!(t.activate && t.init && !t.kept);
+        // Mode 1 never keeps (it never discards).
+        let mut l = ListAliasTracker::<u64>::new(false);
+        l.record_use(10, &10, &a, RTV, Via::Bind);
+        l.record_use(11, &11, &b, SRV, Via::Bind);
+        assert!(!l.record_use(10, &10, &a, RTV, Via::Bind).kept);
     }
 
     #[test]

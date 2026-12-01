@@ -12671,7 +12671,9 @@ impl HostList {
             // starts the texture over: it is activated, in the list or its
             // prelude.
             // (A read through a table slot the sampled marks show unsampled
-            // is told apart; a whole clear is the initialisation itself.)
+            // is told apart; a whole clear is the initialisation itself; a
+            // texture whose own write is still the last on all its pages in
+            // this list is kept, the barrier only: `Touch::kept`.)
             let touch = tracker.record_use_site(
                 copy.serial,
                 &copy,
@@ -12690,7 +12692,7 @@ impl HostList {
                     // Recorded once the caller's barriers are: a texture the
                     // same batch moves out of a write state may still be
                     // resolved into these tiles by them.
-                    self.activations.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), touch.init));
+                    self.activations.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), touch.init || touch.kept));
                 } else {
                     let barrier = crate::alias_rt::aliasing_barrier(texture);
                     // SAFETY: open command list and live aliased reserved texture.

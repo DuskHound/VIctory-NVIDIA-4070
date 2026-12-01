@@ -79,8 +79,13 @@ const SETTINGS: &[(&str, &str)] = &[
     // RTX 5070, 2026-12-01: commit 29.4-29.6 GB against 33.3 GB, same fps and card time.
     // USER TEST BUILD 2026-12-01: the texture park on (no small copies).
     ("VICTORY_TEX_PARK", "1"),
-    // USER TEST BUILD 2026-12-01: shared render targets (about 0.8 GB of the card).
-    ("VICTORY_ALIAS_TARGETS", "2"),
+    // Shared render targets (VICTORY_ALIAS_TARGETS=2, about 0.8 GB of the card) are off again:
+    // in the 2026-12-01 test build ~25 testers saw streaked car paint and glass, colour fringes
+    // and outlines, and uninitialised probe data in cutscenes. Mode 2 cannot show that a target
+    // the title reads in a later frame still holds its texels (title reads of another target's
+    // writes count as console_same, which the host leaves undefined; an activation discards the
+    // whole texture where the console loses one page).
+    // ("VICTORY_ALIAS_TARGETS", "2"),
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("VICTORY_PAGE_BUFFERS", "3"),
     // The card-side hashes of copies share one buffer instead of 64 KiB each (196 MB -> 4 MB).
