@@ -1105,6 +1105,15 @@ unsafe impl Send for Own {}
 /// Those that have landed: closed, their steps dropped.
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
+/// The most lists (each with its 4 MiB buffer between, [`BETWEEN`]) [`POOL`]
+/// keeps: `VICTORY_CARD_STEPS_KEPT=<n>`; unset, all, as before (as many as
+/// were ever in the air at once). A list past it goes when it lands, and the
+/// next to want one is made anew.
+fn pool_kept() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_KEPT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(usize::MAX))
+}
+
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, submissions that waited instead, refused by a check, and fills that read where a
 /// copy at its place ahead of them takes its bytes from ([`read_behind_placed`]).
@@ -1589,7 +1598,14 @@ impl Taken {
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         self.own.list.deferred().clear();
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < pool_kept() {
+            pool.push(self.own);
+        } else {
+            // Past the cap: it has run and landed, nothing reads its buffer.
+            drop(pool);
+            drop(self.own);
+        }
     }
 }
 

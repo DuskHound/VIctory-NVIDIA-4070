@@ -2417,6 +2417,18 @@ fn hosted_with(
     let now = crate::host::moment();
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
+        // The card ledger's list of the largest objects: used now.
+        if crate::cardledger::on()
+            && let Some((host, twin)) = made.as_ref()
+        {
+            crate::cardledger::touch(&host.texture);
+            if let Some(twin) = twin {
+                crate::cardledger::touch(&twin.colour.texture);
+                if let Some(plane) = &twin.plane {
+                    crate::cardledger::touch(&plane.texture);
+                }
+            }
+        }
     }
     Ok(made.clone())
 }
@@ -4445,14 +4457,40 @@ fn reclaim_dead_render_targets() {
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
+    let (every_ms, unmapped_ms, frames) = dead_rt_timing(dead_rt_fast());
     if now_ms < next_rt
         || NEXT_DEAD_RT_SWEEP
-            .compare_exchange(next_rt, now_ms.saturating_add(5_000), Relaxed, Relaxed)
+            .compare_exchange(next_rt, now_ms.saturating_add(every_ms), Relaxed, Relaxed)
             .is_err()
     {
         return;
     }
-    reclaim_dead_render_targets_with(now_ms, SUPERSEDED_IDLE_MS, UNMAPPED_IDLE_MS, RT_IDLE_FRAMES);
+    reclaim_dead_render_targets_with(now_ms, SUPERSEDED_IDLE_MS, unmapped_ms, frames);
+}
+
+/// `VICTORY_DEAD_RT_FAST=1` (off by default): host copies of targets whose
+/// title memory is wholly unmapped go after 2 s and 60 frames unused, looked
+/// for every second, in place of 30 s and 60 frames every 5 s. The title
+/// cannot read a texture in memory it unmapped (the console's GPU would
+/// fault), and memory it maps there again holds other bytes, not these, so
+/// nothing it can read changes. Superseded targets wait as before.
+#[cfg(windows)]
+fn dead_rt_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DEAD_RT_FAST").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("targets in unmapped title memory go after 2 s and 60 frames unused (VICTORY_DEAD_RT_FAST=1)");
+        }
+        on
+    })
+}
+
+/// [`reclaim_dead_render_targets`]'s period, and how long a target in
+/// unmapped title memory waits (ms, frames), with [`dead_rt_fast`] or not.
+#[cfg(windows)]
+fn dead_rt_timing(fast: bool) -> (u64, u64, u64) {
+    if fast { (1_000, 2_000, RT_IDLE_FRAMES) } else { (5_000, UNMAPPED_IDLE_MS, RT_IDLE_FRAMES) }
 }
 
 #[cfg(windows)]
@@ -4484,10 +4522,12 @@ fn reclaim_dead_render_targets_with(
             if data == 0 {
                 continue;
             }
-            let idle_superseded = crate::host::long_ago(used, superseded_idle_ms, idle_frames);
-            if !idle_superseded {
+            // (The shorter of the two waits first: with the defaults the
+            // superseded one, as before.)
+            if !crate::host::long_ago(used, superseded_idle_ms.min(unmapped_idle_ms), idle_frames) {
                 continue;
             }
+            let idle_superseded = crate::host::long_ago(used, superseded_idle_ms, idle_frames);
             let is_superseded = superseded(&newest, at, data);
             let idle_unmapped = crate::host::long_ago(used, unmapped_idle_ms, idle_frames);
             let is_unmapped = idle_unmapped && !crate::texture::committed(r.data().cast_const(), 1);
@@ -5264,6 +5304,200 @@ pub(crate) fn targets_census(chunk: Option<usize>) -> [u64; 16] {
 #[cfg(windows)]
 fn superseded(newest: &std::collections::BTreeMap<u64, usize>, at: usize, address: u64) -> bool {
     newest.get(&address).is_some_and(|&n| n != at)
+}
+
+/// Bytes the ranges `[start, start + len)` cover together: what the console
+/// holds of title memory several targets lie in.
+fn union_bytes(mut ranges: Vec<(u64, u64)>) -> u64 {
+    ranges.sort_unstable();
+    let (mut sum, mut end) = (0u64, 0u64);
+    for (start, len) in ranges {
+        let stop = start.saturating_add(len);
+        if stop <= end {
+            continue;
+        }
+        sum += stop - start.max(end);
+        end = stop;
+    }
+    sum
+}
+
+/// What one class of the title's targets holds on the host, for
+/// [`card_ledger_targets`]: [count, bytes] of all, superseded, first page
+/// unmapped, unused 600+ frames, named by a list or a slot now, of placed
+/// ones (title memory), and the title memory those placed ones lie in.
+#[cfg(any(windows, test))]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+struct TargetTally {
+    all: [u64; 2],
+    superseded: [u64; 2],
+    unmapped: [u64; 2],
+    unused: [u64; 2],
+    named: [u64; 2],
+    placed: [u64; 2],
+}
+
+#[cfg(any(windows, test))]
+fn tally_line(frame: u64, tallies: &[(&str, TargetTally)], placed_title: u64, placed_union: u64, shared_addresses: [u64; 2]) -> Vec<String> {
+    let mb = |b: u64| (b + (1 << 19)) >> 20;
+    let mut first = format!(
+        "card ledger targets, frame {frame}, title textures the host renders to or writes with a host copy, MB (count): \
+         all / superseded / first page unmapped / unused 600+ frames / held by a list or slot:"
+    );
+    for (name, t) in tallies {
+        first.push_str(&format!(
+            " {name} {} ({}) / {} ({}) / {} ({}) / {} ({}) / {} ({});",
+            mb(t.all[1]),
+            t.all[0],
+            mb(t.superseded[1]),
+            t.superseded[0],
+            mb(t.unmapped[1]),
+            t.unmapped[0],
+            mb(t.unused[1]),
+            t.unused[0],
+            mb(t.named[1]),
+            t.named[0]
+        ));
+    }
+    first.pop();
+    first.truncate(399);
+    let placed: [u64; 2] = tallies.iter().fold([0, 0], |a, (_, t)| [a[0] + t.placed[0], a[1] + t.placed[1]]);
+    let second = format!(
+        "card ledger targets in title memory: {} host copies, {} MB on the card; their title footprints {} MB lie in {} MB \
+         of title memory (what the console holds for them); {} addresses with more than one live target, {} MB of copies \
+         past the largest there",
+        placed[0],
+        mb(placed[1]),
+        mb(placed_title),
+        mb(placed_union),
+        shared_addresses[0],
+        mb(shared_addresses[1])
+    );
+    vec![first, second]
+}
+
+#[cfg(test)]
+mod card_ledger_target_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn the_union_counts_overlapping_title_memory_once() {
+        assert_eq!(union_bytes(Vec::new()), 0);
+        // Two targets at one address, one inside another, one apart.
+        let ranges = vec![(100 * MIB, 16 * MIB), (100 * MIB, 8 * MIB), (104 * MIB, 4 * MIB), (200 * MIB, 2 * MIB)];
+        assert_eq!(union_bytes(ranges), 18 * MIB);
+        // Overlapping in part, in any order.
+        assert_eq!(union_bytes(vec![(10 * MIB, 10 * MIB), (0, 15 * MIB)]), 20 * MIB);
+        // Touching ranges.
+        assert_eq!(union_bytes(vec![(0, MIB), (MIB, MIB)]), 2 * MIB);
+    }
+
+    #[test]
+    fn the_target_lines_stay_under_400_characters_at_their_widest() {
+        let wide = TargetTally {
+            all: [99_999, 99_999 * 1024 * MIB],
+            superseded: [99_999, 99_999 * 1024 * MIB],
+            unmapped: [99_999, 99_999 * 1024 * MIB],
+            unused: [99_999, 99_999 * 1024 * MIB],
+            named: [99_999, 99_999 * 1024 * MIB],
+            placed: [99_999, 99_999 * 1024 * MIB],
+        };
+        let tallies = [("render-target", wide), ("depth", wide), ("uav", wide)];
+        let out = tally_line(u64::from(u32::MAX), &tallies, u64::MAX / 4, u64::MAX / 4, [99_999, u64::MAX / 4]);
+        assert_eq!(out.len(), 2);
+        for line in &out {
+            assert!(line.len() < 400, "{} characters: {line}", line.len());
+        }
+        let small = TargetTally { all: [3, 30 * MIB], superseded: [1, 10 * MIB], placed: [2, 20 * MIB], ..Default::default() };
+        let out = tally_line(600, &[("render-target", small)], 24 * MIB, 16 * MIB, [1, 8 * MIB]);
+        assert!(out[0].ends_with("render-target 30 (3) / 10 (1) / 0 (0) / 0 (0) / 0 (0)"), "{}", out[0]);
+        assert!(out[1].contains("2 host copies, 20 MB on the card; their title footprints 24 MB lie in 16 MB"), "{}", out[1]);
+        assert!(out[1].contains("1 addresses with more than one live target, 8 MB"), "{}", out[1]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_fast_look_at_dead_targets_shortens_only_the_unmapped_wait() {
+        assert_eq!(dead_rt_timing(false), (5_000, UNMAPPED_IDLE_MS, RT_IDLE_FRAMES));
+        let (every, unmapped, frames) = dead_rt_timing(true);
+        assert!(every < 5_000 && unmapped < UNMAPPED_IDLE_MS);
+        // The frames waited, which superseded targets share, are as before.
+        assert_eq!(frames, RT_IDLE_FRAMES);
+    }
+}
+
+/// For the card ledger (`VICTORY_CARD_LEDGER=1`), every 600 frames: the
+/// host copies of the title's render targets, depth textures and textures
+/// shaders write (twins counted with their depth texture), by what may let
+/// them go: superseded at their address, title memory unmapped, unused for
+/// 600 frames, held by a list or a slot; and for those in title memory, the
+/// title memory they lie in, which is what the console holds for them.
+#[cfg(windows)]
+pub(crate) fn card_ledger_targets(frame: u64) -> Vec<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    let newest = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut tallies = [("render-target", TargetTally::default()), ("depth", TargetTally::default()), ("uav", TargetTally::default())];
+    let mut ranges = Vec::new();
+    let mut at_address: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: the table's lock is held; a texture leaves it before it is freed.
+            let r = unsafe { &*(at as *const Resource) };
+            if fills(&r.desc) {
+                continue;
+            }
+            let Ok(made) = r.host.made.try_lock() else { continue };
+            let Some((host, twin)) = made.as_ref() else { continue };
+            let bytes = host.bytes
+                + twin.as_ref().map_or(0, |t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes));
+            let class = if r.desc.flags & DEPTH != 0 {
+                1
+            } else if r.desc.flags & TARGET != 0 {
+                0
+            } else {
+                2
+            };
+            let t = &mut tallies[class].1;
+            let add = |field: &mut [u64; 2]| {
+                field[0] += 1;
+                field[1] += bytes;
+            };
+            add(&mut t.all);
+            let data = r.data() as u64;
+            if superseded(&newest, at, data) {
+                add(&mut t.superseded);
+            }
+            let placed = matches!(r.backing, Backing::Address(_));
+            if placed && !crate::texture::committed(r.data().cast_const(), 1) {
+                add(&mut t.unmapped);
+            }
+            let used = r.host.used.load(Relaxed);
+            if frame.saturating_sub(used >> 32) >= 600 {
+                add(&mut t.unused);
+            }
+            if std::sync::Arc::strong_count(host) > 1 || crate::host::references(&host.texture) > 1 {
+                add(&mut t.named);
+            }
+            if placed {
+                add(&mut t.placed);
+                let len = footprint(&r.desc).map_or(0, |f| f.size);
+                ranges.push((data, len));
+                at_address.entry(data).or_default().push(bytes);
+            }
+        }
+    }
+    let shared = at_address.values().filter(|v| v.len() > 1).fold([0u64, 0u64], |a, v| {
+        let mut v = v.clone();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        [a[0] + 1, a[1] + v[1..].iter().sum::<u64>()]
+    });
+    let title: u64 = ranges.iter().map(|r| r.1).sum();
+    tally_line(frame, &tallies, title, union_bytes(ranges), shared)
 }
 
 /// For the memory line: title textures with a host copy the host renders

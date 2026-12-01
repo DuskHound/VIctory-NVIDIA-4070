@@ -2749,7 +2749,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
         // The state is asked with the options the switch sets: the back buffers and the
         // picture's size, which the driver takes into what it says it generates.
-        options.num_back_buffers = crate::host::BUFFERS;
+        options.num_back_buffers = crate::host::swap_buffers_now();
         options.num_frames_to_generate = wanted.max(2) - 1;
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.color_width = planes.size[0];
@@ -2768,7 +2768,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         options.num_frames_to_generate = generated;
         FG_TIMES.store(if on { generated + 1 } else { 1 }, Relaxed);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = crate::host::BUFFERS;
+        options.num_back_buffers = crate::host::swap_buffers_now();
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
@@ -2911,6 +2911,13 @@ fn framegen_wanted() -> u32 {
 
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
+/// Whether frame generation can run and is asked for now (menu, switch or
+/// cycle): the swap chain keeps all its back buffers then
+/// (`crate::host::swap_buffers_now`).
+pub(crate) fn framegen_asked() -> bool {
+    framegen_live() && framegen_wanted() != 0
+}
+
 pub(crate) fn framegen_live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
 }
