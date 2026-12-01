@@ -248,7 +248,8 @@ fn run_external(this: This, work: External) {
         // The layer's own work in the title's list (the upscaler, frame
         // generation's inputs): its uses of aliased textures are the
         // layer's, `crate::alias_rt::Via::Layer`.
-        if crate::alias_rt::via(crate::alias_rt::Via::Layer, || work(host)) {
+        // (Work that reads where the title does names its own site inside.)
+        if crate::alias_rt::layer(crate::alias_rt::Site::External, || work(host)) {
             state.replay(host);
         }
     });

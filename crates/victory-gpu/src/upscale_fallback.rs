@@ -215,7 +215,9 @@ pub fn upscale(up: &Upscale) -> bool {
     let (colour_at, output_at) = (colour as usize, output as usize);
     crate::list::external(
         up.list,
-        Box::new(move |host_list| {
+        // (In place of the title's upscaling, at its place: it reads what
+        // the title's dispatch reads, `crate::alias_rt::Site::HostUpscale`.)
+        Box::new(move |host_list| crate::alias_rt::layer(crate::alias_rt::Site::HostUpscale, || {
             let (colour, output) = (colour_at as *const crate::object::Object, output_at as *const crate::object::Object);
             let Some(host) = crate::host::host() else { return false };
             const SHADER_READ: u32 = 0x40; // non-pixel shader resource
@@ -237,7 +239,7 @@ pub fn upscale(up: &Upscale) -> bool {
                 tracing::info!(n, ?render, ?size, "fallback upscaling (bilinear) where DLSS took none and the title's own cannot run");
             }
             true
-        }),
+        })),
     )
 }
 

@@ -1512,11 +1512,16 @@ pub fn upscale(up: &Upscale) -> Taken {
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
+            // Mode 2: DLSS frame generation reads depth and motion vectors
+            // at the present, after the title may have given their tiles to
+            // other textures: aliased ones are copied here, where the
+            // title's upscaling reads them, and the present reads the copies.
+            let snapshot = snapshot || (native_fg && fg_inputs_aliased(&up));
             if framegen && !snapshot {
                 note(host, &up, id, false);
             }
             let evaluated = dlss && evaluate(host, &up, id);
-            if snapshot && evaluated {
+            if snapshot && (evaluated || !dlss) {
                 note(host, &up, id, true);
             }
             evaluated
@@ -1552,7 +1557,8 @@ pub fn record_host_upscale(
         return false;
     }
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
-    crate::list::external(up.list, Box::new(move |host| {
+    // (The title's upscaling, at its place: `crate::alias_rt::Site::HostUpscale`.)
+    crate::list::external(up.list, Box::new(move |host| crate::alias_rt::layer(crate::alias_rt::Site::HostUpscale, || {
         let mut textures = std::array::from_fn(|_| None);
         for (i, (resource, state)) in up.resources.into_iter().enumerate() {
             if resource.is_null() {
@@ -1578,7 +1584,7 @@ pub fn record_host_upscale(
         }
         // The SDK may have changed bindings before reporting a dispatch error.
         true
-    }))
+    })))
 }
 
 /// Waits for submitted host-upscaler work before destroying its context.
@@ -1652,6 +1658,16 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64, snapshot: bool) {
     host.mark_upscale(id);
 }
 
+/// Mode 2: whether the upscaling's depth or motion vectors are aliased
+/// textures, whose tiles the title may give to other textures before the
+/// present (`crate::alias_rt::strict`).
+fn fg_inputs_aliased(up: &Upscale) -> bool {
+    crate::alias_rt::strict()
+        && [DEPTH, MOTION]
+            .iter()
+            .any(|&i| crate::resource::host_copy(up.resources[i].0).is_some_and(|t| t.aliased_rt.is_some()))
+}
+
 fn fg_snapshots_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_SNAPSHOT").is_ok_and(|v| v.trim() == "1"))
@@ -1708,8 +1724,9 @@ fn snapshot_fg_inputs(
     let snapshot = fg_snapshot(device, sources)?;
     for (index, input) in [DEPTH, MOTION].into_iter().enumerate() {
         let (resource, state) = up.resources[input];
-        // (The layer's own copy, `crate::alias_rt::Via::Layer`.)
-        crate::alias_rt::via(crate::alias_rt::Via::Layer, || {
+        // (The layer's own copy, made where the title's upscaling reads
+        // these: `crate::alias_rt::Site::FgSnapshot`.)
+        crate::alias_rt::layer(crate::alias_rt::Site::FgSnapshot, || {
             crate::list::ensure_state(list, resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
             // SAFETY: the source is in COPY_SOURCE and the matching snapshot is in COPY_DEST.
             unsafe { list.list.CopyResource(&snapshot.textures[index], sources[index]) };
@@ -1797,7 +1814,19 @@ pub(crate) struct Inputs {
 }
 
 impl Source {
+    /// A host texture read at the present where the console does not read
+    /// it: an aliased one must still hold its tiles (mode 2's check,
+    /// `crate::alias_rt::Site::FgPresent`; snapshots are ours).
+    fn check_present(&self) {
+        if let Source::Host(t) = self
+            && let Some(fp) = &t.aliased_rt
+        {
+            crate::alias_rt::present_read(t.serial, fp);
+        }
+    }
+
     fn current(&self) -> (ID3D12Resource, u32) {
+        self.check_present();
         match self {
             Source::Host(t) => (t.texture.clone(), t.state.load(Relaxed)),
             Source::Snapshot(s, index) => (s.textures[*index].clone(), COPY_DEST),
@@ -2014,6 +2043,7 @@ enum Source {
 
 impl Source {
     fn tagged(&self) -> abi::Resource {
+        self.check_present();
         match self {
             Source::Host(t) => abi::Resource::texture(t.texture.as_raw(), t.state.load(Relaxed)),
             Source::Snapshot(s, index) => abi::Resource::texture(s.textures[*index].as_raw(), COPY_DEST),
@@ -2089,22 +2119,31 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             && (i != EXPOSURE || camera.flags & plan::FFX_AUTO_EXPOSURE == 0)
     };
     let mut textures: Textures = Default::default();
-    for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
-        if !used(i) {
-            continue;
+    // (Recorded where the title's FidelityFX dispatch is, in its list's
+    // order: these are the dispatch's own inputs, read where the console
+    // reads them, `crate::alias_rt::Site::Dlss`; not at the frame's end.)
+    let prepared = crate::alias_rt::layer(crate::alias_rt::Site::Dlss, || {
+        for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
+            if !used(i) {
+                continue;
+            }
+            let (resource, state) = up.resources[i];
+            if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
+                return Err("an input could not be prepared");
+            }
+            let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
+            let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
+                return Err("a texture has no host copy");
+            };
+            if legal != wanted {
+                return Err("a texture cannot be in the state DLSS needs");
+            }
+            textures[i] = Some((texture, legal));
         }
-        let (resource, state) = up.resources[i];
-        if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
-            return fail("an input could not be prepared");
-        }
-        let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
-        let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
-            return fail("a texture has no host copy");
-        };
-        if legal != wanted {
-            return fail("a texture cannot be in the state DLSS needs");
-        }
-        textures[i] = Some((texture, legal));
+        Ok(())
+    });
+    if let Err(why) = prepared {
+        return fail(why);
     }
     // (`VICTORY_CARD_TIMES=1`: the evaluation's own time on the card.)
     let timed = crate::cardmeter::begin(&host.list, crate::cardmeter::Kind::Own(crate::cardmeter::Own::Dlss));
@@ -2500,12 +2539,18 @@ pub(crate) fn before_target_draw(
     }
     let began = std::time::Instant::now();
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
+    // Mode 2: an aliased target is read only if this list shows it still
+    // holds its tiles (the scene's composite drew it in this list, nothing
+    // on its pages since); else no copy for this frame (counted).
+    if !list.layer_may_read(target, crate::alias_rt::Site::HudCopy) {
+        return;
+    }
     let Some(copy) = hudless_texture(texture, id) else { return };
     // The target as a copy's source: the composite's own preparation makes
     // it a render target again.
     const COPY_SOURCE: u32 = 0x800;
     // (The layer's own copy, `crate::alias_rt::Via::Layer`.)
-    crate::alias_rt::via(crate::alias_rt::Via::Layer, || crate::list::ensure_state(list, target, COPY_SOURCE));
+    crate::alias_rt::layer(crate::alias_rt::Site::HudCopy, || crate::list::ensure_state(list, target, COPY_SOURCE));
     // SAFETY: an open list; the source is in the copy source state in it,
     // ours stays a copy's destination; same size, one level, formats of one
     // family.

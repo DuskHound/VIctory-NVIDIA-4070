@@ -858,6 +858,27 @@ pub(crate) fn section_pages(start: usize, len: usize) -> Option<(usize, u64, Vec
     Some((section, section_bytes, pages, any_aliased))
 }
 
+/// Why [`section_pages`] found nothing for `[start, start + len)`: `true`
+/// if every 64 KiB page of it lies in a view of a physical section but not
+/// all in one section's (else some page lies in no view at all: memory of
+/// the title's own, not physical pages). For the aliasing's refusals.
+pub(crate) fn spans_sections(start: usize, len: usize) -> bool {
+    let Some(end) = start.checked_add(len).filter(|_| len > 0) else { return false };
+    let v = views();
+    let mut first = None;
+    let mut split = false;
+    for at in ((start & !(K64 - 1))..end.next_multiple_of(K64)).step_by(K64) {
+        let Some((_, &(_bytes, section, _offset))) =
+            v.views.range(..=at).next_back().filter(|(base, view)| at < **base + view.0)
+        else {
+            return false;
+        };
+        split |= first.is_some_and(|f| f != section);
+        first.get_or_insert(section);
+    }
+    split
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {

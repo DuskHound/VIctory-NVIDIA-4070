@@ -81,16 +81,31 @@ pub(crate) fn on() -> bool {
 ///   those get a tile of their own;
 /// - textures refused: a texture whose pages repeat (a tile of the host
 ///   texture would alias another of its own), one whose tiles the mapping
-///   plan does not cover exactly once (planes, packed tails), a depth
-///   texture the title also writes through unordered access (its colour
-///   twin is copied into it when the list closes, after later passes may
-///   have taken its tiles);
+///   plan does not cover exactly once (planes, packed tails); a depth
+///   texture the title also writes through unordered access only with
+///   `VICTORY_ALIAS_DEPTH_TWINS=0` ([`depth_twins`]);
 /// - the heaps stay alive as long as a texture is mapped onto them (mode 1
 ///   let them go when the title let its section go);
 /// - a texture read back to title memory when the list closes is not read
 ///   if another texture wrote its tiles after it in the list.
 pub(crate) fn strict() -> bool {
     mode() == 2
+}
+
+/// Mode 2: a depth texture the title also writes through unordered access
+/// (whose colour twin the shaders write) is aliased too. Its twin copies
+/// are uses of it in GPU order, as the title's: the twin is copied into it
+/// right after the draw or dispatch that wrote the twin (where the console
+/// wrote the depth texture), a write of it that takes its pages back (an
+/// activation first if another texture took them); the copies the other
+/// way read it where the title's use is; those its list's prelude makes
+/// are judged at the list's submission, ahead of the list. (It used to be
+/// copied when the list closed, after passes the list recorded later may
+/// have taken its tiles: refused.) `VICTORY_ALIAS_DEPTH_TWINS=0` refuses
+/// them as before.
+pub(crate) fn depth_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    strict() && *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_DEPTH_TWINS").as_deref() != Ok("0"))
 }
 
 /// `VICTORY_ALIAS_CHECK`: 0 off; `1` checks one aliased texture in
@@ -169,6 +184,149 @@ impl Via {
     }
 }
 
+/// Which of the layer's own uses ([`Via::Layer`]) a use is: the 600-frame
+/// line counts the layer's reads that found another texture's writes in
+/// their tiles by site ([`report`]), and the self-check names it
+/// ([`read_conflict`]).
+///
+/// Two kinds of site: those that stand in for a read the title makes at
+/// that very place in its list ([`Site::stands_in`]: the upscaler that
+/// replaces the title's FidelityFX dispatch reads the dispatch's own
+/// inputs, the copies that give a view the bytes the title reads through
+/// it, the twin copies that carry out the title's own uses of a depth
+/// texture), whose reads are where the console's are; and the layer's own
+/// reads with no console counterpart there (the ambient pass, the mirror
+/// light, frame generation's present, the interface-less copy), which must
+/// never read tiles another texture took: they read an aliased texture
+/// only while it provably still holds them (`crate::host::HostList::layer_may_read`: in this list the texture's own last use with nothing on
+/// its pages since), else they are held back and counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Site {
+    /// No site named: a title use, or a layer use not told apart.
+    Unnamed = 0,
+    /// DLSS or DLAA, recorded where the title's FidelityFX dispatch is,
+    /// reading that dispatch's inputs (colour, depth, motion, exposure,
+    /// reactive mask).
+    Dlss = 1,
+    /// The PC FidelityFX dispatch or the fallback upscaler in its place.
+    HostUpscale = 2,
+    /// Frame generation's copies of depth and motion vectors, made where
+    /// the upscaling is (`VICTORY_FRAMEGEN_SNAPSHOT=1`, and always for
+    /// aliased inputs in mode 2).
+    FgSnapshot = 3,
+    /// Frame generation reading the upscaling's depth and motion vectors
+    /// themselves at the present (no snapshot): checked at the present.
+    FgPresent = 4,
+    /// The copy of the presented texture without the interface (frame
+    /// generation), before the interface composite.
+    HudCopy = 5,
+    /// Other work of the layer's in the title's list (`crate::list::external`).
+    External = 6,
+    /// The stand-in for the indirect light reading the picture's depth.
+    Ambient = 7,
+    /// The mirror view's light reading the view's colour.
+    MirrorLight = 8,
+    /// The copy that gives a view in another format a texture's texels.
+    FormatAlias = 9,
+    /// A view's first copy from the texture it was made from.
+    Seed = 10,
+    /// A texture copied back to title memory as its list closes.
+    ReadBack = 11,
+    /// The copies between a depth texture and its colour twin.
+    Twin = 12,
+}
+
+const SITES: usize = 13;
+const SITE_NAMES: [&str; SITES] = [
+    "unnamed",
+    "dlss",
+    "host-upscale",
+    "fg-snapshot",
+    "fg-present",
+    "hud-copy",
+    "external",
+    "ambient",
+    "mirror-light",
+    "format-alias",
+    "seed",
+    "read-back",
+    "twin",
+];
+
+impl Site {
+    fn name(self) -> &'static str {
+        SITE_NAMES[self as usize]
+    }
+
+    fn from_index(i: usize) -> Self {
+        match i {
+            1 => Site::Dlss,
+            2 => Site::HostUpscale,
+            3 => Site::FgSnapshot,
+            4 => Site::FgPresent,
+            5 => Site::HudCopy,
+            6 => Site::External,
+            7 => Site::Ambient,
+            8 => Site::MirrorLight,
+            9 => Site::FormatAlias,
+            10 => Site::Seed,
+            11 => Site::ReadBack,
+            12 => Site::Twin,
+            _ => Site::Unnamed,
+        }
+    }
+
+    /// The site reads what the title reads at that place of its list:
+    /// the console reads the same tiles there.
+    fn stands_in(self) -> bool {
+        matches!(
+            self,
+            Site::Dlss | Site::HostUpscale | Site::FgSnapshot | Site::FormatAlias | Site::Seed | Site::Twin
+        )
+    }
+}
+
+/// Counts of the layer's reads by site ([`Site`]): rows [`SITE_HAZARD`]
+/// (no title read vouches for what it read), [`SITE_STAND_IN`] (it stands
+/// in for the title's read there), [`SITE_VOUCHED`] (the title itself used
+/// those very tiles earlier in the list, nothing touched them since: it
+/// read what the title did), and [`SITE_HELD`] (not made: the texture's
+/// tiles could not be shown to be its own).
+static SITE_COUNTS: [[AtomicU64; SITES]; 4] = [const { [const { AtomicU64::new(0) }; SITES] }; 4];
+const SITE_HAZARD: usize = 0;
+const SITE_STAND_IN: usize = 1;
+const SITE_VOUCHED: usize = 2;
+const SITE_HELD: usize = 3;
+const SITE_ROWS: [&str; 4] = ["hazard", "stand-in", "vouched", "held"];
+
+/// A read of the layer's at `site` not made: the aliased texture's tiles
+/// could not be shown to hold it still.
+pub(crate) fn held(site: Site) {
+    SITE_COUNTS[SITE_HELD][site as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The per-site counts since the last call, as `"site: row n, ..."`
+/// (nonzero only), and the hazards among them.
+fn take_site_counts() -> (String, u64) {
+    let mut parts = Vec::new();
+    let mut hazards = 0;
+    for site in 0..SITES {
+        let counts: Vec<u64> = (0..4).map(|row| SITE_COUNTS[row][site].swap(0, Ordering::Relaxed)).collect();
+        hazards += counts[SITE_HAZARD];
+        let said: Vec<String> = counts
+            .iter()
+            .zip(SITE_ROWS)
+            .filter(|(n, _)| **n > 0)
+            .map(|(n, row)| format!("{row} {n}"))
+            .collect();
+        if !said.is_empty() {
+            parts.push(format!("{}: {}", SITE_NAMES[site], said.join(" ")));
+        }
+    }
+    (if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }, hazards)
+}
+
 /// Frames a table slot must have gone unsampled for its read to count as
 /// [`Via::Idle`] (the marks are read back every 2 to 30 frames).
 const IDLE_FRAMES: u64 = 120;
@@ -183,6 +341,27 @@ thread_local! {
     /// Whether the use recorded now is a write that sets every texel of
     /// the texture ([`whole_init`]).
     static INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The [`Site`] of the layer's uses recorded on this thread now ([`layer`]).
+    static SITE: std::cell::Cell<Site> = const { std::cell::Cell::new(Site::Unnamed) };
+}
+
+/// Runs `f` with the uses it records counted as the layer's own
+/// ([`Via::Layer`]) at `site`.
+pub(crate) fn layer<R>(site: Site, f: impl FnOnce() -> R) -> R {
+    struct Back(Site);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SITE.set(self.0);
+        }
+    }
+    let _back = Back(SITE.replace(site));
+    via(Via::Layer, f)
+}
+
+/// The [`Site`] of a use recorded on this thread now ([`Site::Unnamed`]
+/// unless it is the layer's, [`layer`]).
+pub(crate) fn current_site() -> Site {
+    if VIA.get() == Via::Layer { SITE.get() } else { Site::Unnamed }
 }
 
 /// Runs `f` (a draw's table entry made readable) with its uses read
@@ -344,9 +523,14 @@ pub(crate) enum Refusal {
     /// second view (yet) when it is made: [`NotShared`](Refusal::NotShared)
     /// told apart; aliased anyway with `VICTORY_ALIAS_SINGLE_VIEW=1`.
     SingleView,
+    /// Every page of it lies in a view of a physical section, but of two
+    /// sections or more: [`NotShared`](Refusal::NotShared) told apart (the
+    /// rest of those: memory in no view, the title's own, which no other
+    /// texture shares on the console either).
+    TwoSections,
 }
 
-const REFUSALS: usize = 11;
+const REFUSALS: usize = 12;
 const REFUSAL_NAMES: [&str; REFUSALS] = [
     "shape",
     "not-shared",
@@ -359,6 +543,7 @@ const REFUSAL_NAMES: [&str; REFUSALS] = [
     "boundary",
     "heap",
     "single-view",
+    "two-sections",
 ];
 static REFUSED: [AtomicU64; REFUSALS] = [const { AtomicU64::new(0) }; REFUSALS];
 /// The title's bytes of the textures refused, by reason.
@@ -381,7 +566,7 @@ pub(crate) fn single_view() -> bool {
 }
 
 /// Activations, by where they were recorded, and what followed them.
-static EVENTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static EVENTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 const EV_IN_LIST: usize = 0;
 const EV_PRELUDE: usize = 1;
 const EV_DISCARDS: usize = 2;
@@ -416,6 +601,12 @@ const EV_INIT_BY_CLEAR: usize = 15;
 /// Writes of the layer's into a texture whose pages another took since
 /// its last write ([`ListAliasTracker::resolve_prelude_init`]).
 const EV_LAYER_REVIVALS: usize = 16;
+/// The layer's reads that found another texture's writes where they stand
+/// in for the title's read there ([`Site::stands_in`]), and where the
+/// title's own use of the same tiles earlier in the list vouches for them:
+/// both read what the console reads there.
+const EV_CONFLICT_LAYER_STAND_IN: usize = 17;
+const EV_CONFLICT_LAYER_VOUCHED: usize = 18;
 /// Aliased textures alive and the bytes their host layouts span.
 static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -650,6 +841,38 @@ impl OwnerTable {
         None
     }
 
+    /// The prelude's own uses ahead of the list, in order ([`PreludeUse`]):
+    /// a read is checked against the owners (a twin copy carries out the
+    /// title's use of the depth texture: a title copy's read); a write
+    /// takes the pages, and needs an activation first if another texture
+    /// (or none) wrote them last.
+    fn prelude_uses(&mut self, uses: &[PreludeUse<'_>]) -> (Vec<bool>, Vec<ReadConflict>) {
+        let mut activate = Vec::with_capacity(uses.len());
+        let mut conflicts = Vec::new();
+        for u in uses {
+            if u.write {
+                activate.push(self.needs_activation(u.footprint, u.serial));
+                self.set_owner_via(u.footprint, u.serial, Via::Other);
+            } else {
+                activate.push(false);
+                let ranges: Vec<(u32, u32)> =
+                    u.footprint.ranges.iter().map(|&(s, c)| (s, s.saturating_add(c))).collect();
+                if let Some((writer, writer_via)) = self.other_writer(u.footprint.section, &ranges, u.serial) {
+                    conflicts.push(ReadConflict {
+                        serial: u.serial,
+                        via: Via::Other,
+                        writer,
+                        writer_via,
+                        at_submission: true,
+                        site: Site::Unnamed,
+                        vouched: false,
+                    });
+                }
+            }
+        }
+        (activate, conflicts)
+    }
+
     /// Drops all ownership records for a freed physical section.
     pub(crate) fn section_gone(&mut self, section: usize) {
         self.sections.remove(&section);
@@ -700,6 +923,12 @@ struct PendingRead {
     ranges: Vec<(u32, u32)>,
     /// The [`Via`]s of the reads, a bit each.
     vias: u8,
+    /// The [`Site`]s of the layer's reads among them, a bit each.
+    sites: u16,
+    /// Every layer read among them was vouched for: the texture's own use
+    /// by the title (or its own write) was the last on these pages in the
+    /// list ([`ListAliasTracker::held_by`]).
+    vouched: bool,
 }
 
 /// Reads of one list kept for its submission, at most; past it they are
@@ -719,6 +948,11 @@ pub(crate) struct ReadConflict {
     pub(crate) writer_via: Via,
     /// Found at submission (else in the list's own order).
     pub(crate) at_submission: bool,
+    /// For a read of the layer's: its site ([`Site::Unnamed`] otherwise).
+    pub(crate) site: Site,
+    /// For a read of the layer's: the title's own use of the same tiles
+    /// earlier in the list vouches for what it read.
+    pub(crate) vouched: bool,
 }
 
 /// What [`ListAliasTracker::record_use`] found.
@@ -757,6 +991,12 @@ pub(crate) struct ListAliasTracker<T = std::sync::Arc<crate::resource::HostTextu
     writes: Vec<FinalWrite>,
     /// Reads checked at submission.
     reads: Vec<PendingRead>,
+    /// Per page, the texture that touched it last in the list and whether
+    /// that texture's uses since its last vouching one (a write, a read by
+    /// a title binding or copy) vouch for its texels: [`Via::Other`] yes,
+    /// [`Via::Layer`] no ([`ListAliasTracker::held_by`]). Kept with reads
+    /// checked only.
+    vouch: Vec<Span>,
     /// Mode 2 ([`strict`]).
     strict: bool,
     /// Whether reads are checked (mode 2, or [`check`]).
@@ -779,6 +1019,7 @@ impl<T> ListAliasTracker<T> {
             prelude_candidates: Vec::new(),
             writes: Vec::new(),
             reads: Vec::new(),
+            vouch: Vec::new(),
             strict,
             check_reads: strict,
         }
@@ -798,6 +1039,78 @@ impl<T: Clone> ListAliasTracker<T> {
         self.prelude_candidates.clear();
         self.writes.clear();
         self.reads.clear();
+        self.vouch.clear();
+    }
+
+    /// Whether texture `serial` provably holds every page of `fp` now, as
+    /// the list records: on each page the last use in this list is its own
+    /// and since its last write or title read of it (a binding, a title
+    /// copy) no other texture touched the page. A read of the layer's made
+    /// then reads what that title use read or wrote: the console's bytes at
+    /// that point, whatever the lists before did. A page the list has not
+    /// touched, or touched only through uses that vouch for nothing (a
+    /// barrier, a slot unsampled, the layer's own reads), is unknown until
+    /// submission: not held.
+    pub(crate) fn held_by(&self, serial: u64, fp: &AliasFootprint) -> bool {
+        if fp.ranges.is_empty() {
+            return false;
+        }
+        fp.ranges.iter().all(|&(start, count)| {
+            let end = start.saturating_add(count);
+            let mut at = start;
+            for v in &self.vouch {
+                if v.section < fp.section || (v.section == fp.section && v.end <= at) {
+                    continue;
+                }
+                if v.section > fp.section || v.start > at {
+                    return false;
+                }
+                if v.serial != serial || v.via != Via::Other {
+                    return false;
+                }
+                at = v.end;
+                if at >= end {
+                    return true;
+                }
+            }
+            at >= end
+        })
+    }
+
+    /// Notes a use of `serial` on `fp` in [`Self::vouch`]: a vouching one
+    /// takes the pages; another leaves its own vouching pages as they are
+    /// and makes the rest its own, unvouched.
+    fn note_vouch(&mut self, serial: u64, fp: &AliasFootprint, vouches: bool) {
+        for &(start, count) in &fp.ranges {
+            let end = start.saturating_add(count);
+            if vouches {
+                insert_range(&mut self.vouch, fp.section, start, end, serial, Via::Other);
+                continue;
+            }
+            // The runs of [start, end) not already this texture's.
+            let mut gaps = Vec::new();
+            let mut at = start;
+            for v in &self.vouch {
+                if v.section < fp.section || (v.section == fp.section && v.end <= at) {
+                    continue;
+                }
+                if v.section > fp.section || v.start >= end {
+                    break;
+                }
+                if v.serial == serial {
+                    if v.start > at {
+                        gaps.push((at, v.start));
+                    }
+                    at = v.end.max(at);
+                }
+            }
+            if at < end {
+                gaps.push((at, end));
+            }
+            for (a, b) in gaps {
+                insert_range(&mut self.vouch, fp.section, a, b.min(end), serial, Via::Layer);
+            }
+        }
     }
 
     /// The resource that wrote any page of `fp` last in this list, if that
@@ -909,6 +1222,7 @@ impl<T: Clone> ListAliasTracker<T> {
 
     /// As [`ListAliasTracker::record_use`]; `init`: a write that sets
     /// every texel ([`whole_init`]).
+    #[cfg(test)]
     pub(crate) fn record_use_init(
         &mut self,
         serial: u64,
@@ -918,12 +1232,32 @@ impl<T: Clone> ListAliasTracker<T> {
         via: Via,
         init: bool,
     ) -> Touch {
+        self.record_use_site(serial, handle, fp, wanted_state, via, init, Site::Unnamed)
+    }
+
+    /// As [`ListAliasTracker::record_use_init`], a use of the layer's
+    /// (`via` [`Via::Layer`]) made at `site`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_use_site(
+        &mut self,
+        serial: u64,
+        handle: &T,
+        fp: &AliasFootprint,
+        wanted_state: u32,
+        via: Via,
+        init: bool,
+        site: Site,
+    ) -> Touch {
         let is_write = wanted_state & WRITE_STATES != 0;
         // Only reads are left unsampled; a write is the binding's.
         let via = if is_write && via == Via::Idle { Via::Bind } else { via };
         let init = init && is_write;
+        let site = if via == Via::Layer { site } else { Site::Unnamed };
         let mut conflict = None;
         if !is_write && self.check_reads {
+            // A read of the layer's is vouched for by the title's own use
+            // of these pages earlier in the list, nothing on them since.
+            let vouched = via == Via::Layer && self.held_by(serial, fp);
             let (other, unwritten) = self.split_by_local_writes(serial, fp);
             conflict = other.map(|(writer, writer_via)| ReadConflict {
                 serial,
@@ -931,9 +1265,13 @@ impl<T: Clone> ListAliasTracker<T> {
                 writer,
                 writer_via,
                 at_submission: false,
+                site,
+                vouched,
             });
             if !unwritten.is_empty() {
                 let bit = 1u8 << (via as u8);
+                let site_bit = if via == Via::Layer { 1u16 << (site as u8) } else { 0 };
+                let layer_vouched = via != Via::Layer || vouched;
                 if let Some(r) = self
                     .reads
                     .iter_mut()
@@ -941,10 +1279,22 @@ impl<T: Clone> ListAliasTracker<T> {
                 {
                     // The same pages, unwritten since: the same answer.
                     r.vias |= bit;
+                    r.sites |= site_bit;
+                    r.vouched &= layer_vouched;
                 } else if self.reads.len() < MAX_PENDING_READS {
-                    self.reads.push(PendingRead { serial, section: fp.section, ranges: unwritten, vias: bit });
+                    self.reads.push(PendingRead {
+                        serial,
+                        section: fp.section,
+                        ranges: unwritten,
+                        vias: bit,
+                        sites: site_bit,
+                        vouched: layer_vouched,
+                    });
                 }
             }
+        }
+        if self.check_reads {
+            self.note_vouch(serial, fp, is_write || matches!(via, Via::Bind | Via::Other));
         }
         let (mut had_other, mut had_same) = (false, false);
         for &(start, count) in &fp.ranges {
@@ -1034,7 +1384,12 @@ impl<T: Clone> ListAliasTracker<T> {
                     .into_iter()
                     .find(|&v| r.vias & (1 << v as u8) != 0)
                     .unwrap_or(Via::Barrier);
-                out.push(ReadConflict { serial: r.serial, via, writer, writer_via, at_submission: true });
+                // The layer's site: the first named, else unnamed. A title
+                // binding's read of the same pages, unwritten since, read
+                // the same texels: it vouches for the layer's.
+                let site = (1..SITES).find(|&i| r.sites & (1 << i) != 0).map_or(Site::Unnamed, Site::from_index);
+                let vouched = via == Via::Layer && (r.vouched || r.vias & (1 << Via::Bind as u8) != 0);
+                out.push(ReadConflict { serial: r.serial, via, writer, writer_via, at_submission: true, site, vouched });
             }
         }
         out
@@ -1152,31 +1507,80 @@ pub(crate) fn aliasing_barrier(texture: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
 /// no reads to check.
 /// Each texture with whether its first use in the list sets every texel
 /// (its activation needs no discard, [`record_activation`]).
-pub(crate) fn resolve_prelude(
+/// A use of an aliased texture the prelude makes before the list runs
+/// (the copies between a depth texture and its colour twin the list's
+/// prelude brings up to date): `write` it, else read it.
+pub(crate) struct PreludeUse<'a> {
+    pub(crate) serial: u64,
+    pub(crate) footprint: &'a AliasFootprint,
+    pub(crate) write: bool,
+}
+
+/// Resolves a submitted list's prelude activations and its reads (as
+/// [`ListAliasTracker::resolve_prelude_init`]), with `before`, the uses the prelude makes
+/// ahead of the list, judged first in GPU order (reads against what the
+/// lists before wrote, writes taking their pages): for each, whether it
+/// is a write that must be activated before it (an aliasing barrier and
+/// a discard: another texture's writes are on its pages).
+pub(crate) fn resolve_prelude_after(
     tracker: &ListAliasTracker,
-) -> Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)> {
-    if !tracker.has_writes() && !tracker.has_reads() {
-        return Vec::new();
+    before: &[PreludeUse<'_>],
+) -> (Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>, Vec<bool>) {
+    if before.is_empty() && !tracker.has_writes() && !tracker.has_reads() {
+        return (Vec::new(), Vec::new());
     }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let conflicts = if tracker.has_reads() { tracker.read_conflicts(&st.owners) } else { Vec::new() };
+    let (activate, mut conflicts) = st.owners.prelude_uses(before);
+    if tracker.has_reads() {
+        conflicts.extend(tracker.read_conflicts(&st.owners));
+    }
     let need = tracker.resolve_prelude_init(&mut st.owners);
     drop(st);
     for c in conflicts {
         read_conflict(c);
     }
-    need
+    (need, activate)
 }
 
-/// What each checked aliased texture is, by serial, for the warnings
-/// ([`check`] only).
+/// Frame generation reads texture `serial` (aliased on `fp`) at the
+/// present, where the console does not: the lists submitted so far must
+/// have left its pages its own ([`Site::FgPresent`]). Counted as a hazard
+/// (and said) if another texture wrote them since.
+pub(crate) fn present_read(serial: u64, fp: &AliasFootprint) {
+    if !strict() && check() == 0 {
+        return;
+    }
+    let ranges: Vec<(u32, u32)> = fp.ranges.iter().map(|&(s, c)| (s, s.saturating_add(c))).collect();
+    let found = STATE.lock().unwrap_or_else(|e| e.into_inner()).owners.other_writer(fp.section, &ranges, serial);
+    if let Some((writer, writer_via)) = found {
+        read_conflict(ReadConflict {
+            serial,
+            via: Via::Layer,
+            writer,
+            writer_via,
+            at_submission: true,
+            site: Site::FgPresent,
+            vouched: false,
+        });
+    }
+}
+
+/// Whether aliased textures are described for the warnings: mode 2's
+/// self-check names both textures of a hazard ([`read_conflict`]), and
+/// [`check`] all it finds.
+fn described() -> bool {
+    strict() || check() != 0
+}
+
+/// What each aliased texture is, by serial, for the warnings
+/// ([`described`]).
 static DESCRIPTIONS: std::sync::LazyLock<Mutex<HashMap<u64, String>>> = std::sync::LazyLock::new(Default::default);
 
 /// A new aliased host texture: counted alive, and described if checked.
 pub(crate) fn made(serial: u64, fp: &AliasFootprint, describe: impl FnOnce() -> String) {
     ALIVE[0].fetch_add(1, Ordering::Relaxed);
     ALIVE[1].fetch_add(fp.host_bytes, Ordering::Relaxed);
-    if check() != 0 {
+    if described() {
         let text = format!(
             "{} (serial {serial}, section {:#x}, pages {:?}, host {} KiB)",
             describe(),
@@ -1192,7 +1596,7 @@ pub(crate) fn made(serial: u64, fp: &AliasFootprint, describe: impl FnOnce() -> 
 pub(crate) fn dropped(serial: u64, fp: &AliasFootprint) {
     ALIVE[0].fetch_sub(1, Ordering::Relaxed);
     ALIVE[1].fetch_sub(fp.host_bytes, Ordering::Relaxed);
-    if check() != 0 {
+    if described() {
         DESCRIPTIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&serial);
     }
 }
@@ -1203,6 +1607,8 @@ fn conflict_kind(c: &ReadConflict) -> ConflictKind {
     match (c.via, c.writer_via) {
         (Via::Barrier, _) => ConflictKind::Barrier,
         (Via::Idle, _) => ConflictKind::Unsampled,
+        (Via::Layer, _) if c.site.stands_in() => ConflictKind::LayerStandIn,
+        (Via::Layer, _) if c.vouched => ConflictKind::LayerVouched,
         (Via::Layer, _) => ConflictKind::LayerRead,
         (_, Via::Layer) => ConflictKind::LayerWriter,
         (Via::Bind, _) => ConflictKind::TitleBound,
@@ -1219,6 +1625,12 @@ enum ConflictKind {
     Unsampled,
     /// The layer read tiles another texture took: a hazard.
     LayerRead,
+    /// The layer read them standing in for the title's read at that place
+    /// ([`Site::stands_in`]): the console reads them there too.
+    LayerStandIn,
+    /// The layer read them where the title's own use of them earlier in
+    /// the list (nothing on them since) read or wrote the same texels.
+    LayerVouched,
     /// The title read tiles the layer wrote as another texture: a hazard.
     LayerWriter,
     /// The title read (binding, copy) tiles another texture of the title
@@ -1234,6 +1646,8 @@ impl ConflictKind {
             ConflictKind::Barrier => EV_CONFLICT_BARRIER,
             ConflictKind::Unsampled => EV_CONFLICT_IDLE,
             ConflictKind::LayerRead => EV_CONFLICT_LAYER_READ,
+            ConflictKind::LayerStandIn => EV_CONFLICT_LAYER_STAND_IN,
+            ConflictKind::LayerVouched => EV_CONFLICT_LAYER_VOUCHED,
             ConflictKind::LayerWriter => EV_CONFLICT_LAYER_WRITER,
             ConflictKind::TitleBound => EV_CONFLICT_BIND,
             ConflictKind::TitleCopied => EV_CONFLICT_OTHER,
@@ -1255,6 +1669,28 @@ pub(crate) fn read_conflict(c: ReadConflict) {
     if matches!(kind, ConflictKind::TitleBound | ConflictKind::TitleCopied) && c.writer_via == Via::Bind {
         EVENTS[EV_CONFLICT_BOUND_WRITER].fetch_add(1, Ordering::Relaxed);
     }
+    if c.via == Via::Layer {
+        let row = match kind {
+            ConflictKind::LayerStandIn => SITE_STAND_IN,
+            ConflictKind::LayerVouched => SITE_VOUCHED,
+            _ => SITE_HAZARD,
+        };
+        SITE_COUNTS[row][c.site as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    // The self-check, mode 2 without any switch: a hazard is said, naming
+    // the site and both textures (a few a period, once a pair).
+    if kind.hazard() && strict() && check() == 0 {
+        let site = if c.via == Via::Layer { c.site.name() } else { "a title read of a layer write" };
+        let what = format!(
+            "[{kind:?}] a read at {site} ({}), its tiles written by {}",
+            if c.at_submission { "against the lists submitted before" } else { "in the list's own order" },
+            c.writer_via.name()
+        );
+        if HAZARDS_SAID.load(Ordering::Relaxed) < HAZARDS_A_PERIOD && warn_conflict(&what, c.serial, c.writer) {
+            HAZARDS_SAID.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
     if check() != 0 && (kind.hazard() || checked(c.serial)) {
         let what = format!(
             "[{kind:?}] a use by {} ({}), its tiles written by {}",
@@ -1266,14 +1702,21 @@ pub(crate) fn read_conflict(c: ReadConflict) {
     }
 }
 
+/// Hazard warnings of the self-check said in the current 600-frame period
+/// ([`report`] starts it over).
+static HAZARDS_SAID: AtomicU64 = AtomicU64::new(0);
+/// At most this many hazard warnings a period (and once a pair of textures,
+/// 256 in a run, [`warn_conflict`]).
+const HAZARDS_A_PERIOD: u64 = 4;
+
 /// Says (once a pair, at most 256 lines) that `what` of texture `serial`
-/// found its tiles holding texture `other`'s writes.
-pub(crate) fn warn_conflict(what: &str, serial: u64, other: u64) {
+/// found its tiles holding texture `other`'s writes; whether it said it.
+pub(crate) fn warn_conflict(what: &str, serial: u64, other: u64) -> bool {
     static SAID: std::sync::LazyLock<Mutex<std::collections::HashSet<(u64, u64)>>> =
         std::sync::LazyLock::new(Default::default);
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.len() >= 256 || !said.insert((serial, other)) {
-        return;
+        return false;
     }
     drop(said);
     let descriptions = DESCRIPTIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1284,6 +1727,7 @@ pub(crate) fn warn_conflict(what: &str, serial: u64, other: u64) {
         name(serial),
         name(other)
     );
+    true
 }
 
 /// The state `DiscardResource` needs a texture of host resource `flags` in
@@ -1364,6 +1808,7 @@ fn activation_without_discard(flags: u32, init: bool) -> usize {
 /// tiles another texture wrote after it in the list is not read: counted.
 pub(crate) fn late_read_skipped() {
     EVENTS[EV_LATE_SKIPPED].fetch_add(1, Ordering::Relaxed);
+    held(Site::ReadBack);
 }
 
 /// Every 600 frames, with aliasing on: the aliased textures alive, the
@@ -1395,6 +1840,8 @@ pub(crate) fn report(frame: u64) {
         take(&EVENTS[EV_CONFLICT_OTHER]),
     );
     let (layer_read, layer_writer) = (take(&EVENTS[EV_CONFLICT_LAYER_READ]), take(&EVENTS[EV_CONFLICT_LAYER_WRITER]));
+    let (layer_sites, _) = take_site_counts();
+    HAZARDS_SAID.store(0, Ordering::Relaxed);
     tracing::info!(
         mode = mode(),
         frame,
@@ -1422,6 +1869,16 @@ pub(crate) fn report(frame: u64) {
         real_read_conflicts = layer_read + layer_writer,
         conflicts_layer_read = layer_read,
         conflicts_layer_writer = layer_writer,
+        // The layer's reads that found another texture's writes where they
+        // stand in for the title's read at that place (the upscaler's
+        // inputs, a view's copy, twin copies), and where the title's own
+        // use of the same tiles earlier in the list vouched for them: what
+        // the console reads there, not hazards. By site (with the reads
+        // held back, `held`: never made, the tiles not shown to be the
+        // texture's): layer_sites.
+        conflicts_layer_stand_in = take(&EVENTS[EV_CONFLICT_LAYER_STAND_IN]),
+        conflicts_layer_vouched = take(&EVENTS[EV_CONFLICT_LAYER_VOUCHED]),
+        layer_sites = %layer_sites,
         console_same = bind + other,
         conflicts_bound = bind,
         conflicts_copied = other,
@@ -1693,7 +2150,12 @@ pub(crate) fn try_create(
         crate::inplace::aliased_section_pages(address, xbox_bytes as usize).map(|(s, b, p)| (s, b, p, true))
     };
     let Some((section, section_bytes, pages, shared)) = found else {
-        refuse(Refusal::NotShared, xbox_bytes);
+        let why = if crate::inplace::spans_sections(address, xbox_bytes as usize) {
+            Refusal::TwoSections
+        } else {
+            Refusal::NotShared
+        };
+        refuse(why, xbox_bytes);
         return None;
     };
     if !shared && !single_view() {
@@ -1974,6 +2436,44 @@ pub(crate) fn try_create(
     Some((texture, footprint, overflow_lease))
 }
 
+/// The alias tests on the card: a device on the card `VICTORY_ADAPTER`
+/// names, never on the RTX 5070 the game's benchmarks run on, with heap
+/// tier 2 and tiled resources tier 2. `None`: not run (it says why).
+#[cfg(test)]
+fn test_device(test: &str) -> Option<ID3D12Device> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    let Some((adapter, name, _)) = victory_shader::emit::host::hardware_adapter() else {
+        eprintln!("{test}: not run: no hardware adapter");
+        return None;
+    };
+    if name.contains("5070") || std::env::var_os("VICTORY_ADAPTER").is_none() {
+        eprintln!("{test}: not run: VICTORY_ADAPTER must name a card other than the RTX 5070 (it is {name})");
+        return None;
+    }
+    let mut dev: Option<ID3D12Device> = None;
+    // SAFETY: plain hardware device creation.
+    if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_err() {
+        eprintln!("{test}: not run: no device on {name}");
+        return None;
+    }
+    let device = dev?;
+    let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: plain feature query.
+    let ok = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), std::mem::size_of_val(&opts) as u32)
+    }
+    .is_ok();
+    if !ok
+        || opts.ResourceHeapTier.0 < D3D12_RESOURCE_HEAP_TIER_2.0
+        || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
+    {
+        eprintln!("{test}: not run: {name} lacks heap tier 2 or tiled resources tier 2");
+        return None;
+    }
+    eprintln!("{test}: on {name}");
+    Some(device)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2122,31 +2622,11 @@ mod tests {
     #[test]
     fn aliased_rt_read_after_write_and_handoff_on_d3d12() {
         use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
         use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
-        let mut dev: Option<ID3D12Device> = None;
-        // SAFETY: probe default D3D12 adapter; skip gracefully if unavailable.
-        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_err() {
-            return;
-        }
-        let Some(device) = dev else { return };
-        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-        // SAFETY: plain feature query.
-        if unsafe {
-            device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS,
-                (&raw mut opts).cast(),
-                std::mem::size_of_val(&opts) as u32,
-            )
-        }
-        .is_err()
-            || opts.ResourceHeapTier.0 < D3D12_RESOURCE_HEAP_TIER_2.0
-            || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
-        {
-            return;
-        }
+        // On the card VICTORY_ADAPTER names, never the RTX 5070.
+        let Some(device) = test_device("aliased_rt_read_after_write_and_handoff_on_d3d12") else { return };
 
         // SAFETY: self-contained synthetic D3D12 test exercising two reserved
         // 64x64 RGBA8 render targets aliased to the same 64 KiB Tier-2 heap tile.
@@ -2400,6 +2880,7 @@ mod strict_tests {
     use super::*;
 
     const RTV: u32 = 0x4;
+    const UAV: u32 = 0x8;
     const SRV: u32 = 0x80;
 
     #[test]
@@ -2546,6 +3027,8 @@ mod strict_tests {
             writer: 2,
             writer_via: Via::Bind,
             at_submission: true,
+            site: Site::Unnamed,
+            vouched: false,
         }]);
     }
 
@@ -2560,7 +3043,15 @@ mod strict_tests {
         let touch = l.record_use(1, &1, &a, SRV, Via::Bind);
         assert_eq!(
             touch.conflict,
-            Some(ReadConflict { serial: 1, via: Via::Bind, writer: 2, writer_via: Via::Barrier, at_submission: false })
+            Some(ReadConflict {
+                serial: 1,
+                via: Via::Bind,
+                writer: 2,
+                writer_via: Via::Barrier,
+                at_submission: false,
+                site: Site::Unnamed,
+                vouched: false,
+            })
         );
         assert!(!l.has_reads(), "every page of A was written in the list");
         assert!(l.read_conflicts(&owners).is_empty());
@@ -2769,7 +3260,7 @@ mod strict_tests {
     /// nothing. The owner table keeps the layer's writes as such.
     #[test]
     fn conflicts_are_told_apart_by_who_made_them() {
-        let c = |via, writer_via| ReadConflict { serial: 1, via, writer: 2, writer_via, at_submission: true };
+        let c = |via, writer_via| ReadConflict { serial: 1, via, writer: 2, writer_via, at_submission: true, site: Site::Unnamed, vouched: false };
         assert_eq!(conflict_kind(&c(Via::Bind, Via::Bind)), ConflictKind::TitleBound);
         assert_eq!(conflict_kind(&c(Via::Other, Via::Barrier)), ConflictKind::TitleCopied);
         assert_eq!(conflict_kind(&c(Via::Layer, Via::Bind)), ConflictKind::LayerRead);
@@ -2878,6 +3369,160 @@ mod strict_tests {
         assert!(!stencil_format(40) && !stencil_format(55), "D32 and D16 have no stencil");
     }
 
+    /// What the layer may read where the title does not: a texture whose
+    /// last use in the list was its own title use (a binding's read, a
+    /// title copy, any write of it), nothing on its pages since. The
+    /// layer's own reads keep that, vouch for nothing themselves; another
+    /// texture's touch, a barrier, a slot unsampled, a page the list never
+    /// touched: not held.
+    #[test]
+    fn the_title_vouches_for_a_layer_read_in_its_list() {
+        let a = AliasFootprint::new(1, &[0, 1]);
+        let b = AliasFootprint::new(1, &[1, 2]);
+        let layer_read = |l: &mut ListAliasTracker<u64>, serial: u64, fp: &AliasFootprint| {
+            l.record_use_site(serial, &serial, fp, SRV, Via::Layer, false, Site::MirrorLight)
+        };
+        let mut l = ListAliasTracker::<u64>::new(true);
+        assert!(!l.held_by(1, &a), "nothing in the list yet");
+        l.record_use(1, &1, &a, SRV, Via::Bind);
+        assert!(l.held_by(1, &a), "the mask's draw read it");
+        layer_read(&mut l, 1, &a);
+        assert!(l.held_by(1, &a), "the layer's read changes nothing");
+        assert!(!l.held_by(2, &b));
+        l.record_use(2, &2, &b, RTV, Via::Bind);
+        assert!(!l.held_by(1, &a), "B took page 1");
+        assert!(l.held_by(1, &AliasFootprint::new(1, &[0])), "page 0 is still A's");
+        assert!(l.held_by(2, &b));
+        // Uses that vouch for nothing.
+        for via in [Via::Barrier, Via::Idle, Via::Layer] {
+            let mut l = ListAliasTracker::<u64>::new(true);
+            l.record_use(1, &1, &a, SRV, via);
+            assert!(!l.held_by(1, &a), "{via:?}");
+        }
+        // Writes of its own do, also the layer's (its own output).
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &a, UAV, Via::Layer);
+        assert!(l.held_by(1, &a));
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &a, RTV, Via::Bind);
+        l.record_use(1, &1, &a, SRV, Via::Barrier);
+        assert!(l.held_by(1, &a), "its own barrier after its write");
+        // Vouched on page 0 only, then T on page 1, then the layer reads A
+        // whole: page 0 stays held, page 1 is A's now but unvouched.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &AliasFootprint::new(1, &[0]), SRV, Via::Bind);
+        l.record_use(3, &3, &AliasFootprint::new(1, &[1]), SRV, Via::Bind);
+        layer_read(&mut l, 1, &a);
+        assert!(l.held_by(1, &AliasFootprint::new(1, &[0])));
+        assert!(!l.held_by(1, &a));
+        assert!(!l.held_by(3, &AliasFootprint::new(1, &[1])), "A touched page 1 after T");
+        // Another section is another page.
+        assert!(!l.held_by(1, &AliasFootprint::new(2, &[0])));
+        // Unchecked reads (mode 1 without the check) keep no record.
+        let mut l = ListAliasTracker::<u64>::new(false);
+        l.record_use(1, &1, &a, SRV, Via::Bind);
+        assert!(!l.held_by(1, &a));
+        l.clear();
+    }
+
+    /// The layer's reads that found another texture's writes, told apart:
+    /// at a site that stands in for the title's read, vouched for by the
+    /// title's own use earlier in the list (or a title binding's read of
+    /// the same pages), else a hazard; each with its site.
+    #[test]
+    fn layer_reads_are_told_apart_by_site_and_vouch() {
+        let a = AliasFootprint::new(4, &[0, 1]);
+        let b = AliasFootprint::new(4, &[1, 2]);
+        let taken = || {
+            let mut owners = OwnerTable::default();
+            let mut l = ListAliasTracker::<u64>::new(true);
+            l.record_use(1, &1, &a, RTV, Via::Bind);
+            l.resolve_prelude(&mut owners);
+            let mut l = ListAliasTracker::<u64>::new(true);
+            l.record_use(2, &2, &b, RTV, Via::Bind);
+            l.resolve_prelude(&mut owners);
+            owners
+        };
+        let owners = taken();
+        let found = |l: &ListAliasTracker<u64>| -> Vec<(ConflictKind, Site)> {
+            l.read_conflicts(&owners).iter().map(|c| (conflict_kind(c), c.site)).collect()
+        };
+        // The ambient pass alone: a hazard, named.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use_site(1, &1, &a, SRV, Via::Layer, false, Site::Ambient);
+        assert_eq!(found(&l), vec![(ConflictKind::LayerRead, Site::Ambient)]);
+        assert!(ConflictKind::LayerRead.hazard());
+        // A title binding read the same pages in the list first: vouched.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &a, SRV, Via::Bind);
+        l.record_use_site(1, &1, &a, SRV, Via::Layer, false, Site::MirrorLight);
+        assert_eq!(l.reads.len(), 1);
+        assert_eq!(found(&l), vec![(ConflictKind::LayerVouched, Site::MirrorLight)]);
+        assert!(!ConflictKind::LayerVouched.hazard());
+        // A barrier first vouches for nothing.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &a, SRV, Via::Barrier);
+        l.record_use_site(1, &1, &a, SRV, Via::Layer, false, Site::HudCopy);
+        assert_eq!(found(&l), vec![(ConflictKind::LayerRead, Site::HudCopy)]);
+        // The upscaler's inputs stand in for the title's dispatch.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use_site(1, &1, &a, SRV, Via::Layer, false, Site::Dlss);
+        assert_eq!(found(&l), vec![(ConflictKind::LayerStandIn, Site::Dlss)]);
+        assert!(!ConflictKind::LayerStandIn.hazard());
+        // A title read keeps no site.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use_site(1, &1, &a, SRV, Via::Bind, false, Site::Ambient);
+        assert_eq!(found(&l), vec![(ConflictKind::TitleBound, Site::Unnamed)]);
+        // In the list's own order: A written, B over it, the layer reads A.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &a, RTV, Via::Bind);
+        l.record_use(2, &2, &b, RTV, Via::Bind);
+        assert!(!l.held_by(1, &a));
+        let c = l.record_use_site(1, &1, &a, SRV, Via::Layer, false, Site::Ambient).conflict.expect("found at once");
+        assert_eq!((conflict_kind(&c), c.site, c.vouched), (ConflictKind::LayerRead, Site::Ambient, false));
+        // The sites' names and indices agree.
+        for i in 0..SITES {
+            assert_eq!(Site::from_index(i) as usize, i);
+            assert_eq!(Site::from_index(i).name(), SITE_NAMES[i]);
+        }
+        assert!(SITES <= 16, "a bit each in PendingRead::sites");
+    }
+
+    /// The twin copies a list's prelude makes run ahead of the list: judged
+    /// first, a copy into an aliased depth texture whose pages another took
+    /// is activated, and its pages are the depth texture's for the list;
+    /// a copy out of it reads what the lists before left.
+    #[test]
+    fn prelude_twin_copies_are_judged_ahead_of_the_list() {
+        let d = AliasFootprint::new(9, &[0, 1, 2]);
+        let y = AliasFootprint::new(9, &[2, 3]);
+        let mut owners = OwnerTable::default();
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &d, RTV, Via::Bind);
+        l.resolve_prelude(&mut owners);
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(2, &2, &y, RTV, Via::Bind);
+        l.resolve_prelude(&mut owners);
+        // A copy out of D: Y's writes on page 2 (a title copy's read).
+        let (activate, conflicts) = owners.prelude_uses(&[PreludeUse { serial: 1, footprint: &d, write: false }]);
+        assert_eq!(activate, vec![false]);
+        assert_eq!(conflicts.iter().map(|c| (c.writer, conflict_kind(c))).collect::<Vec<_>>(), vec![(2, ConflictKind::TitleCopied)]);
+        // A copy into D: activated; then D's, and the list's read of it is clean.
+        let (activate, conflicts) = owners.prelude_uses(&[PreludeUse { serial: 1, footprint: &d, write: true }]);
+        assert_eq!((activate, conflicts.len()), (vec![true], 0));
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &d, SRV, Via::Bind);
+        assert!(l.read_conflicts(&owners).is_empty());
+        assert!(l.resolve_prelude(&mut owners).is_empty());
+        // Again: D holds its pages, no activation.
+        let (activate, _) = owners.prelude_uses(&[PreludeUse { serial: 1, footprint: &d, write: true }]);
+        assert_eq!(activate, vec![false]);
+        // A later write of Y over page 2 is Y's activation, as before.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(2, &2, &y, RTV, Via::Bind);
+        assert_eq!(l.resolve_prelude(&mut owners), vec![2]);
+    }
+
     /// Two reserved textures on the same heap tiles, on the real adapter:
     /// A drawn, then B activated (aliasing barrier and discard, as
     /// `record_activation` records it, from a state the discard does not
@@ -2887,32 +3532,13 @@ mod strict_tests {
     fn activation_and_idle_remap_on_the_adapter() {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+        use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
         use windows::Win32::Graphics::Dxgi::Common::*;
         use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
         use windows::core::s;
 
-        let Some((adapter, name, _)) = victory_shader::emit::host::hardware_adapter() else {
-            return;
-        };
-        let mut dev: Option<ID3D12Device> = None;
-        // SAFETY: plain hardware device creation.
-        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_err() {
-            return;
-        }
-        let Some(device) = dev else { return };
-        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-        // SAFETY: plain feature query.
-        if unsafe {
-            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), std::mem::size_of_val(&opts) as u32)
-        }
-        .is_err()
-            || opts.ResourceHeapTier.0 < D3D12_RESOURCE_HEAP_TIER_2.0
-            || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
-        {
-            return;
-        }
-        eprintln!("alias activation test on {name}");
+        // On the card VICTORY_ADAPTER names, never the RTX 5070.
+        let Some(device) = test_device("activation_and_idle_remap_on_the_adapter") else { return };
         const W: u32 = 256;
         const H: u32 = 256; // 256 KiB of RGBA8: 4 tiles
         const SHADER: &[u8] = br#"
@@ -3178,6 +3804,271 @@ float4 ps() : SV_Target { return colour; }
                 copy_out(cmd, &b, 1);
             });
             all_pixels(1, [0, 255, 255, 255], "B untouched by A after the remap");
+            let _ = CloseHandle(event);
+        }
+    }
+
+    /// What mode 2's depth textures with a colour twin rely on, on the card
+    /// `VICTORY_ADAPTER` names: a reserved depth texture (R32 typeless,
+    /// depth-stencil) and a render target on the same heap tiles. The
+    /// target cleared (activated: its whole clear the initialisation), then
+    /// the depth texture activated in the copy destination state (aliasing
+    /// barrier, discard, as `record_activation` records it) and the twin
+    /// (R32 float, unordered access) copied into it whole: the depth
+    /// texture holds the twin's bits exactly. Then the target again, and
+    /// the depth texture again: each time the one just written reads back
+    /// whole.
+    #[test]
+    fn twin_copy_into_an_activated_depth_texture_on_the_adapter() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+        let Some(device) = test_device("twin_copy_into_an_activated_depth_texture_on_the_adapter") else { return };
+        const W: u32 = 128;
+        const H: u32 = 128; // 64 KiB at 4 bytes a texel
+        const HEAP_TILES: u32 = 8;
+        // SAFETY: a self-contained test on its own device: every object is
+        // live while the lists that name them run (each run is waited for).
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("queue");
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+            list.Close().expect("close");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let event = CreateEventW(None, false, false, None).expect("event");
+            let mut fence_val = 0u64;
+            let mut run = |f: &dyn Fn(&ID3D12GraphicsCommandList)| {
+                alloc.Reset().expect("alloc reset");
+                list.Reset(&alloc, None).expect("list reset");
+                f(&list);
+                list.Close().expect("list close");
+                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).expect("cast"))]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).expect("signal");
+                if fence.GetCompletedValue() < fence_val {
+                    fence.SetEventOnCompletion(fence_val, event).expect("event");
+                    WaitForSingleObject(event, INFINITE);
+                }
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            device
+                .CreateHeap(
+                    &D3D12_HEAP_DESC {
+                        SizeInBytes: u64::from(HEAP_TILES) * TILE_BYTES,
+                        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        ..Default::default()
+                    },
+                    &mut heap,
+                )
+                .expect("heap");
+            let heap = heap.expect("heap");
+            let texture_desc = |format, flags| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(W),
+                Height: H,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+                Flags: flags,
+                ..Default::default()
+            };
+            let reserved = |desc: &D3D12_RESOURCE_DESC, state| -> (ID3D12Resource, u32) {
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateReservedResource(desc, state, None, &mut r).expect("reserved");
+                let r = r.expect("reserved");
+                let mut total = 0u32;
+                device.GetResourceTiling(&r, Some(&mut total), None, None, None, 0, std::ptr::null_mut());
+                assert!((1..=HEAP_TILES).contains(&total), "{total} tiles");
+                // All its tiles onto the heap's first ones.
+                let coord = D3D12_TILED_RESOURCE_COORDINATE::default();
+                let region = D3D12_TILE_REGION_SIZE { NumTiles: total, ..Default::default() };
+                let flag = D3D12_TILE_RANGE_FLAG_NONE;
+                let start = 0u32;
+                queue.UpdateTileMappings(
+                    &r,
+                    1,
+                    Some(&raw const coord),
+                    Some(&raw const region),
+                    &heap,
+                    1,
+                    Some(&raw const flag),
+                    Some(&raw const start),
+                    Some(&raw const total),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+                (r, total)
+            };
+            let depth_desc = texture_desc(DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+            let (depth, depth_tiles) = reserved(&depth_desc, D3D12_RESOURCE_STATE_COPY_DEST);
+            let (target, target_tiles) = reserved(
+                &texture_desc(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            eprintln!("depth texture {depth_tiles} tiles, target {target_tiles} tiles, from tile 0 both");
+            // The twin: a committed R32 float texture with unordered access.
+            let mut twin: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                        ..texture_desc(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut twin,
+                )
+                .expect("twin");
+            let twin = twin.expect("twin");
+            let buffer = |kind, bytes: u64, state| -> ID3D12Resource {
+                let mut r: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: bytes,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut r,
+                    )
+                    .expect("buffer");
+                r.expect("buffer")
+            };
+            let pitch = W * 4; // 512: a multiple of 256
+            let slot_bytes = u64::from(pitch * H);
+            // Depth values the twin holds: one distinct float a texel.
+            let pattern: Vec<u32> = (0..W * H).map(|i| (i as f32 / (W * H) as f32).to_bits()).collect();
+            let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, slot_bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut ptr = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut ptr)).expect("map upload");
+            std::ptr::copy_nonoverlapping(pattern.as_ptr().cast::<u8>(), ptr.cast::<u8>(), slot_bytes as usize);
+            upload.Unmap(0, None);
+            let rb = buffer(D3D12_HEAP_TYPE_READBACK, slot_bytes * 2, D3D12_RESOURCE_STATE_COPY_DEST);
+            let rtv_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .expect("rtv heap");
+            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&target, None, rtv);
+            let trans = |r: &ID3D12Resource, before: u32, after: u32| {
+                crate::host::transition(r, D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATES(after as i32))
+            };
+            let location = |r: &ID3D12Resource, footprint: Option<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>| match footprint {
+                Some(f) => D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: f },
+                },
+                None => D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                },
+            };
+            let copy = |cmd: &ID3D12GraphicsCommandList, dst: D3D12_TEXTURE_COPY_LOCATION, src: D3D12_TEXTURE_COPY_LOCATION| {
+                cmd.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                let _ = std::mem::ManuallyDrop::into_inner(dst.pResource);
+                let _ = std::mem::ManuallyDrop::into_inner(src.pResource);
+            };
+            // The footprint of `r`'s level 0 at `offset` of a buffer.
+            let footprint = |r: &ID3D12Resource, offset: u64| {
+                let desc = r.GetDesc();
+                let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                device.GetCopyableFootprints(&desc, 0, 1, offset, Some(&mut f), None, None, None);
+                f
+            };
+            let read = |slot: u64, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| -> Vec<u32> {
+                let mut ptr = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut ptr)).expect("map readback");
+                let base = ptr.cast::<u8>().add((slot * slot_bytes) as usize);
+                let mut out = Vec::with_capacity((W * H) as usize);
+                for row in 0..H as usize {
+                    let at = base.add(row * f.Footprint.RowPitch as usize).cast::<u32>();
+                    out.extend_from_slice(std::slice::from_raw_parts(at, W as usize));
+                }
+                rb.Unmap(0, None);
+                out
+            };
+            const RT: u32 = 0x4;
+            const COPY_DEST: u32 = 0x400;
+            const COPY_SRC: u32 = 0x800;
+            let rt_flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32;
+            let ds_flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+            let target_fp = footprint(&target, 0);
+            let depth_fp = footprint(&depth, slot_bytes);
+            eprintln!("depth texture's copy footprint: format {} pitch {}", depth_fp.Footprint.Format.0, depth_fp.Footprint.RowPitch);
+            assert!(depth_fp.Footprint.RowPitch as u64 * u64::from(H) <= slot_bytes);
+            // The twin filled once, then a copy source.
+            run(&|cmd| {
+                let twin_fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32_FLOAT, Width: W, Height: H, Depth: 1, RowPitch: pitch },
+                };
+                copy(cmd, location(&twin, None), location(&upload, Some(twin_fp)));
+                cmd.ResourceBarrier(&[trans(&twin, COPY_DEST, COPY_SRC)]);
+            });
+            let clear_target = |cmd: &ID3D12GraphicsCommandList, colour: [f32; 4]| {
+                // Activated by its whole clear: the aliasing barrier alone.
+                record_activation(cmd, &target, rt_flags, RT, false, true);
+                cmd.ClearRenderTargetView(rtv, &colour, None);
+                cmd.ResourceBarrier(&[trans(&target, RT, COPY_SRC)]);
+                copy(cmd, location(&rb, Some(target_fp)), location(&target, None));
+                cmd.ResourceBarrier(&[trans(&target, COPY_SRC, RT)]);
+            };
+            let twin_into_depth = |cmd: &ID3D12GraphicsCommandList| {
+                // The twin copy into the depth texture: activated first in
+                // the copy destination state (barrier, discard), then the
+                // copy of all of it; read back.
+                record_activation(cmd, &depth, ds_flags, COPY_DEST, false, false);
+                cmd.CopyResource(&depth, &twin);
+                cmd.ResourceBarrier(&[trans(&depth, COPY_DEST, COPY_SRC)]);
+                copy(cmd, location(&rb, Some(depth_fp)), location(&depth, None));
+                cmd.ResourceBarrier(&[trans(&depth, COPY_SRC, COPY_DEST)]);
+            };
+            let target_is = |want: [u8; 4], label: &str| {
+                let got = read(0, &target_fp);
+                let want = u32::from_le_bytes(want);
+                let wrong = got.iter().filter(|&&p| p != want).count();
+                assert_eq!(wrong, 0, "{label}: {wrong} of {} texels wrong, first {:?}", W * H, got.iter().find(|&&p| p != want));
+            };
+            let depth_is_twin = |label: &str| {
+                let got = read(1, &depth_fp);
+                let wrong = got.iter().zip(&pattern).filter(|(g, w)| g != w).count();
+                let first = got.iter().zip(&pattern).position(|(g, w)| g != w);
+                assert_eq!(wrong, 0, "{label}: {wrong} of {} texels differ from the twin, first at {first:?}", W * H);
+            };
+            run(&|cmd| clear_target(cmd, [1.0, 0.0, 0.0, 1.0]));
+            target_is([255, 0, 0, 255], "the target, cleared red");
+            run(&twin_into_depth);
+            depth_is_twin("the depth texture after the twin copy over the target's tiles");
+            run(&|cmd| clear_target(cmd, [0.0, 1.0, 0.0, 1.0]));
+            target_is([0, 255, 0, 255], "the target again, cleared green over the depth texture's tiles");
+            // In one list: the target, then the depth texture over it.
+            run(&|cmd| {
+                clear_target(cmd, [0.0, 0.0, 1.0, 1.0]);
+                twin_into_depth(cmd);
+            });
+            target_is([0, 0, 255, 255], "the target in the list before the depth texture took its tiles");
+            depth_is_twin("the depth texture after the target in the same list");
             let _ = CloseHandle(event);
         }
     }

@@ -2705,8 +2705,16 @@ impl State {
             },
             (None, None) => return false,
         };
+        // The view's colour is read here, after the title's lighting, where
+        // the title does not read it: mode 2 reads it only if this list
+        // shows it still holds its tiles (the mask's draw or the lighting
+        // used it in this list, nothing on its pages since), else the
+        // light is held back for the frame (counted).
+        if !list.layer_may_read(colour as This, crate::alias_rt::Site::MirrorLight) {
+            return false;
+        }
         // (The layer's own pass, `crate::alias_rt::Via::Layer`.)
-        crate::alias_rt::via(crate::alias_rt::Via::Layer, || {
+        crate::alias_rt::layer(crate::alias_rt::Site::MirrorLight, || {
             crate::list::ensure_state(list, lit as This, RENDER_TARGET);
             // Both shader read states (0xC0), not pixel-only (0x80): graphics
             // root descriptor tables are DATA_STATIC_WHILE_SET_AT_EXECUTE across
@@ -5700,8 +5708,17 @@ impl State {
             } else {
                 SHADER_RESOURCE
             };
+            // The depth is read by the pass, not by the title's program
+            // (a place of its tables it may not even declare): mode 2 reads
+            // an aliased one only if this list shows it still holds its
+            // tiles (the title's own use of it in this list, the program's
+            // binding included, nothing on its pages since); else no
+            // stand-in for this one (counted).
+            if !list.layer_may_read(resource as This, crate::alias_rt::Site::Ambient) {
+                return false;
+            }
             // (The ambient pass's read: the layer's, `crate::alias_rt::Via::Layer`.)
-            crate::alias_rt::via(crate::alias_rt::Via::Layer, || {
+            crate::alias_rt::layer(crate::alias_rt::Site::Ambient, || {
                 crate::list::ensure_state(list, resource as This, state);
             });
         }
@@ -8073,8 +8090,10 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // (Both copies on the host stand in for title memory the
             // console reads as it is: the layer's uses of the textures,
             // `crate::alias_rt::Via::Layer`.)
-            let aliased = crate::alias_rt::via(crate::alias_rt::Via::Layer, || {
+            crate::alias_rt::layer(crate::alias_rt::Site::Seed, || {
                 crate::texture::seed_pending(list, *resource as This);
+            });
+            let aliased = crate::alias_rt::layer(crate::alias_rt::Site::FormatAlias, || {
                 crate::resource::alias_of(*resource as This)
                     .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()))
             });

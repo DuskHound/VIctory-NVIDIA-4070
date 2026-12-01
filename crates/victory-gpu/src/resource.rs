@@ -6100,16 +6100,19 @@ fn try_host_texture(
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
-    // Mode 2: not a depth texture shaders also write: its colour twin is
-    // copied into it when a list closes, after passes the list recorded
-    // later may have taken its tiles (`crate::alias_rt::strict`).
+    // Mode 2: a depth texture shaders also write is aliased only with its
+    // twin copies made uses in GPU order (`crate::alias_rt::depth_twins`;
+    // `VICTORY_ALIAS_DEPTH_TWINS=0` refuses it: its twin was copied into it
+    // when a list closed, after passes the list recorded later may have
+    // taken its tiles).
     let depth_twin = desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0;
-    if depth_twin && alias.is_some() && crate::alias_rt::strict() && !fills(desc) && !reserved {
+    let twin_refused = depth_twin && crate::alias_rt::strict() && !crate::alias_rt::depth_twins();
+    if twin_refused && alias.is_some() && !fills(desc) && !reserved {
         crate::alias_rt::refuse(crate::alias_rt::Refusal::DepthTwin, alias.map_or(0, |a| a.1));
     }
     if !reserved
         && !fills(desc)
-        && !(depth_twin && crate::alias_rt::strict())
+        && !twin_refused
         && let Some((addr, xbox_bytes)) = alias
     {
         let initial_state = D3D12_RESOURCE_STATES(
