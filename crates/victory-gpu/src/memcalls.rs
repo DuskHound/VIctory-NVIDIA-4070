@@ -48,8 +48,18 @@ pub fn on() -> bool {
         1 => false,
         2 => true,
         _ => {
+            // "Off" is only settled 30 s into the process: the play mode
+            // puts its switches into the environment after the first
+            // memory calls, and a meter that settled before that never ran.
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
             let on = std::env::var_os("VICTORY_MEM_CALLS").is_some_and(|v| v == "1");
-            if ON.swap(if on { 2 } else { 1 }, Relaxed) == 0 && on {
+            if !on {
+                if START.get_or_init(std::time::Instant::now).elapsed().as_secs() >= 30 {
+                    ON.store(1, Relaxed);
+                }
+                return false;
+            }
+            if ON.swap(2, Relaxed) == 0 {
                 tracing::info!(
                     "mem calls: every memory-management call is timed per call site, a report every 600 frames, and the write-watch asks over 1 ms are matched with what ran (VICTORY_MEM_CALLS=1)"
                 );
