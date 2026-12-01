@@ -218,6 +218,8 @@ mod pairmiss;
 mod shadow;
 #[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+mod pagebuf;
 pub mod signature;
 #[cfg(windows)]
 pub mod start_notice;

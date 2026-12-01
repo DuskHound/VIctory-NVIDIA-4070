@@ -5826,6 +5826,9 @@ struct CardTake<'a> {
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+    /// `VICTORY_PAGE_BUFFERS`: per copy held page by page, the tiles that get memory right
+    /// before the list of this take's send goes to the queue (`crate::pagebuf`).
+    pages: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<u32>)>,
 }
 
 /// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
@@ -8687,7 +8690,7 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
-        let mut dirty = crate::shadow::card_dirty(sent_as);
+        let (mut dirty, pages) = crate::shadow::card_dirty(sent_as);
         gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty(&declared) {
             return None;
@@ -8724,6 +8727,7 @@ impl Host {
             dirty,
             whole,
             own,
+            pages,
         })
     }
 
@@ -8739,6 +8743,7 @@ impl Host {
             dirty,
             whole,
             own,
+            pages,
         } = take;
         let shared = CARD_SHARED.get()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -8907,6 +8912,11 @@ impl Host {
                         own.copied();
                     }
                     before_send(&self.queue);
+                    // `VICTORY_PAGE_BUFFERS`: the tiles this send writes for the first time get
+                    // memory, on the queue ahead of the list that fills them whole.
+                    for (shadow, tiles) in &pages {
+                        shadow.pages_map(&self.queue, &self.device, tiles);
+                    }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -17285,6 +17295,7 @@ impl Meter {
             crate::pagemap::report(crate::frame::current());
         }
         crate::ramtrim::frame(crate::frame::current());
+        crate::shadow::page_report(crate::frame::current());
         if crate::cardledger::on() && crate::cardledger::due(crate::frame::current()) {
             crate::cardledger::report(crate::frame::current(), host().and_then(|h| h.video_memory()));
         }
@@ -19130,6 +19141,15 @@ impl Host {
             }
         }
         if PRESSED.load(Ordering::Relaxed) { pressed_ms } else { every }
+    }
+
+    /// The adapter's name and whether DXGI says it is a software one.
+    #[cfg(test)]
+    pub(crate) fn adapter_name(&self) -> Option<(String, bool)> {
+        // SAFETY: a plain DXGI query.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let n = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some((String::from_utf16_lossy(&desc.Description[..n]), desc.Flags & 2 != 0))
     }
 
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
