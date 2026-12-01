@@ -930,22 +930,54 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     }
     let memory = memory(host, summary.used)?;
     scratch.0.moves.reserve(plan.runs.len());
+    // Runs of copies that keep no mirror (`crate::shadow::no_mirror`): taken
+    // out of title memory, here and now, as the mirror's would have been.
+    let mut from_title = 0u64;
     for ((shadow, _), copy) in dirty.iter().zip(&plan.copies) {
         let copy_runs = plan.copy_runs(copy);
         if !copy_runs.is_empty() {
+            if shadow.mirrorless() {
+                for &(a, to, n) in copy_runs {
+                    // SAFETY: the run lies inside the copy, and the memory has
+                    // room for every run.
+                    unsafe { shadow.read_side(a, (memory.data + to as usize) as *mut u8, n) };
+                    from_title += n as u64;
+                }
+                continue;
+            }
             let from = shadow.card_data() as usize;
             scratch.0.moves.extend(copy_runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
+    }
+    if from_title != 0 {
+        crate::shadow::sent_from_title(from_title);
     }
     let chunk_plans = &scratch.0.chunk_plans;
     let copies = &plan.copies;
     let run_scatter = |i: usize| {
         let (dirty_idx, start, end, rel_bytes) = chunk_plans[i];
         let (shadow, ranges) = &dirty[dirty_idx];
+        let mirrorless = shadow.mirrorless();
         let from = shadow.card_data() as usize;
         let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges[start..end].iter().filter(|&&(a, b)| short(a, b - a)) {
+            if mirrorless {
+                // Out of title memory (`crate::shadow::no_mirror`).
+                let mut words = [0u8; SHORT];
+                // SAFETY: the run lies inside the copy and is at most `SHORT` bytes.
+                unsafe { shadow.read_side(a, words.as_mut_ptr(), b - a) };
+                for offset in (a..b).step_by(4) {
+                    let k = offset - a;
+                    let word = u32::from_le_bytes([words[k], words[k + 1], words[k + 2], words[k + 3]]);
+                    // SAFETY: inside the memory, which has room for every pair.
+                    unsafe {
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+                continue;
+            }
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these

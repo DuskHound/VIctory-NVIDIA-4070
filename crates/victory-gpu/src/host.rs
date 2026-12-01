@@ -8781,7 +8781,10 @@ impl Host {
                                     list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                                 }
                             } else {
-                                self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges, &mut fallback_uploads);
+                                self.snapshot_private_ranges(list, &shadow.buffer, |a, to, n| {
+                                    // (In this unsafe block: the range lies inside the copy; `to` has room.)
+                                    shadow.read_side(a, to, n)
+                                }, ranges, &mut fallback_uploads);
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -9188,14 +9191,14 @@ impl Host {
     /// the landing thread needs before a flight's retired uploads can go), so a wait
     /// would stall every submission and free nothing.
     unsafe fn snapshot_private_ranges(&self, list: &ID3D12GraphicsCommandList, destination: &ID3D12Resource,
-        source: *const u8, ranges: &[(usize, usize)], uploads: &mut Vec<ID3D12Resource>) {
+        source: impl Fn(usize, *mut u8, usize), ranges: &[(usize, usize)], uploads: &mut Vec<ID3D12Resource>) {
         let bytes = ranges.iter().map(|&(a, b)| b - a).sum::<usize>();
         if let Some((upload, mapped)) = self.upload_buffer(bytes as u64) {
             let mut offset = 0;
             for &(a, b) in ranges {
-                // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
+                // SAFETY: the ranges are inside the copy and the new mapping fits their sum.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
+                    source(a, mapped.add(offset), b - a);
                     list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
                 }
                 offset += b - a;
@@ -9228,9 +9231,9 @@ impl Host {
             });
             let mut offset = 0;
             for &(a, b) in &pieces[i..j] {
-                // SAFETY: the pieces are inside the mirror and the new mapping fits their sum.
+                // SAFETY: the pieces are inside the copy and the new mapping fits their sum.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
+                    source(a, mapped.add(offset), b - a);
                     list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
                 }
                 offset += b - a;
@@ -17698,6 +17701,7 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            crate::shadow::mirror_line();
             {
                 // What the copies' memo of ranges taken whole saved
                 // (`crate::shadow::range_memo`): the proof of its saving is

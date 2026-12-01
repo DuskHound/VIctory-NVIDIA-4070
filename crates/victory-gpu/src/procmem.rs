@@ -393,11 +393,19 @@ fn log() {
     let [lists_held, lists_held_bytes] = [crate::host::ALIVE[6].load(Relaxed), crate::host::ALIVE[7].load(Relaxed)];
     let heap = [HEAP_BLOCKS[0].load(Relaxed), HEAP_BLOCKS[1].load(Relaxed)];
     let sections = [SECTIONS[0].load(Relaxed), SECTIONS[1].load(Relaxed)];
-    // The pipeline library's file is mapped: file pages, not commit.
+    // CPU mirrors of host copies in temporary files' views
+    // (`CARD_CPU_FILE`): mapped file pages, not commit, though counted with
+    // the copies' bytes; and of all mirrors, those not kept now
+    // (`VICTORY_NO_MIRROR`: discarded or out of the working set).
+    let [_, file_mirrors, mirrors_off] = crate::shadow::mirror_bytes();
+    // The pipeline library's file is mapped: file pages, not commit. (So are
+    // the mirrors' files, said beside it.)
     let mapped_other = census.mapped[1].saturating_sub(library);
     // Ours, in the process's own commit. The texture staging and the upload
     // buffers are the card driver's (system memory it shares with the card).
-    let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
+    // The copies' mirrors in files' views are mapped, not private: counted
+    // here they were "named" private bytes nobody had.
+    let ours = shader_bytes + translated_bytes + copies[1].saturating_sub(file_mirrors) + heap[1];
     // (The title's mapped section pages are not in the private bytes, the
     // system's `PagefileUsage`: counted here they hid 6.9 GB of what the
     // layer and the driver hold behind "named" on a 16 GB PC.)
@@ -448,9 +456,10 @@ fn log() {
          ({} ms): at console addresses (the title's own) {} MB private and {} MB mapped ({} sections made, {} MB \
          reserved), at host addresses {} MB private (the layer's heap, stacks, the driver; {} MB of it write-combined, the \
          card's memory the driver maps into the process: the card's own in use {} MB) and {} MB mapped (without the \
-         pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
-         containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
-         heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
+         pipeline library's file, {} MB; of it {} MB the copies' mirror files), images {} MB; the PC has {} MB free | held by us, \
+         in the process: shader containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title \
+         memory {} ({} MB, of them {} MB CPU mirrors in files' views, mapped and not private; {} MB of all mirrors not \
+         kept now), XMem heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
          {} MB, unnamed {} MB of the private bytes (the driver's own: host lists {}, preludes {} of them {} kept, \
          idle lists trimmed {}); largest at host addresses: {}{heaps}",
@@ -468,6 +477,7 @@ fn log() {
         mb(card),
         mb(mapped_other),
         mb(library),
+        mb(file_mirrors),
         mb(census.image),
         mb(free),
         shaders,
@@ -476,6 +486,8 @@ fn log() {
         mb(translated_bytes),
         copies[0],
         mb(copies[1]),
+        mb(file_mirrors),
+        mb(mirrors_off),
         heap[0],
         mb(heap[1]),
         mb(library),

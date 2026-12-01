@@ -95,7 +95,7 @@ fn alias_roundtrips(two_sided: bool) {
         shadow.card = Some(super::Card {
             staging, before: Default::default(), before_lock: Default::default(),
             dirty: Default::default(), sent: Default::default(), touched: Default::default(),
-            me: Default::default(), size: BYTES as u64, arena: super::Arena::No, system: !on_card,
+            me: Default::default(), nomirror: Default::default(), size: BYTES as u64, arena: super::Arena::No, system: !on_card,
         });
     }
     let shadow = Arc::new(shadow);
