@@ -5948,7 +5948,7 @@ fn try_host_texture(
     // later may have taken its tiles (`crate::alias_rt::strict`).
     let depth_twin = desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0;
     if depth_twin && alias.is_some() && crate::alias_rt::strict() && !fills(desc) && !reserved {
-        crate::alias_rt::refuse(crate::alias_rt::Refusal::DepthTwin);
+        crate::alias_rt::refuse(crate::alias_rt::Refusal::DepthTwin, alias.map_or(0, |a| a.1));
     }
     if !reserved
         && !fills(desc)

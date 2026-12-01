@@ -1063,7 +1063,10 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
+            // (A state change: for aliased textures, no texel read or
+            // written by it, `crate::alias_rt::Via`.)
+            let (texture, before) =
+                crate::alias_rt::via(crate::alias_rt::Via::Barrier, || list.transition(b.first, wanted))?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,

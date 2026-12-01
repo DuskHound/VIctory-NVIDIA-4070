@@ -808,7 +808,16 @@ pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>
 /// aliased at another virtual address (`shown.len() >= 2`), returns
 /// `(section_handle, section_bytes, page_indices)`.
 pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, u64, Vec<u32>)> {
-    if len == 0 || PAGES_TWICE.load(Ordering::Acquire) == 0 {
+    if PAGES_TWICE.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    section_pages(start, len).and_then(|(section, bytes, pages, shared)| shared.then_some((section, bytes, pages)))
+}
+
+/// As [`aliased_section_pages`], whether or not a page of it is shown in a
+/// second view: `(section_handle, section_bytes, page_indices, shared)`.
+pub(crate) fn section_pages(start: usize, len: usize) -> Option<(usize, u64, Vec<u32>, bool)> {
+    if len == 0 {
         return None;
     }
     let end = start.checked_add(len)?;
@@ -816,9 +825,6 @@ pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, 
         return None;
     }
     let v = views();
-    if v.pages_twice == 0 {
-        return None;
-    }
     let page_start = start & !(K64 - 1);
     let page_end = start.checked_add(len)?.next_multiple_of(K64);
     let count = (page_end - page_start) / K64;
@@ -837,17 +843,17 @@ pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, 
             Some(_) => {}
         }
         let page_off = offset + (at - base) as u64;
-        if !any_aliased && v.pages.get(&(section, page_off)).is_some_and(|shown| shown.len() >= 2) {
+        if !any_aliased
+            && v.pages_twice != 0
+            && v.pages.get(&(section, page_off)).is_some_and(|shown| shown.len() >= 2)
+        {
             any_aliased = true;
         }
         pages.push((page_off / K64 as u64) as u32);
     }
-    if !any_aliased {
-        return None;
-    }
     let section = section_id?;
     let section_bytes = v.sections.iter().find(|s| s.0 == section).map(|s| s.1)?;
-    Some((section, section_bytes, pages))
+    Some((section, section_bytes, pages, any_aliased))
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that

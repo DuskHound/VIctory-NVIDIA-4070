@@ -2806,7 +2806,9 @@ impl State {
         if !self.targets_synced {
             for &t in &self.targets {
                 list.target_written(t as This);
-                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
+                    crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                });
                 crate::readwatch::written(t as This, crate::readwatch::TARGET);
             }
             self.targets_synced = true;
@@ -2838,7 +2840,11 @@ impl State {
             if state == DEPTH_WRITE && state != self.last_depth_state {
                 crate::readwatch::written(self.depth as This, crate::readwatch::DEPTH);
             }
-            crate::list::ensure_state(list, self.depth as This, state);
+            // (The draw's depth: a write, or with a read-only view a read,
+            // `crate::alias_rt::Via`.)
+            crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
+                crate::list::ensure_state(list, self.depth as This, state);
+            });
             self.last_depth_state = state;
         }
         true
@@ -7964,7 +7970,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            // (A slot the draw's shaders declare: a read, for aliased
+            // textures, `crate::alias_rt::Via`.)
+            crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
+                crate::list::ensure_state(list, *resource as This, state);
+            });
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("rd.state", &mut mark);
             // `VICTORY_DUMP_READS=1`: textures shaders read are dumped with the targets too
@@ -8002,7 +8012,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             crate::readwatch::written(*resource as This, crate::readwatch::UAV);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
-                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+                crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
+                    crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+                });
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("rd.uav", &mut mark);

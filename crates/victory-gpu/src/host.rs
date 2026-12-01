@@ -8434,7 +8434,10 @@ impl Host {
                 shared_scratch: Mutex::new(Scratch::shared()),
                 states: Mutex::default(),
                 twins: Mutex::default(),
-                alias_tracker: Mutex::new(crate::alias_rt::ListAliasTracker::new(crate::alias_rt::strict())),
+                alias_tracker: Mutex::new(
+                    crate::alias_rt::ListAliasTracker::new(crate::alias_rt::strict())
+                        .with_reads(crate::alias_rt::strict() || crate::alias_rt::check() != 0),
+                ),
                 activations: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
@@ -12313,18 +12316,18 @@ impl HostList {
             && let Some(ref fp) = copy.aliased_rt
         {
             let mut tracker = self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner());
-            // `VICTORY_ALIAS_CHECK`: before a read is recorded, whether
-            // another texture's writes hold its tiles (a write starts the
-            // texture over: it is activated, in the list or its prelude).
-            let other = (wanted & crate::alias_rt::WRITE_STATES == 0 && crate::alias_rt::checked(copy.serial))
-                .then(|| crate::alias_rt::conflict(&tracker, copy.serial, fp))
-                .flatten();
-            let activate = tracker.record_touch(copy.serial, &copy, fp, wanted);
+            // Mode 2 or `VICTORY_ALIAS_CHECK`: a read finds whether another
+            // texture's writes hold its tiles, by this list's writes before
+            // it now, and by the lists submitted before this one at its
+            // submission (`crate::alias_rt::resolve_prelude`). A write
+            // starts the texture over: it is activated, in the list or its
+            // prelude.
+            let touch = tracker.record_use(copy.serial, &copy, fp, wanted, crate::alias_rt::current_via());
             drop(tracker);
-            if let Some(other) = other {
-                crate::alias_rt::warn_conflict("a read", copy.serial, other);
+            if let Some(conflict) = touch.conflict {
+                crate::alias_rt::read_conflict(conflict);
             }
-            if activate {
+            if touch.activate {
                 if crate::alias_rt::strict() {
                     // Recorded once the caller's barriers are: a texture the
                     // same batch moves out of a write state may still be

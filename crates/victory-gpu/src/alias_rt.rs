@@ -94,7 +94,12 @@ pub(crate) fn strict() -> bool {
 /// `VICTORY_ALIAS_CHECK`: 0 off; `1` checks one aliased texture in
 /// [`CHECK_SAMPLE`]; `all` every one. A use of a checked texture whose
 /// tiles another texture wrote since it was last written is a warning
-/// naming both ([`conflict`]).
+/// naming both ([`read_conflict`]). Mode 2 counts such uses of every
+/// aliased texture without it (the 600-frame line, [`report`]): reads in
+/// the list's order as recorded, the rest at the list's submission, in the
+/// order the card runs lists (the check used to look at the table of
+/// owners while lists were translated, several at once on threads of ours,
+/// and found writes of lists that run after the one it checked).
 pub(crate) fn check() -> u64 {
     static CHECK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CHECK.get_or_init(|| match std::env::var("VICTORY_ALIAS_CHECK").as_deref() {
@@ -106,6 +111,64 @@ pub(crate) fn check() -> u64 {
 
 /// One aliased texture in this many is checked with `VICTORY_ALIAS_CHECK=1`.
 const CHECK_SAMPLE: u64 = 4;
+
+/// What made a use of an aliased texture, for the conflict counts: a read
+/// whose tiles hold another texture's writes is only a real read if a
+/// shader or a copy reads it; a title barrier to a read state reads nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Via {
+    /// A title barrier (`ResourceBarrier`): a state change, no texel read
+    /// or written by it.
+    Barrier = 0,
+    /// A draw or dispatch binds it in a slot its shaders declare (shader
+    /// resource or unordered access), or as its render target or depth.
+    Bind = 1,
+    /// Anything else: copies, resolves, clears, the layer's own reads
+    /// (upscaler inputs, the ambient pass).
+    Other = 2,
+}
+
+impl Via {
+    fn name(self) -> &'static str {
+        match self {
+            Via::Barrier => "a title barrier",
+            Via::Bind => "a draw's binding",
+            Via::Other => "a copy or the layer",
+        }
+    }
+
+    fn from_bits(bits: u64) -> Self {
+        match bits & 3 {
+            0 => Via::Barrier,
+            1 => Via::Bind,
+            _ => Via::Other,
+        }
+    }
+}
+
+thread_local! {
+    /// The [`Via`] of the uses [`crate::host::HostList::transition`]
+    /// records on this thread now ([`via`]).
+    static VIA: std::cell::Cell<Via> = const { std::cell::Cell::new(Via::Other) };
+}
+
+/// Runs `f` with the uses it records counted as made by `how`.
+pub(crate) fn via<R>(how: Via, f: impl FnOnce() -> R) -> R {
+    /// Puts the thread's [`Via`] back, also if `f` unwinds.
+    struct Back(Via);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            VIA.set(self.0);
+        }
+    }
+    let _back = Back(VIA.replace(how));
+    f()
+}
+
+/// The [`Via`] of a use recorded on this thread now.
+pub(crate) fn current_via() -> Via {
+    VIA.get()
+}
 
 /// Whether the texture of `serial` is one [`check`] checks.
 pub(crate) fn checked(serial: u64) -> bool {
@@ -136,9 +199,13 @@ pub(crate) enum Refusal {
     Boundary,
     /// No heap chunk or no tile mapping.
     Heap,
+    /// Its memory is a view of a section, but no page of it is shown in a
+    /// second view (yet) when it is made: [`NotShared`](Refusal::NotShared)
+    /// told apart; aliased anyway with `VICTORY_ALIAS_SINGLE_VIEW=1`.
+    SingleView,
 }
 
-const REFUSALS: usize = 10;
+const REFUSALS: usize = 11;
 const REFUSAL_NAMES: [&str; REFUSALS] = [
     "shape",
     "not-shared",
@@ -150,23 +217,47 @@ const REFUSAL_NAMES: [&str; REFUSALS] = [
     "depth-twin",
     "boundary",
     "heap",
+    "single-view",
 ];
 static REFUSED: [AtomicU64; REFUSALS] = [const { AtomicU64::new(0) }; REFUSALS];
+/// The title's bytes of the textures refused, by reason.
+static REFUSED_BYTES: [AtomicU64; REFUSALS] = [const { AtomicU64::new(0) }; REFUSALS];
 
-/// Counts a texture that got no aliased tiles.
-pub(crate) fn refuse(why: Refusal) {
+/// Counts a texture of `bytes` (the title's) that got no aliased tiles.
+pub(crate) fn refuse(why: Refusal, bytes: u64) {
     REFUSED[why as usize].fetch_add(1, Ordering::Relaxed);
+    REFUSED_BYTES[why as usize].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// `VICTORY_ALIAS_SINGLE_VIEW=1` (mode 2, off by default): a texture whose
+/// memory is a view of a section gets tiles of the section's heaps even if
+/// no page of it is shown in a second view when it is made. A view the
+/// title maps later onto the same pages then shares them; until then it
+/// costs what a texture of its own does (heap chunks are made as needed).
+pub(crate) fn single_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_SINGLE_VIEW").as_deref() == Ok("1"))
 }
 
 /// Activations, by where they were recorded, and what followed them.
-static EVENTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static EVENTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const EV_IN_LIST: usize = 0;
 const EV_PRELUDE: usize = 1;
 const EV_DISCARDS: usize = 2;
 const EV_NO_INIT: usize = 3;
 const EV_LATE_SKIPPED: usize = 4;
-const EV_CONFLICTS: usize = 5;
-const EV_BOUNDARY_TILES: usize = 6;
+/// Uses that found another texture's writes in their tiles, by [`Via`] of
+/// the use (barrier, binding, other): in the list's own order, or against
+/// what the lists submitted before it wrote, at its submission.
+const EV_CONFLICT_BARRIER: usize = 5;
+const EV_CONFLICT_BIND: usize = 6;
+const EV_CONFLICT_OTHER: usize = 7;
+const EV_BOUNDARY_TILES: usize = 8;
+/// Textures aliased with no page shown twice (`VICTORY_ALIAS_SINGLE_VIEW=1`).
+const EV_SINGLE_VIEW: usize = 9;
+/// Real-read conflicts (binding or other) whose tiles a write by a binding
+/// took (the rest: by a title barrier or a copy).
+const EV_CONFLICT_BOUND_WRITER: usize = 10;
 /// Aliased textures alive and the bytes their host layouts span.
 static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -303,10 +394,20 @@ impl AliasFootprint {
 
 /// Process-wide physical-page write ownership table across command-list
 /// submissions. Maps each physical `(section, page)` to the `HostTexture::serial`
-/// of the last aliased resource written there (`0` = never written).
+/// of the last aliased resource written there (`0` = never written), with
+/// the [`Via`] of that write in the top bits ([`VIA_SHIFT`]).
 #[derive(Default)]
 pub(crate) struct OwnerTable {
     sections: HashMap<usize, Vec<u64>>,
+}
+
+/// Where an owner's [`Via`] sits in an [`OwnerTable`] entry.
+const VIA_SHIFT: u32 = 62;
+const SERIAL_MASK: u64 = (1 << VIA_SHIFT) - 1;
+
+/// The serial of an [`OwnerTable`] entry.
+fn who(entry: u64) -> u64 {
+    entry & SERIAL_MASK
 }
 
 impl OwnerTable {
@@ -319,7 +420,7 @@ impl OwnerTable {
         for &(start, count) in &fp.ranges {
             let lo = start as usize;
             let hi = lo.saturating_add(count as usize).min(owners.len());
-            if lo < hi && owners[lo..hi].iter().any(|&o| o != 0 && o != serial) {
+            if lo < hi && owners[lo..hi].iter().any(|&o| who(o) != 0 && who(o) != serial) {
                 return true;
             }
         }
@@ -327,7 +428,13 @@ impl OwnerTable {
     }
 
     /// Marks every page of `fp` as currently owned by `serial`.
+    #[cfg(test)]
     pub(crate) fn set_owner(&mut self, fp: &AliasFootprint, serial: u64) {
+        self.set_owner_via(fp, serial, Via::Other);
+    }
+
+    /// As [`OwnerTable::set_owner`], the write made by `via`.
+    pub(crate) fn set_owner_via(&mut self, fp: &AliasFootprint, serial: u64, via: Via) {
         let max_end = fp
             .ranges
             .iter()
@@ -341,10 +448,11 @@ impl OwnerTable {
         if owners.len() < max_end {
             owners.resize(max_end, 0);
         }
+        let entry = (serial & SERIAL_MASK) | ((via as u64) << VIA_SHIFT);
         for &(start, count) in &fp.ranges {
             let lo = start as usize;
             let hi = lo.saturating_add(count as usize);
-            owners[lo..hi].fill(serial);
+            owners[lo..hi].fill(entry);
         }
     }
 
@@ -356,12 +464,32 @@ impl OwnerTable {
         let Some(owners) = self.sections.get(&fp.section) else {
             return !fp.ranges.is_empty();
         };
-        fp.pages().any(|p| owners.get(p as usize).is_none_or(|&o| o != serial))
+        fp.pages().any(|p| owners.get(p as usize).is_none_or(|&o| who(o) != serial))
     }
 
     /// The last writer of `page` of `section` (0: never written).
+    #[cfg(test)]
     pub(crate) fn owner(&self, section: usize, page: u32) -> u64 {
+        who(self.entry(section, page))
+    }
+
+    #[cfg(test)]
+    fn entry(&self, section: usize, page: u32) -> u64 {
         self.sections.get(&section).and_then(|o| o.get(page as usize)).copied().unwrap_or(0)
+    }
+
+    /// The first page of `ranges` of `section` whose last writer is neither
+    /// `serial` nor nobody: that writer and how it wrote.
+    fn other_writer(&self, section: usize, ranges: &[(u32, u32)], serial: u64) -> Option<(u64, Via)> {
+        let owners = self.sections.get(&section)?;
+        for &(start, end) in ranges {
+            let lo = (start as usize).min(owners.len());
+            let hi = (end as usize).min(owners.len());
+            if let Some(&o) = owners[lo..hi].iter().find(|&&o| who(o) != 0 && who(o) != serial) {
+                return Some((who(o), Via::from_bits(o >> VIA_SHIFT)));
+            }
+        }
+        None
     }
 
     /// Drops all ownership records for a freed physical section.
@@ -370,7 +498,7 @@ impl OwnerTable {
     }
 }
 
-/// One half-open physical page interval `[start, end)` touched inside a single
+//// One half-open physical page interval `[start, end)` touched inside a single
 /// command list, tracking the last aliased resource that touched those pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Span {
@@ -378,6 +506,8 @@ struct Span {
     start: u32,
     end: u32,
     serial: u64,
+    /// How it was touched (written: how it was written).
+    via: Via,
 }
 
 struct FirstWrite<T> {
@@ -391,6 +521,53 @@ struct FirstWrite<T> {
 struct FinalWrite {
     serial: u64,
     footprint: AliasFootprint,
+    via: Via,
+}
+
+/// A read of an aliased texture whose pages this list had not written
+/// before it: what they hold is the last write of the lists submitted
+/// before this one, known only at its submission
+/// ([`ListAliasTracker::read_conflicts`]). Lists are translated on several
+/// threads at once (`VICTORY_THIN=1`), in no order with their submissions:
+/// the table of owners as it is while a list records may hold writes of a
+/// list that runs after it, and lack those of one that runs before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingRead {
+    serial: u64,
+    section: usize,
+    /// Half-open `[start, end)` page runs.
+    ranges: Vec<(u32, u32)>,
+    /// The [`Via`]s of the reads, a bit each.
+    vias: u8,
+}
+
+/// Reads of one list kept for its submission, at most; past it they are
+/// not checked.
+const MAX_PENDING_READS: usize = 4096;
+
+/// A use found to read another texture's writes
+/// ([`ListAliasTracker::record_use`], [`ListAliasTracker::read_conflicts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadConflict {
+    /// The texture used.
+    pub(crate) serial: u64,
+    /// How: a real read if not [`Via::Barrier`].
+    pub(crate) via: Via,
+    /// The texture whose writes its tiles hold, and how it wrote them.
+    pub(crate) writer: u64,
+    pub(crate) writer_via: Via,
+    /// Found at submission (else in the list's own order).
+    pub(crate) at_submission: bool,
+}
+
+/// What [`ListAliasTracker::record_use`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Touch {
+    /// The caller must activate the texture now (an aliasing barrier, and
+    /// in mode 2 a discard).
+    pub(crate) activate: bool,
+    /// A read of pages another texture wrote earlier in this list.
+    pub(crate) conflict: Option<ReadConflict>,
 }
 
 /// Per-command-list tracker for aliased transient RTs.
@@ -405,14 +582,22 @@ struct FinalWrite {
 ///   immediately inside the list rather than in the prelude.
 /// - Cross-list handoffs (this list's first touch of those pages is a write) are
 ///   checked against the global [`OwnerTable`] at submission time in the prelude.
+/// - Reads (when checked) find another texture's writes in their tiles:
+///   against this list's writes before them as they are recorded, and for
+///   the pages the list had not written, against the owners at its
+///   submission, in the order the card runs the lists.
 pub(crate) struct ListAliasTracker<T = std::sync::Arc<crate::resource::HostTexture>> {
     touched: Vec<Span>,
     /// As `touched`, for writes only: the last writer of each page.
     written: Vec<Span>,
     prelude_candidates: Vec<FirstWrite<T>>,
     writes: Vec<FinalWrite>,
+    /// Reads checked at submission.
+    reads: Vec<PendingRead>,
     /// Mode 2 ([`strict`]).
     strict: bool,
+    /// Whether reads are checked (mode 2, or [`check`]).
+    check_reads: bool,
 }
 
 impl<T> Default for ListAliasTracker<T> {
@@ -422,15 +607,24 @@ impl<T> Default for ListAliasTracker<T> {
 }
 
 impl<T> ListAliasTracker<T> {
-    /// An empty tracker; `strict`: mode 2's rules ([`strict`]).
+    /// An empty tracker; `strict`: mode 2's rules ([`strict`]), reads
+    /// checked too.
     pub(crate) fn new(strict: bool) -> Self {
         Self {
             touched: Vec::new(),
             written: Vec::new(),
             prelude_candidates: Vec::new(),
             writes: Vec::new(),
+            reads: Vec::new(),
             strict,
+            check_reads: strict,
         }
+    }
+
+    /// Reads checked or not, whatever the mode.
+    pub(crate) fn with_reads(mut self, on: bool) -> Self {
+        self.check_reads = on;
+        self
     }
 }
 
@@ -440,6 +634,7 @@ impl<T: Clone> ListAliasTracker<T> {
         self.written.clear();
         self.prelude_candidates.clear();
         self.writes.clear();
+        self.reads.clear();
     }
 
     /// The resource that wrote any page of `fp` last in this list, if that
@@ -476,13 +671,53 @@ impl<T: Clone> ListAliasTracker<T> {
         None
     }
 
+    /// Of `fp`: the first writer in this list other than `serial` (and how
+    /// it wrote), and the page runs this list has not written so far.
+    fn split_by_local_writes(&self, serial: u64, fp: &AliasFootprint) -> (Option<(u64, Via)>, Vec<(u32, u32)>) {
+        let mut other = None;
+        let mut unwritten = Vec::new();
+        for &(start, count) in &fp.ranges {
+            let end = start.saturating_add(count);
+            let mut at = start;
+            // `written` is sorted by section and start; its spans do not overlap.
+            for s in &self.written {
+                if s.section < fp.section || (s.section == fp.section && s.end <= at) {
+                    continue;
+                }
+                if s.section > fp.section || s.start >= end {
+                    break;
+                }
+                if s.start > at {
+                    unwritten.push((at, s.start));
+                }
+                if other.is_none() && s.serial != serial {
+                    other = Some((s.serial, s.via));
+                }
+                at = s.end.min(end);
+                if at >= end {
+                    break;
+                }
+            }
+            if at < end {
+                unwritten.push((at, end));
+            }
+        }
+        (other, unwritten)
+    }
+
     pub(crate) fn has_writes(&self) -> bool {
         !self.writes.is_empty() || !self.prelude_candidates.is_empty()
+    }
+
+    /// Whether the list has reads to check at submission.
+    pub(crate) fn has_reads(&self) -> bool {
+        !self.reads.is_empty()
     }
 
     /// Records a state transition of aliased resource `(serial, handle)` covering
     /// `fp` to `wanted_state`. Returns `true` if the caller must emit an
     /// intra-list `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` for `handle` right now.
+    #[cfg(test)]
     pub(crate) fn record_touch(
         &mut self,
         serial: u64,
@@ -490,7 +725,46 @@ impl<T: Clone> ListAliasTracker<T> {
         fp: &AliasFootprint,
         wanted_state: u32,
     ) -> bool {
+        self.record_use(serial, handle, fp, wanted_state, Via::Other).activate
+    }
+
+    /// As [`ListAliasTracker::record_touch`], made by `via`. A read (when
+    /// reads are checked) is checked against this list's writes before it;
+    /// the pages it had not written are kept for
+    /// [`ListAliasTracker::read_conflicts`].
+    pub(crate) fn record_use(
+        &mut self,
+        serial: u64,
+        handle: &T,
+        fp: &AliasFootprint,
+        wanted_state: u32,
+        via: Via,
+    ) -> Touch {
         let is_write = wanted_state & WRITE_STATES != 0;
+        let mut conflict = None;
+        if !is_write && self.check_reads {
+            let (other, unwritten) = self.split_by_local_writes(serial, fp);
+            conflict = other.map(|(writer, writer_via)| ReadConflict {
+                serial,
+                via,
+                writer,
+                writer_via,
+                at_submission: false,
+            });
+            if !unwritten.is_empty() {
+                let bit = 1u8 << (via as u8);
+                if let Some(r) = self
+                    .reads
+                    .iter_mut()
+                    .find(|r| r.serial == serial && r.section == fp.section && r.ranges == unwritten)
+                {
+                    // The same pages, unwritten since: the same answer.
+                    r.vias |= bit;
+                } else if self.reads.len() < MAX_PENDING_READS {
+                    self.reads.push(PendingRead { serial, section: fp.section, ranges: unwritten, vias: bit });
+                }
+            }
+        }
         let (mut had_other, mut had_same) = (false, false);
         for &(start, count) in &fp.ranges {
             if count == 0 {
@@ -514,16 +788,14 @@ impl<T: Clone> ListAliasTracker<T> {
             }
         }
         for &(start, count) in &fp.ranges {
-            insert_range(&mut self.touched, fp.section, start, start.saturating_add(count), serial);
+            insert_range(&mut self.touched, fp.section, start, start.saturating_add(count), serial, Via::Other);
             if is_write {
-                insert_range(&mut self.written, fp.section, start, start.saturating_add(count), serial);
+                insert_range(&mut self.written, fp.section, start, start.saturating_add(count), serial, via);
             }
         }
         if self.strict {
-            if is_write {
-                if self.writes.last().is_none_or(|w| w.serial != serial) {
-                    self.writes.push(FinalWrite { serial, footprint: fp.clone() });
-                }
+            if is_write && self.writes.last().is_none_or(|w| w.serial != serial) {
+                self.writes.push(FinalWrite { serial, footprint: fp.clone(), via });
             }
             if !had_same && !had_other {
                 // Its first use in the list, read or write: the prelude
@@ -541,16 +813,16 @@ impl<T: Clone> ListAliasTracker<T> {
             {
                 c.wrote = true;
             }
-            return is_write && had_other;
+            return Touch { activate: is_write && had_other, conflict };
         }
         if !is_write {
-            return false;
+            return Touch { activate: false, conflict };
         }
         if self.writes.last().is_none_or(|w| w.serial != serial) {
-            self.writes.push(FinalWrite { serial, footprint: fp.clone() });
+            self.writes.push(FinalWrite { serial, footprint: fp.clone(), via });
         }
         if had_other {
-            return true;
+            return Touch { activate: true, conflict };
         }
         if !had_same {
             self.prelude_candidates.push(FirstWrite {
@@ -560,7 +832,29 @@ impl<T: Clone> ListAliasTracker<T> {
                 wrote: true,
             });
         }
-        false
+        Touch { activate: false, conflict }
+    }
+
+    /// At submission, before [`ListAliasTracker::resolve_prelude`] adds this
+    /// list's writes to `owners`: the reads whose pages (those the list had
+    /// not written before them) hold another texture's writes, by the lists
+    /// submitted before this one. One per read, of the most real kind it
+    /// was made by (binding, else other, else barrier).
+    pub(crate) fn read_conflicts(&self, owners: &OwnerTable) -> Vec<ReadConflict> {
+        let mut out = Vec::new();
+        for r in &self.reads {
+            if let Some((writer, writer_via)) = owners.other_writer(r.section, &r.ranges, r.serial) {
+                let via = if r.vias & (1 << Via::Bind as u8) != 0 {
+                    Via::Bind
+                } else if r.vias & (1 << Via::Other as u8) != 0 {
+                    Via::Other
+                } else {
+                    Via::Barrier
+                };
+                out.push(ReadConflict { serial: r.serial, via, writer, writer_via, at_submission: true });
+            }
+        }
+        out
     }
 
     /// Resolves which `prelude_candidates` need a prelude aliasing barrier against
@@ -578,16 +872,17 @@ impl<T: Clone> ListAliasTracker<T> {
             }
         }
         for w in &self.writes {
-            owners.set_owner(&w.footprint, w.serial);
+            owners.set_owner_via(&w.footprint, w.serial, w.via);
         }
         need
     }
 }
 
-fn insert_range(spans: &mut Vec<Span>, section: usize, start: u32, end: u32, serial: u64) {
+fn insert_range(spans: &mut Vec<Span>, section: usize, start: u32, end: u32, serial: u64, via: Via) {
     if start >= end {
         return;
     }
+    let new = Span { section, start, end, serial, via };
     let mut out = Vec::with_capacity(spans.len() + 2);
     let mut inserted = false;
     for &s in spans.iter() {
@@ -596,7 +891,7 @@ fn insert_range(spans: &mut Vec<Span>, section: usize, start: u32, end: u32, ser
             continue;
         }
         if !inserted && (s.section > section || s.start >= end) {
-            out.push(Span { section, start, end, serial });
+            out.push(new);
             inserted = true;
         }
         if s.section > section || s.start >= end {
@@ -604,24 +899,24 @@ fn insert_range(spans: &mut Vec<Span>, section: usize, start: u32, end: u32, ser
             continue;
         }
         if s.start < start {
-            out.push(Span { section, start: s.start, end: start, serial: s.serial });
+            out.push(Span { end: start, ..s });
         }
         if !inserted {
-            out.push(Span { section, start, end, serial });
+            out.push(new);
             inserted = true;
         }
         if s.end > end {
-            out.push(Span { section, start: end, end: s.end, serial: s.serial });
+            out.push(Span { start: end, ..s });
         }
     }
     if !inserted {
-        out.push(Span { section, start, end, serial });
+        out.push(new);
     }
     spans.clear();
     for s in out {
         match spans.last_mut() {
             Some(last)
-                if last.section == s.section && last.end == s.start && last.serial == s.serial =>
+                if last.section == s.section && last.end == s.start && last.serial == s.serial && last.via == s.via =>
             {
                 last.end = s.end;
             }
@@ -646,27 +941,25 @@ pub(crate) fn aliasing_barrier(texture: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
     }
 }
 
-/// Resolves prelude aliasing barriers for a submitted command list and updates
-/// global physical-page write ownership. Takes no lock when the list recorded
-/// no writes to aliased textures.
+//// Resolves prelude aliasing barriers for a submitted command list and updates
+/// global physical-page write ownership; before that, checks the list's reads
+/// against what the lists submitted before it wrote ([`read_conflict`]).
+/// Takes no lock when the list recorded no writes to aliased textures and
+/// no reads to check.
 pub(crate) fn resolve_prelude(
     tracker: &ListAliasTracker,
 ) -> Vec<std::sync::Arc<crate::resource::HostTexture>> {
-    if !tracker.has_writes() {
+    if !tracker.has_writes() && !tracker.has_reads() {
         return Vec::new();
     }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    tracker.resolve_prelude(&mut st.owners)
-}
-
-/// [`check`]: the resource other than `serial` whose writes `fp`'s tiles
-/// hold now, by this list's own writes so far and, for pages it did not
-/// write, the writes of the lists submitted before it. A use of `serial`
-/// then reads (or keeps) another resource's bytes: two resources the layer
-/// uses at once share a tile.
-pub(crate) fn conflict<T: Clone>(tracker: &ListAliasTracker<T>, serial: u64, fp: &AliasFootprint) -> Option<u64> {
-    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    tracker.local_writer_conflict(serial, fp, |page| Some(st.owners.owner(fp.section, page)))
+    let conflicts = if tracker.has_reads() { tracker.read_conflicts(&st.owners) } else { Vec::new() };
+    let need = tracker.resolve_prelude(&mut st.owners);
+    drop(st);
+    for c in conflicts {
+        read_conflict(c);
+    }
+    need
 }
 
 /// What each checked aliased texture is, by serial, for the warnings
@@ -698,10 +991,33 @@ pub(crate) fn dropped(serial: u64, fp: &AliasFootprint) {
     }
 }
 
+/// Counts a use that found another texture's writes in its tiles, by how
+/// it was made ([`Via`]); with [`check`], says it (once a pair, at most 256
+/// lines) if the texture is one checked.
+pub(crate) fn read_conflict(c: ReadConflict) {
+    EVENTS[match c.via {
+        Via::Barrier => EV_CONFLICT_BARRIER,
+        Via::Bind => EV_CONFLICT_BIND,
+        Via::Other => EV_CONFLICT_OTHER,
+    }]
+    .fetch_add(1, Ordering::Relaxed);
+    if c.via != Via::Barrier && c.writer_via == Via::Bind {
+        EVENTS[EV_CONFLICT_BOUND_WRITER].fetch_add(1, Ordering::Relaxed);
+    }
+    if checked(c.serial) {
+        let what = format!(
+            "a use by {} ({}), its tiles written by {}",
+            c.via.name(),
+            if c.at_submission { "against the lists submitted before" } else { "in the list's own order" },
+            c.writer_via.name()
+        );
+        warn_conflict(&what, c.serial, c.writer);
+    }
+}
+
 /// Says (once a pair, at most 256 lines) that `what` of texture `serial`
 /// found its tiles holding texture `other`'s writes.
 pub(crate) fn warn_conflict(what: &str, serial: u64, other: u64) {
-    EVENTS[EV_CONFLICTS].fetch_add(1, Ordering::Relaxed);
     static SAID: std::sync::LazyLock<Mutex<std::collections::HashSet<(u64, u64)>>> =
         std::sync::LazyLock::new(Default::default);
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -795,12 +1111,17 @@ pub(crate) fn report(frame: u64) {
     let phys = STATS[ST_PHYSICAL].load(Ordering::Relaxed);
     let refusals: Vec<String> = REFUSAL_NAMES
         .iter()
-        .zip(&REFUSED)
-        .filter_map(|(name, n)| {
-            let n = take(n);
-            (n > 0).then(|| format!("{name} {n}"))
+        .zip(REFUSED.iter().zip(&REFUSED_BYTES))
+        .filter_map(|(name, (n, bytes))| {
+            let (n, bytes) = (take(n), take(bytes));
+            (n > 0).then(|| format!("{name} {n} ({} MB)", bytes >> 20))
         })
         .collect();
+    let (barrier, bind, other) = (
+        take(&EVENTS[EV_CONFLICT_BARRIER]),
+        take(&EVENTS[EV_CONFLICT_BIND]),
+        take(&EVENTS[EV_CONFLICT_OTHER]),
+    );
     tracing::info!(
         mode = mode(),
         frame,
@@ -813,8 +1134,16 @@ pub(crate) fn report(frame: u64) {
         discards = take(&EVENTS[EV_DISCARDS]),
         without_init = take(&EVENTS[EV_NO_INIT]),
         late_reads_skipped = take(&EVENTS[EV_LATE_SKIPPED]),
-        conflicts = take(&EVENTS[EV_CONFLICTS]),
+        // Reads of tiles another texture wrote since: by a shader binding
+        // or a copy (real; 0 is what a clean run shows), and by title
+        // barriers only (state changes, nothing read).
+        real_read_conflicts = bind + other,
+        conflicts_bound = bind,
+        conflicts_copied = other,
+        conflicts_bound_writer = take(&EVENTS[EV_CONFLICT_BOUND_WRITER]),
+        barrier_conflicts = barrier,
         boundary_tiles = take(&EVENTS[EV_BOUNDARY_TILES]),
+        single_view = take(&EVENTS[EV_SINGLE_VIEW]),
         "aliased targets, last 600 frames; refused: {}",
         if refusals.is_empty() { "none".to_owned() } else { refusals.join(", ") }
     );
@@ -1051,7 +1380,7 @@ pub(crate) fn try_create(
         return None;
     }
     if desc.SampleDesc.Count > 1 {
-        refuse(Refusal::Shape);
+        refuse(Refusal::Shape, xbox_bytes);
         return None;
     }
     let (heap2, tiled_tier) = tiers(&host.device);
@@ -1062,16 +1391,27 @@ pub(crate) fn try_create(
         D3D12_RESOURCE_DIMENSION_TEXTURE2D => {}
         D3D12_RESOURCE_DIMENSION_TEXTURE3D if tiled_tier >= D3D12_TILED_RESOURCES_TIER_3.0 => {}
         _ => {
-            refuse(Refusal::Shape);
+            refuse(Refusal::Shape, xbox_bytes);
             return None;
         }
     }
-    let Some((section, section_bytes, pages)) = crate::inplace::aliased_section_pages(address, xbox_bytes as usize) else {
-        refuse(Refusal::NotShared);
+    // Mode 2 tells a texture outside every section view from one in a
+    // view whose pages no other view shows yet (`single_view`).
+    let found = if strict() {
+        crate::inplace::section_pages(address, xbox_bytes as usize)
+    } else {
+        crate::inplace::aliased_section_pages(address, xbox_bytes as usize).map(|(s, b, p)| (s, b, p, true))
+    };
+    let Some((section, section_bytes, pages, shared)) = found else {
+        refuse(Refusal::NotShared, xbox_bytes);
         return None;
     };
+    if !shared && !single_view() {
+        refuse(Refusal::SingleView, xbox_bytes);
+        return None;
+    }
     if section_bytes == 0 || section_bytes > MAX_SECTION_BYTES || pages.is_empty() {
-        refuse(Refusal::Section);
+        refuse(Refusal::Section, xbox_bytes);
         return None;
     }
     let all_pages = pages.len();
@@ -1079,7 +1419,7 @@ pub(crate) fn try_create(
         match whole_pages(address, xbox_bytes, &pages) {
             Ok(p) => p,
             Err(why) => {
-                refuse(why);
+                refuse(why, xbox_bytes);
                 return None;
             }
         }
@@ -1101,7 +1441,7 @@ pub(crate) fn try_create(
     };
     if made.is_err() {
         STATS[ST_FALLBACK].fetch_add(1, Ordering::Relaxed);
-        refuse(Refusal::Create);
+        refuse(Refusal::Create, xbox_bytes);
         return None;
     }
     let texture = texture?;
@@ -1128,14 +1468,14 @@ pub(crate) fn try_create(
     }
     if total_tiles == 0 {
         STATS[ST_FALLBACK].fetch_add(1, Ordering::Relaxed);
-        refuse(Refusal::Create);
+        refuse(Refusal::Create, xbox_bytes);
         return None;
     }
     let total = total_tiles as usize;
     let overflow_needed = total.saturating_sub(pages.len());
     if overflow_needed > MAX_OVERFLOW_TILES {
         STATS[ST_FALLBACK].fetch_add(1, Ordering::Relaxed);
-        refuse(Refusal::Overflow);
+        refuse(Refusal::Overflow, xbox_bytes);
         tracing::debug!(
             total_tiles,
             xbox_pages = pages.len(),
@@ -1168,7 +1508,7 @@ pub(crate) fn try_create(
             if cnt > 0 && t.StartTileIndexInOverallResource != D3D12_PACKED_TILE {
                 let start = t.StartTileIndexInOverallResource as usize;
                 if start + cnt > total {
-                    refuse(Refusal::Coverage);
+                    refuse(Refusal::Coverage, xbox_bytes);
                     return None;
                 }
                 plans.push(SubPlan {
@@ -1192,7 +1532,7 @@ pub(crate) fn try_create(
                 cursor
             };
             if start + cnt > total {
-                refuse(Refusal::Coverage);
+                refuse(Refusal::Coverage, xbox_bytes);
                 return None;
             }
             plans.push(SubPlan {
@@ -1207,13 +1547,13 @@ pub(crate) fn try_create(
         }
     }
     if plans.is_empty() {
-        refuse(Refusal::Coverage);
+        refuse(Refusal::Coverage, xbox_bytes);
         return None;
     }
     if strict() {
         let runs: Vec<(usize, usize)> = plans.iter().map(|p| (p.start_tile, p.count)).collect();
         if !covers_exactly(total, &runs) {
-            refuse(Refusal::Coverage);
+            refuse(Refusal::Coverage, xbox_bytes);
             tracing::debug!(
                 total_tiles,
                 planes_or_tail = ?runs,
@@ -1225,18 +1565,18 @@ pub(crate) fn try_create(
     }
 
     let Some(chunks) = ensure_chunks(&host.device, section, &pages[..total.min(pages.len())]) else {
-        refuse(Refusal::Heap);
+        refuse(Refusal::Heap, xbox_bytes);
         return None;
     };
     let Some((overflow, mut overflow_lease)) = take_overflow_tiles(&host.device, overflow_needed) else {
-        refuse(Refusal::Heap);
+        refuse(Refusal::Heap, xbox_bytes);
         return None;
     };
     let mut targets: Vec<TileTarget> = Vec::with_capacity(total);
     for &p in &pages[..total.min(pages.len())] {
         let c = p / CHUNK_TILES;
         let Some(h) = chunks.get(&c) else {
-            refuse(Refusal::Heap);
+            refuse(Refusal::Heap, xbox_bytes);
             return None;
         };
         targets.push(TileTarget { heap_key: c as usize, heap: h.clone(), tile: p % CHUNK_TILES });
@@ -1317,7 +1657,7 @@ pub(crate) fn try_create(
     if let Err(e) = mapped {
         tracing::warn!(error = %e, "alias_rt: UpdateTileMappings failed, falling back to committed");
         STATS[ST_FALLBACK].fetch_add(1, Ordering::Relaxed);
-        refuse(Refusal::Heap);
+        refuse(Refusal::Heap, xbox_bytes);
         return None;
     }
 
@@ -1335,6 +1675,9 @@ pub(crate) fn try_create(
             fallbacks = STATS[ST_FALLBACK].load(Ordering::Relaxed),
             "physical-page transient RT aliasing active"
         );
+    }
+    if !shared {
+        EVENTS[EV_SINGLE_VIEW].fetch_add(1, Ordering::Relaxed);
     }
     let mut footprint = AliasFootprint::new(section, &pages[..total.min(pages.len())]);
     footprint.host_bytes = u64::from(total_tiles) * TILE_BYTES;
@@ -1870,6 +2213,119 @@ mod strict_tests {
         assert!(!covers_exactly(4, &[(0, 3), (2, 2)]), "a tile mapped twice");
         assert!(!covers_exactly(4, &[(3, 2)]), "past the end");
         assert!(covers_exactly(0, &[]));
+    }
+
+    /// The false conflicts of the record-time check: lists are translated
+    /// on several threads (`VICTORY_THIN=1`). K writes A, L reads A, K is
+    /// submitted before L; the previous frame's M wrote B on A's pages. L
+    /// read the owners while K was not yet submitted and found B. Checked
+    /// at submission, L finds A.
+    #[test]
+    fn reads_are_judged_in_submission_order_not_recording_order() {
+        let mut owners = OwnerTable::default();
+        let a = AliasFootprint::new(5, &[10, 11, 12]);
+        let b = AliasFootprint::new(5, &[11, 12, 13]);
+        // The previous frame: B written last.
+        let mut m = ListAliasTracker::<u64>::new(true);
+        m.record_use(2, &2, &b, RTV, Via::Bind);
+        assert!(m.read_conflicts(&owners).is_empty());
+        m.resolve_prelude(&mut owners);
+        // L records first (another thread), K after; K is submitted first.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        let touch = l.record_use(1, &1, &a, SRV, Via::Bind);
+        assert_eq!(touch.conflict, None, "nothing written in L before the read");
+        // What the record-time check saw: B owns pages 11 and 12.
+        assert_eq!(l.local_writer_conflict(1, &a, |p| Some(owners.owner(5, p))), Some(2));
+        let mut k = ListAliasTracker::<u64>::new(true);
+        assert!(!k.record_use(1, &1, &a, RTV, Via::Bind).activate);
+        assert!(k.read_conflicts(&owners).is_empty());
+        assert_eq!(k.resolve_prelude(&mut owners), vec![1], "K activates A");
+        assert!(l.read_conflicts(&owners).is_empty(), "at L's submission A is A's");
+        l.resolve_prelude(&mut owners);
+        // Without K, the read is real: B's writes, by a binding.
+        let mut m2 = ListAliasTracker::<u64>::new(true);
+        m2.record_use(2, &2, &b, RTV, Via::Bind);
+        m2.resolve_prelude(&mut owners);
+        let mut l2 = ListAliasTracker::<u64>::new(true);
+        l2.record_use(1, &1, &a, SRV, Via::Barrier);
+        l2.record_use(1, &1, &a, SRV, Via::Bind);
+        assert_eq!(l2.reads.len(), 1, "the same pages, one read");
+        assert_eq!(l2.read_conflicts(&owners), vec![ReadConflict {
+            serial: 1,
+            via: Via::Bind,
+            writer: 2,
+            writer_via: Via::Bind,
+            at_submission: true,
+        }]);
+    }
+
+    #[test]
+    fn a_read_after_another_write_in_the_list_is_found_at_once() {
+        let owners = OwnerTable::default();
+        let a = AliasFootprint::new(5, &[0, 1, 2, 3]);
+        let b = AliasFootprint::new(5, &[2, 3]);
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &a, RTV, Via::Bind);
+        assert!(l.record_use(2, &2, &b, 0x8, Via::Barrier).activate, "B takes A's pages in the list");
+        let touch = l.record_use(1, &1, &a, SRV, Via::Bind);
+        assert_eq!(
+            touch.conflict,
+            Some(ReadConflict { serial: 1, via: Via::Bind, writer: 2, writer_via: Via::Barrier, at_submission: false })
+        );
+        assert!(!l.has_reads(), "every page of A was written in the list");
+        assert!(l.read_conflicts(&owners).is_empty());
+        // A title barrier alone is told apart.
+        let touch = l.record_use(1, &1, &a, 0x0, Via::Barrier);
+        assert_eq!(touch.conflict.map(|c| c.via), Some(Via::Barrier));
+    }
+
+    #[test]
+    fn pages_the_list_did_not_write_wait_for_submission() {
+        let mut owners = OwnerTable::default();
+        let a = AliasFootprint::new(5, &[0, 1, 2, 3, 4, 5]);
+        let c = AliasFootprint::new(5, &[0, 1]);
+        let d = AliasFootprint::new(5, &[4]);
+        let mut before = ListAliasTracker::<u64>::new(true);
+        before.record_use(3, &3, &c, RTV, Via::Other);
+        before.resolve_prelude(&mut owners);
+        let mut l = ListAliasTracker::<u64>::new(true);
+        // A written on pages 2..4 in the list (a second footprint of it).
+        let part = AliasFootprint::new(5, &[2, 3]);
+        l.record_use(1, &1, &part, RTV, Via::Bind);
+        l.record_use(4, &4, &d, RTV, Via::Bind);
+        let touch = l.record_use(1, &1, &a, SRV, Via::Other);
+        assert_eq!(touch.conflict.map(|c| c.writer), Some(4), "page 4: D in the list");
+        assert_eq!(l.reads[0].ranges, vec![(0, 2), (5, 6)], "pages 0, 1 and 5 wait");
+        let found = l.read_conflicts(&owners);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].writer, found[0].writer_via, found[0].via), (3, Via::Other, Via::Other));
+    }
+
+    #[test]
+    fn reads_are_not_kept_unless_checked() {
+        let a = AliasFootprint::new(5, &[0, 1]);
+        let mut l = ListAliasTracker::<u64>::new(false);
+        l.record_use(1, &1, &a, SRV, Via::Bind);
+        assert!(!l.has_reads());
+        let mut l = ListAliasTracker::<u64>::new(false).with_reads(true);
+        l.record_use(1, &1, &a, SRV, Via::Bind);
+        assert!(l.has_reads());
+        l.clear();
+        assert!(!l.has_reads());
+    }
+
+    #[test]
+    fn owner_via_bits_leave_the_serial_compare_alone() {
+        let mut owners = OwnerTable::default();
+        let a = AliasFootprint::new(6, &[7, 8]);
+        owners.set_owner_via(&a, 9, Via::Other);
+        assert_eq!(owners.owner(6, 7), 9);
+        assert!(!owners.needs_activation(&a, 9));
+        assert!(!owners.needs_barrier(&a, 9));
+        assert!(owners.needs_activation(&a, 10));
+        assert_eq!(owners.other_writer(6, &[(7, 9)], 10), Some((9, Via::Other)));
+        assert_eq!(owners.other_writer(6, &[(7, 9)], 9), None);
+        assert_eq!(owners.other_writer(6, &[(100, 200)], 10), None, "past the table");
     }
 
     #[test]
