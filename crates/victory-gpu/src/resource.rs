@@ -6346,6 +6346,33 @@ pub(crate) fn texture_bytes(this: This) -> Option<u64> {
     footprint(&r.desc).map(|f| f.size)
 }
 
+/// Whether a texture placed in title memory ([`texture_at`]: the textures views pick by
+/// address, the pass over textures picked by index among them) lies over any of `[from, to)`.
+/// Conservative: one that begins more than 256 MiB before `from` is not looked at; more than
+/// 4,096 that begin before it, or one of unknown size, answer yes
+/// (`crate::host::card_steps`, stage 3).
+#[cfg(windows)]
+pub(crate) fn placed_texture_over(from: u64, to: u64) -> bool {
+    const LOOKBACK: u64 = 256 << 20;
+    const MOST: usize = 4096;
+    if from >= to {
+        return false;
+    }
+    let before: Vec<(u64, usize)> = {
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut before = Vec::new();
+        for (&(at, _), &r) in map.range((from.saturating_sub(LOOKBACK), [0; 14])..(to, [0; 14])) {
+            if at >= from || before.len() >= MOST {
+                return true;
+            }
+            before.push((at, r));
+        }
+        before
+    };
+    // (Placed textures are kept for the run: the handles stay good outside the lock.)
+    before.into_iter().any(|(at, r)| texture_bytes(r as This).is_none_or(|bytes| at.saturating_add(bytes) > from))
+}
+
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).

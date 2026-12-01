@@ -9038,6 +9038,29 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// Whether the side shaders see is in the card's own memory: not a second side in the PC's
+    /// memory (`VICTORY_CARD_ALL`, `VICTORY_WINDOWS_OWN`) nor a spilled arena's
+    /// (`crate::host::card_steps`, stage 3).
+    pub(crate) fn card_in_vram(&self) -> bool {
+        self.card.as_ref().is_some_and(|c| !c.system && c.arena != Arena::Spilled)
+    }
+
+    /// Whether a write declared by [`Shadow::gpu_writes`] comes back to title memory at its
+    /// flight's landing (the compare and copy-back of a plain declared write): not in place, not
+    /// left on the card (write-combined rule, `VICTORY_UNIFIED_BACK`), not owned by the card
+    /// (`crate::gpu_owned`). Mirrors the branches of `gpu_writes`; `crate::host::card_steps`
+    /// stage 3 does a copy on the card only where this holds, so the title's CPU still gets it.
+    pub(crate) fn declared_writes_land(&self) -> bool {
+        if self.place.is_some() || unified_back().is_some() {
+            return false;
+        }
+        let left = (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+            || wc_no_back_pc() && self.card.is_none() && !self.mapped && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+            || self.mapped && !self.window && (!wc_bar_is_smart() || wc_no_back_cutoff().is_some_and(|min| self.len >= min)))
+            && self.write_combined();
+        !left && !(crate::gpu_owned::on() && self.gpu_owned_ready())
+    }
+
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
