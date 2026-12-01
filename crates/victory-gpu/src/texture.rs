@@ -663,7 +663,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         if let Some(before) = before
             && before & TARGET_OR_UNORDERED != 0
         {
-            crate::list::ensure_state(list, source, before);
+            // (Back to the state of the draw that writes it: no use of
+            // its tiles, `crate::alias_rt::restoring`.)
+            crate::alias_rt::restoring(|| crate::list::ensure_state(list, source, before));
         }
         return true;
     };
@@ -702,7 +704,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
     {
-        crate::list::ensure_state(list, source, before);
+        // (Back to the state of the draw that writes it: no use of its
+        // tiles, `crate::alias_rt::restoring`.)
+        crate::alias_rt::restoring(|| crate::list::ensure_state(list, source, before));
     }
     true
 }

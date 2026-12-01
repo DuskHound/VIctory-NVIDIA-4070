@@ -2695,12 +2695,15 @@ impl State {
             },
             (None, None) => return false,
         };
-        crate::list::ensure_state(list, lit as This, RENDER_TARGET);
-        // Both shader read states (0xC0), not pixel-only (0x80): graphics
-        // root descriptor tables are DATA_STATIC_WHILE_SET_AT_EXECUTE across
-        // all stages, so leaving `colour` in 0x80 tripped D3D12 debug layer
-        // message 538 on later draws that bound it.
-        crate::list::ensure_state(list, colour as This, SHADER_RESOURCE);
+        // (The layer's own pass, `crate::alias_rt::Via::Layer`.)
+        crate::alias_rt::via(crate::alias_rt::Via::Layer, || {
+            crate::list::ensure_state(list, lit as This, RENDER_TARGET);
+            // Both shader read states (0xC0), not pixel-only (0x80): graphics
+            // root descriptor tables are DATA_STATIC_WHILE_SET_AT_EXECUTE across
+            // all stages, so leaving `colour` in 0x80 tripped D3D12 debug layer
+            // message 538 on later draws that bound it.
+            crate::list::ensure_state(list, colour as This, SHADER_RESOURCE);
+        });
         crate::mirror::light(list, lit as This, colour as This, rect)
     }
 
@@ -5657,7 +5660,10 @@ impl State {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, resource as This, state);
+            // (The ambient pass's read: the layer's, `crate::alias_rt::Via::Layer`.)
+            crate::alias_rt::via(crate::alias_rt::Via::Layer, || {
+                crate::list::ensure_state(list, resource as This, state);
+            });
         }
         let ran = crate::ambient::after(list, role, &Views {
             image,
@@ -6127,7 +6133,10 @@ impl State {
                 }
                 crate::shadow::GROWN[2].fetch_add(1, Ordering::Relaxed);
             }
-            readable(list, u.kind, &view);
+            // Read through slot `index` of the title's heap: with the
+            // sampled marks on, a slot no shader sampled lately is no read
+            // (`crate::alias_rt::Via::Idle`).
+            crate::alias_rt::in_slot(index, || readable(list, u.kind, &view));
             // Up to date by this draw: not the texture pass's to make.
             if !already_tabled {
                 if crate::descriptor::host::is_texture_view(&view) {
@@ -8015,9 +8024,14 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            crate::texture::seed_pending(list, *resource as This);
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+            // (Both copies on the host stand in for title memory the
+            // console reads as it is: the layer's uses of the textures,
+            // `crate::alias_rt::Via::Layer`.)
+            let aliased = crate::alias_rt::via(crate::alias_rt::Via::Layer, || {
+                crate::texture::seed_pending(list, *resource as This);
+                crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()))
+            });
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0

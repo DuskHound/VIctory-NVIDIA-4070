@@ -2497,8 +2497,9 @@ pub(crate) struct HostList {
     alias_tracker: Mutex<crate::alias_rt::ListAliasTracker>,
     /// Mode 2 (`crate::alias_rt::strict`): aliased textures whose
     /// activation waits for the barriers of the batch that asked for it
-    /// ([`HostList::flush_activations`]).
-    activations: Mutex<Vec<std::sync::Arc<crate::resource::HostTexture>>>,
+    /// ([`HostList::flush_activations`]), each with whether the write it
+    /// is activated for sets every texel (no discard).
+    activations: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>>,
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
@@ -2803,10 +2804,11 @@ struct PreludePlan {
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
     uploads: Vec<(crate::texture::PreludeUpload, bool)>,
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
-    _aliased: Vec<std::sync::Arc<crate::resource::HostTexture>>,
-    /// Mode 2: the textures the prelude activates and the state each is in
-    /// once the prelude's barriers ran (`crate::alias_rt::record_activation`).
-    activations: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    _aliased: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
+    /// Mode 2: the textures the prelude activates, the state each is in
+    /// once the prelude's barriers ran, and whether the list's first use of
+    /// it sets every texel (`crate::alias_rt::record_activation`).
+    activations: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32, bool)>,
     submission: u64,
     /// The ring and the copies into it ([`card_copy`]).
     card: Option<(ID3D12Resource, Vec<card_copy::CardCopy>)>,
@@ -12595,6 +12597,7 @@ impl HostList {
         // pages previously touched by a different aliased resource in this list.
         if let Some(copy) = aliased
             && let Some(ref fp) = copy.aliased_rt
+            && !crate::alias_rt::is_restoring()
         {
             let mut tracker = self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner());
             // Mode 2 or `VICTORY_ALIAS_CHECK`: a read finds whether another
@@ -12603,7 +12606,16 @@ impl HostList {
             // submission (`crate::alias_rt::resolve_prelude`). A write
             // starts the texture over: it is activated, in the list or its
             // prelude.
-            let touch = tracker.record_use(copy.serial, &copy, fp, wanted, crate::alias_rt::current_via());
+            // (A read through a table slot the sampled marks show unsampled
+            // is told apart; a whole clear is the initialisation itself.)
+            let touch = tracker.record_use_init(
+                copy.serial,
+                &copy,
+                fp,
+                wanted,
+                crate::alias_rt::use_via(wanted),
+                crate::alias_rt::current_init(),
+            );
             drop(tracker);
             if let Some(conflict) = touch.conflict {
                 crate::alias_rt::read_conflict(conflict);
@@ -12613,7 +12625,7 @@ impl HostList {
                     // Recorded once the caller's barriers are: a texture the
                     // same batch moves out of a write state may still be
                     // resolved into these tiles by them.
-                    self.activations.lock().unwrap_or_else(|e| e.into_inner()).push(copy.clone());
+                    self.activations.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), touch.init));
                 } else {
                     let barrier = crate::alias_rt::aliasing_barrier(texture);
                     // SAFETY: open command list and live aliased reserved texture.
@@ -12640,16 +12652,16 @@ impl HostList {
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let now: Vec<u32> = pending
             .iter()
-            .map(|copy| {
+            .map(|(copy, _)| {
                 states
                     .get(&(std::sync::Arc::as_ptr(copy) as usize))
                     .map_or_else(|| copy.state.load(Ordering::Relaxed), |s| s.1)
             })
             .collect();
         drop(states);
-        for (copy, state) in pending.iter().zip(now) {
+        for ((copy, init), state) in pending.iter().zip(now) {
             // SAFETY: an open direct list; the list's states hold the texture.
-            unsafe { crate::alias_rt::record_activation(&self.list, &copy.texture, copy.flags(), state, false) };
+            unsafe { crate::alias_rt::record_activation(&self.list, &copy.texture, copy.flags(), state, false, *init) };
         }
     }
 
@@ -13082,13 +13094,13 @@ impl HostList {
         if crate::alias_rt::strict() {
             // After the prelude's own barriers, each in the state the list
             // starts with (`record_prelude`).
-            for copy in &aliased_prelude {
+            for (copy, init) in &aliased_prelude {
                 let key = std::sync::Arc::as_ptr(copy) as usize;
                 let first = states.get(&key).map_or_else(|| copy.state.load(Ordering::Relaxed), |s| s.0);
-                activations.push((copy.clone(), first));
+                activations.push((copy.clone(), first, *init));
             }
         } else {
-            for copy in &aliased_prelude {
+            for (copy, _) in &aliased_prelude {
                 aliasing.push(crate::alias_rt::aliasing_barrier(&copy.texture));
             }
         }
@@ -13161,8 +13173,8 @@ impl HostList {
                 if !plan.barriers.is_empty() {
                     crate::barstat::rb(list, &plan.barriers);
                 }
-                for (copy, state) in &plan.activations {
-                    crate::alias_rt::record_activation(list, &copy.texture, copy.flags(), *state, true);
+                for (copy, state, init) in &plan.activations {
+                    crate::alias_rt::record_activation(list, &copy.texture, copy.flags(), *state, true, *init);
                 }
                 // Buffers only: the textures' states above are not touched.
                 for staging in &plan.detiles {

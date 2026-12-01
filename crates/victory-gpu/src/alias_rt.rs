@@ -68,7 +68,9 @@ pub(crate) fn on() -> bool {
 ///   the batch it belongs to (D3D12: a render target or depth texture must
 ///   be cleared, discarded or copied to whole after its tiles were another
 ///   resource's; mode 1 only put the barrier, and its compression metadata
-///   was the other resource's);
+///   was the other resource's); no discard where the write is a clear of
+///   every texel (that is the initialisation) or the texture has unordered
+///   access only (D3D12 asks nothing of it but the barrier);
 /// - a resource read first in a list and written later is checked for
 ///   activation too (mode 1 checked only lists whose first use was a write,
 ///   and left such a write without any barrier);
@@ -115,6 +117,16 @@ const CHECK_SAMPLE: u64 = 4;
 /// What made a use of an aliased texture, for the conflict counts: a read
 /// whose tiles hold another texture's writes is only a real read if a
 /// shader or a copy reads it; a title barrier to a read state reads nothing.
+///
+/// Who made it decides what such a read is ([`read_conflict`]): a use the
+/// title made (a binding, a title copy, resolve or clear) runs where the
+/// console runs it (one host queue, in the title's order, its waits kept),
+/// on the very pages the console uses (the title's own); a read of pages
+/// another texture of the title took then finds that texture's bytes on
+/// the console as well: the title's own aliasing, a read the title does
+/// not use (a stale descriptor in a slot the shader declares). A use the
+/// layer makes ([`Via::Layer`]) has no console counterpart at that point:
+/// that is a hazard of ours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Via {
     /// A title barrier (`ResourceBarrier`): a state change, no texel read
@@ -123,9 +135,16 @@ pub(crate) enum Via {
     /// A draw or dispatch binds it in a slot its shaders declare (shader
     /// resource or unordered access), or as its render target or depth.
     Bind = 1,
-    /// Anything else: copies, resolves, clears, the layer's own reads
-    /// (upscaler inputs, the ambient pass).
+    /// The title's copies, resolves and clears.
     Other = 2,
+    /// The layer's own uses, which the console does not make there: the
+    /// upscaler's inputs and output, the ambient pass, the mirror light,
+    /// the copies that stand in for a view in another format.
+    Layer = 3,
+    /// A read through a table slot the shader declares that the sampled
+    /// marks (`VICTORY_SAMPLED_MARKS=1`) show no shader sampled for
+    /// [`IDLE_FRAMES`] frames: a descriptor left there, not a read.
+    Idle = 4,
 }
 
 impl Via {
@@ -133,23 +152,145 @@ impl Via {
         match self {
             Via::Barrier => "a title barrier",
             Via::Bind => "a draw's binding",
-            Via::Other => "a copy or the layer",
+            Via::Other => "a title copy, resolve or clear",
+            Via::Layer => "the layer's own use",
+            Via::Idle => "a slot no shader sampled lately",
         }
     }
 
     fn from_bits(bits: u64) -> Self {
-        match bits & 3 {
+        match bits & 7 {
             0 => Via::Barrier,
             1 => Via::Bind,
+            3 => Via::Layer,
+            4 => Via::Idle,
             _ => Via::Other,
         }
     }
 }
 
+/// Frames a table slot must have gone unsampled for its read to count as
+/// [`Via::Idle`] (the marks are read back every 2 to 30 frames).
+const IDLE_FRAMES: u64 = 120;
+
 thread_local! {
     /// The [`Via`] of the uses [`crate::host::HostList::transition`]
     /// records on this thread now ([`via`]).
     static VIA: std::cell::Cell<Via> = const { std::cell::Cell::new(Via::Other) };
+    /// The view heap slot a draw's table entry is read through now
+    /// ([`in_slot`]), for [`Via::Idle`].
+    static SLOT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// Whether the use recorded now is a write that sets every texel of
+    /// the texture ([`whole_init`]).
+    static INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a draw's table entry made readable) with its uses read
+/// through view heap slot `index`: a read the sampled marks show unsampled
+/// is [`Via::Idle`].
+pub(crate) fn in_slot<R>(index: u32, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<u32>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SLOT.set(self.0);
+        }
+    }
+    let _back = Back(SLOT.replace(Some(index)));
+    f()
+}
+
+/// Runs `f` with the write it records counted as one that sets every texel
+/// (`whole`: a clear without rectangles of a one-level, one-layer texture,
+/// both planes of a depth-stencil one): the D3D12 initialisation of a
+/// render target or depth texture whose tiles were another's, so its
+/// activation needs no discard ([`record_activation`]).
+pub(crate) fn whole_init<R>(whole: bool, f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            INIT.set(self.0);
+        }
+    }
+    let _back = Back(INIT.replace(whole));
+    f()
+}
+
+/// Whether the use recorded on this thread now sets every texel ([`whole_init`]).
+pub(crate) fn current_init() -> bool {
+    INIT.get()
+}
+
+thread_local! {
+    /// Whether the transitions recorded on this thread now put a texture
+    /// back in the state it had ([`restoring`]).
+    static RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, whose transitions only put a texture back in the state it
+/// had before the layer's copy of it (a write state the draw that binds it
+/// asked for earlier): no use, neither read nor write, of its tiles. (A
+/// move back to a target or unordered state counted as a write took the
+/// texture's tiles back, an activation with a discard, where nothing was
+/// written.)
+pub(crate) fn restoring<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            RESTORE.set(self.0);
+        }
+    }
+    let _back = Back(RESTORE.replace(true));
+    f()
+}
+
+/// Whether the transitions recorded on this thread now are [`restoring`] ones.
+pub(crate) fn is_restoring() -> bool {
+    RESTORE.get()
+}
+
+/// Whether a view of `texture` with no rectangles covers every texel: a
+/// 2D texture of one level and one layer (a clear of such a view is the
+/// whole of it).
+pub(crate) fn whole_one_level(texture: &ID3D12Resource) -> bool {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    whole_desc(&d)
+}
+
+fn whole_desc(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.MipLevels == 1 && d.DepthOrArraySize == 1 && d.SampleDesc.Count <= 1
+}
+
+/// Whether `texture`'s format has a stencil plane (a clear of depth alone
+/// leaves it as it was).
+pub(crate) fn has_stencil(texture: &ID3D12Resource) -> bool {
+    // SAFETY: a live resource.
+    stencil_format(unsafe { texture.GetDesc() }.Format.0)
+}
+
+/// R32G8X24 and R24G8, typeless, depth or plane views.
+fn stencil_format(format: i32) -> bool {
+    matches!(format, 19..=22 | 44..=47)
+}
+
+/// The [`Via`] of a use with `wanted_state` recorded on this thread now:
+/// [`current_via`], a read by a binding through a table slot that the
+/// sampled marks show unsampled made [`Via::Idle`] ([`idle_demoted`]).
+pub(crate) fn use_via(wanted_state: u32) -> Via {
+    let via = current_via();
+    let is_write = wanted_state & WRITE_STATES != 0;
+    if via != Via::Bind || is_write {
+        return via;
+    }
+    let sampled = SLOT.get().and_then(|index| crate::sampled::sampled_lately(index, IDLE_FRAMES));
+    idle_demoted(via, is_write, sampled)
+}
+
+/// A read by a binding (`via`) through a slot the marks say no shader
+/// sampled lately (`sampled`: `Some(false)`) is [`Via::Idle`]; unknown
+/// marks (off, none read back yet) leave it a read. Writes never are.
+fn idle_demoted(via: Via, is_write: bool, sampled: Option<bool>) -> Via {
+    if via == Via::Bind && !is_write && sampled == Some(false) { Via::Idle } else { via }
 }
 
 /// Runs `f` with the uses it records counted as made by `how`.
@@ -240,24 +381,41 @@ pub(crate) fn single_view() -> bool {
 }
 
 /// Activations, by where they were recorded, and what followed them.
-static EVENTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static EVENTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const EV_IN_LIST: usize = 0;
 const EV_PRELUDE: usize = 1;
 const EV_DISCARDS: usize = 2;
+/// Activations of a render target or depth texture with no discard
+/// possible (none of those flags: never, as the shapes go).
 const EV_NO_INIT: usize = 3;
 const EV_LATE_SKIPPED: usize = 4;
 /// Uses that found another texture's writes in their tiles, by [`Via`] of
-/// the use (barrier, binding, other): in the list's own order, or against
-/// what the lists submitted before it wrote, at its submission.
+/// the use: in the list's own order, or against what the lists submitted
+/// before it wrote, at its submission. Title uses of title writes: a
+/// barrier, a binding, a title copy; then slots unsampled, and the
+/// hazards, the layer's reads and title reads of what the layer wrote.
 const EV_CONFLICT_BARRIER: usize = 5;
 const EV_CONFLICT_BIND: usize = 6;
 const EV_CONFLICT_OTHER: usize = 7;
 const EV_BOUNDARY_TILES: usize = 8;
 /// Textures aliased with no page shown twice (`VICTORY_ALIAS_SINGLE_VIEW=1`).
 const EV_SINGLE_VIEW: usize = 9;
-/// Real-read conflicts (binding or other) whose tiles a write by a binding
-/// took (the rest: by a title barrier or a copy).
+/// Title conflicts (binding or title copy) whose tiles a write by a
+/// binding took (the rest: by a title barrier or a title copy or clear).
 const EV_CONFLICT_BOUND_WRITER: usize = 10;
+const EV_CONFLICT_IDLE: usize = 11;
+const EV_CONFLICT_LAYER_READ: usize = 12;
+const EV_CONFLICT_LAYER_WRITER: usize = 13;
+/// Activations of textures with unordered access only: the aliasing
+/// barrier alone (D3D12 asks a discard, clear or copy of render targets
+/// and depth textures only).
+const EV_UAV_ONLY: usize = 14;
+/// Activations whose first write is a clear of every texel: the clear is
+/// the initialisation, no discard.
+const EV_INIT_BY_CLEAR: usize = 15;
+/// Writes of the layer's into a texture whose pages another took since
+/// its last write ([`ListAliasTracker::resolve_prelude_init`]).
+const EV_LAYER_REVIVALS: usize = 16;
 /// Aliased textures alive and the bytes their host layouts span.
 static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -401,8 +559,8 @@ pub(crate) struct OwnerTable {
     sections: HashMap<usize, Vec<u64>>,
 }
 
-/// Where an owner's [`Via`] sits in an [`OwnerTable`] entry.
-const VIA_SHIFT: u32 = 62;
+/// Where an owner's [`Via`] sits in an [`OwnerTable`] entry (three bits).
+const VIA_SHIFT: u32 = 61;
 const SERIAL_MASK: u64 = (1 << VIA_SHIFT) - 1;
 
 /// The serial of an [`OwnerTable`] entry.
@@ -516,6 +674,9 @@ struct FirstWrite<T> {
     handle: T,
     /// Whether the list writes it (mode 2 also keeps first uses that read).
     wrote: bool,
+    /// Its first use is a write that sets every texel ([`whole_init`]):
+    /// its activation needs no discard.
+    init: bool,
 }
 
 struct FinalWrite {
@@ -568,6 +729,8 @@ pub(crate) struct Touch {
     pub(crate) activate: bool,
     /// A read of pages another texture wrote earlier in this list.
     pub(crate) conflict: Option<ReadConflict>,
+    /// The write that activates it sets every texel: no discard.
+    pub(crate) init: bool,
 }
 
 /// Per-command-list tracker for aliased transient RTs.
@@ -732,6 +895,7 @@ impl<T: Clone> ListAliasTracker<T> {
     /// reads are checked) is checked against this list's writes before it;
     /// the pages it had not written are kept for
     /// [`ListAliasTracker::read_conflicts`].
+    #[cfg(test)]
     pub(crate) fn record_use(
         &mut self,
         serial: u64,
@@ -740,7 +904,24 @@ impl<T: Clone> ListAliasTracker<T> {
         wanted_state: u32,
         via: Via,
     ) -> Touch {
+        self.record_use_init(serial, handle, fp, wanted_state, via, false)
+    }
+
+    /// As [`ListAliasTracker::record_use`]; `init`: a write that sets
+    /// every texel ([`whole_init`]).
+    pub(crate) fn record_use_init(
+        &mut self,
+        serial: u64,
+        handle: &T,
+        fp: &AliasFootprint,
+        wanted_state: u32,
+        via: Via,
+        init: bool,
+    ) -> Touch {
         let is_write = wanted_state & WRITE_STATES != 0;
+        // Only reads are left unsampled; a write is the binding's.
+        let via = if is_write && via == Via::Idle { Via::Bind } else { via };
+        let init = init && is_write;
         let mut conflict = None;
         if !is_write && self.check_reads {
             let (other, unwritten) = self.split_by_local_writes(serial, fp);
@@ -806,6 +987,7 @@ impl<T: Clone> ListAliasTracker<T> {
                     footprint: fp.clone(),
                     handle: handle.clone(),
                     wrote: is_write,
+                    init,
                 });
             } else if is_write
                 && !had_other
@@ -813,16 +995,16 @@ impl<T: Clone> ListAliasTracker<T> {
             {
                 c.wrote = true;
             }
-            return Touch { activate: is_write && had_other, conflict };
+            return Touch { activate: is_write && had_other, conflict, init };
         }
         if !is_write {
-            return Touch { activate: false, conflict };
+            return Touch { activate: false, conflict, init: false };
         }
         if self.writes.last().is_none_or(|w| w.serial != serial) {
             self.writes.push(FinalWrite { serial, footprint: fp.clone(), via });
         }
         if had_other {
-            return Touch { activate: true, conflict };
+            return Touch { activate: true, conflict, init };
         }
         if !had_same {
             self.prelude_candidates.push(FirstWrite {
@@ -830,9 +1012,10 @@ impl<T: Clone> ListAliasTracker<T> {
                 footprint: fp.clone(),
                 handle: handle.clone(),
                 wrote: true,
+                init,
             });
         }
-        Touch { activate: false, conflict }
+        Touch { activate: false, conflict, init }
     }
 
     /// At submission, before [`ListAliasTracker::resolve_prelude`] adds this
@@ -844,13 +1027,13 @@ impl<T: Clone> ListAliasTracker<T> {
         let mut out = Vec::new();
         for r in &self.reads {
             if let Some((writer, writer_via)) = owners.other_writer(r.section, &r.ranges, r.serial) {
-                let via = if r.vias & (1 << Via::Bind as u8) != 0 {
-                    Via::Bind
-                } else if r.vias & (1 << Via::Other as u8) != 0 {
-                    Via::Other
-                } else {
-                    Via::Barrier
-                };
+                // The most real of the reads made of these pages: the
+                // layer's, a binding's, a title copy's, a slot unsampled,
+                // a barrier's.
+                let via = [Via::Layer, Via::Bind, Via::Other, Via::Idle]
+                    .into_iter()
+                    .find(|&v| r.vias & (1 << v as u8) != 0)
+                    .unwrap_or(Via::Barrier);
                 out.push(ReadConflict { serial: r.serial, via, writer, writer_via, at_submission: true });
             }
         }
@@ -859,7 +1042,15 @@ impl<T: Clone> ListAliasTracker<T> {
 
     /// Resolves which `prelude_candidates` need a prelude aliasing barrier against
     /// `owners`, then updates `owners` with every write recorded in this list.
+    #[cfg(test)]
     pub(crate) fn resolve_prelude(&self, owners: &mut OwnerTable) -> Vec<T> {
+        self.resolve_prelude_init(owners).into_iter().map(|(h, _)| h).collect()
+    }
+
+    /// As [`ListAliasTracker::resolve_prelude`], each with whether the
+    /// list's first use of it is a write that sets every texel (its
+    /// activation needs no discard).
+    pub(crate) fn resolve_prelude_init(&self, owners: &mut OwnerTable) -> Vec<(T, bool)> {
         let mut need = Vec::new();
         for cand in &self.prelude_candidates {
             let needed = if self.strict {
@@ -868,11 +1059,24 @@ impl<T: Clone> ListAliasTracker<T> {
                 owners.needs_barrier(&cand.footprint, cand.serial)
             };
             if needed {
-                need.push(cand.handle.clone());
+                need.push((cand.handle.clone(), cand.init));
             }
         }
         for w in &self.writes {
-            owners.set_owner_via(&w.footprint, w.serial, w.via);
+            // A write of the layer's into a texture that holds its pages
+            // (the upscaler's output, the mirror light's target: written
+            // where the title writes it) is as the title's; one into a
+            // texture whose pages another took since revives it where the
+            // console does not write it: kept the layer's, and counted.
+            let via = if w.via == Via::Layer && !owners.needs_activation(&w.footprint, w.serial) {
+                Via::Other
+            } else {
+                w.via
+            };
+            if via == Via::Layer {
+                EVENTS[EV_LAYER_REVIVALS].fetch_add(1, Ordering::Relaxed);
+            }
+            owners.set_owner_via(&w.footprint, w.serial, via);
         }
         need
     }
@@ -946,15 +1150,17 @@ pub(crate) fn aliasing_barrier(texture: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
 /// against what the lists submitted before it wrote ([`read_conflict`]).
 /// Takes no lock when the list recorded no writes to aliased textures and
 /// no reads to check.
+/// Each texture with whether its first use in the list sets every texel
+/// (its activation needs no discard, [`record_activation`]).
 pub(crate) fn resolve_prelude(
     tracker: &ListAliasTracker,
-) -> Vec<std::sync::Arc<crate::resource::HostTexture>> {
+) -> Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)> {
     if !tracker.has_writes() && !tracker.has_reads() {
         return Vec::new();
     }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let conflicts = if tracker.has_reads() { tracker.read_conflicts(&st.owners) } else { Vec::new() };
-    let need = tracker.resolve_prelude(&mut st.owners);
+    let need = tracker.resolve_prelude_init(&mut st.owners);
     drop(st);
     for c in conflicts {
         read_conflict(c);
@@ -991,22 +1197,67 @@ pub(crate) fn dropped(serial: u64, fp: &AliasFootprint) {
     }
 }
 
-/// Counts a use that found another texture's writes in its tiles, by how
-/// it was made ([`Via`]); with [`check`], says it (once a pair, at most 256
-/// lines) if the texture is one checked.
+/// What a use that found another texture's writes in its tiles is
+/// ([`ConflictKind`], see [`Via`]).
+fn conflict_kind(c: &ReadConflict) -> ConflictKind {
+    match (c.via, c.writer_via) {
+        (Via::Barrier, _) => ConflictKind::Barrier,
+        (Via::Idle, _) => ConflictKind::Unsampled,
+        (Via::Layer, _) => ConflictKind::LayerRead,
+        (_, Via::Layer) => ConflictKind::LayerWriter,
+        (Via::Bind, _) => ConflictKind::TitleBound,
+        (Via::Other, _) => ConflictKind::TitleCopied,
+    }
+}
+
+/// The kinds of [`read_conflict`], each counted in the 600-frame line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictKind {
+    /// A title barrier: nothing read.
+    Barrier,
+    /// A slot no shader sampled lately: nothing read.
+    Unsampled,
+    /// The layer read tiles another texture took: a hazard.
+    LayerRead,
+    /// The title read tiles the layer wrote as another texture: a hazard.
+    LayerWriter,
+    /// The title read (binding, copy) tiles another texture of the title
+    /// wrote, both in the title's own order on the title's own pages: the
+    /// console reads that texture's bytes there too.
+    TitleBound,
+    TitleCopied,
+}
+
+impl ConflictKind {
+    fn event(self) -> usize {
+        match self {
+            ConflictKind::Barrier => EV_CONFLICT_BARRIER,
+            ConflictKind::Unsampled => EV_CONFLICT_IDLE,
+            ConflictKind::LayerRead => EV_CONFLICT_LAYER_READ,
+            ConflictKind::LayerWriter => EV_CONFLICT_LAYER_WRITER,
+            ConflictKind::TitleBound => EV_CONFLICT_BIND,
+            ConflictKind::TitleCopied => EV_CONFLICT_OTHER,
+        }
+    }
+
+    /// A read whose outcome can differ from the console's.
+    fn hazard(self) -> bool {
+        matches!(self, ConflictKind::LayerRead | ConflictKind::LayerWriter)
+    }
+}
+
+/// Counts a use that found another texture's writes in its tiles, by what
+/// it is ([`conflict_kind`]); with [`check`], says it (once a pair, at most
+/// 256 lines): a hazard always, the rest if the texture is one checked.
 pub(crate) fn read_conflict(c: ReadConflict) {
-    EVENTS[match c.via {
-        Via::Barrier => EV_CONFLICT_BARRIER,
-        Via::Bind => EV_CONFLICT_BIND,
-        Via::Other => EV_CONFLICT_OTHER,
-    }]
-    .fetch_add(1, Ordering::Relaxed);
-    if c.via != Via::Barrier && c.writer_via == Via::Bind {
+    let kind = conflict_kind(&c);
+    EVENTS[kind.event()].fetch_add(1, Ordering::Relaxed);
+    if matches!(kind, ConflictKind::TitleBound | ConflictKind::TitleCopied) && c.writer_via == Via::Bind {
         EVENTS[EV_CONFLICT_BOUND_WRITER].fetch_add(1, Ordering::Relaxed);
     }
-    if checked(c.serial) {
+    if check() != 0 && (kind.hazard() || checked(c.serial)) {
         let what = format!(
-            "a use by {} ({}), its tiles written by {}",
+            "[{kind:?}] a use by {} ({}), its tiles written by {}",
             c.via.name(),
             if c.at_submission { "against the lists submitted before" } else { "in the list's own order" },
             c.writer_via.name()
@@ -1036,15 +1287,18 @@ pub(crate) fn warn_conflict(what: &str, serial: u64, other: u64) {
 }
 
 /// The state `DiscardResource` needs a texture of host resource `flags` in
-/// on a direct list: render target, else depth write, else unordered
-/// access; `None` if it has none of those flags.
+/// on a direct list: render target, else depth write; `None` if it is
+/// neither. D3D12 asks a render target or depth texture whose tiles were
+/// another resource's to be cleared, discarded or copied to whole before
+/// anything else (its compression data is the other's); a texture with
+/// unordered access only has no such rule, the aliasing barrier is all it
+/// needs (it was discarded too, with a move to the unordered state and
+/// back when it was elsewhere).
 pub(crate) fn discard_state(flags: u32) -> Option<u32> {
     if flags & 0x1 != 0 {
         Some(0x4)
     } else if flags & 0x2 != 0 {
         Some(0x10)
-    } else if flags & 0x4 != 0 {
-        Some(0x8)
     } else {
         None
     }
@@ -1053,7 +1307,10 @@ pub(crate) fn discard_state(flags: u32) -> Option<u32> {
 /// The barriers and discard of an activation ([`strict`]): `texture` (host
 /// resource `flags`) is in `state` in `list` (a direct list) and is left
 /// there. `prelude`: counted as a prelude activation, else as one in the
-/// list.
+/// list. `init`: the write it is activated for sets every texel (a clear
+/// of all of it, [`whole_init`]), which is the initialisation D3D12 asks:
+/// the aliasing barrier only. A texture with unordered access only gets
+/// the barrier only too ([`discard_state`]).
 ///
 /// # Safety
 /// `list` is open and direct; `texture` is live and in `state` in it.
@@ -1063,12 +1320,13 @@ pub(crate) unsafe fn record_activation(
     flags: u32,
     state: u32,
     prelude: bool,
+    init: bool,
 ) {
     EVENTS[if prelude { EV_PRELUDE } else { EV_IN_LIST }].fetch_add(1, Ordering::Relaxed);
     let host_state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
     let mut first = vec![aliasing_barrier(texture)];
-    let Some(discard) = discard_state(flags) else {
-        EVENTS[EV_NO_INIT].fetch_add(1, Ordering::Relaxed);
+    let Some(discard) = discard_state(flags).filter(|_| !init) else {
+        EVENTS[activation_without_discard(flags, init)].fetch_add(1, Ordering::Relaxed);
         // SAFETY: the caller's.
         unsafe { crate::barstat::rb(list, &first) };
         return;
@@ -1086,6 +1344,20 @@ pub(crate) unsafe fn record_activation(
         }
     }
     EVENTS[EV_DISCARDS].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Where an activation with the aliasing barrier only is counted: a
+/// render target or depth texture whose first write is a clear of every
+/// texel, a texture with unordered access only, else one with no flag a
+/// discard takes (none of the shapes aliased).
+fn activation_without_discard(flags: u32, init: bool) -> usize {
+    if discard_state(flags).is_some() && init {
+        EV_INIT_BY_CLEAR
+    } else if flags & 0x4 != 0 {
+        EV_UAV_ONLY
+    } else {
+        EV_NO_INIT
+    }
 }
 
 /// Mode 2: a texture read back to title memory as the list closes whose
@@ -1122,6 +1394,7 @@ pub(crate) fn report(frame: u64) {
         take(&EVENTS[EV_CONFLICT_BIND]),
         take(&EVENTS[EV_CONFLICT_OTHER]),
     );
+    let (layer_read, layer_writer) = (take(&EVENTS[EV_CONFLICT_LAYER_READ]), take(&EVENTS[EV_CONFLICT_LAYER_WRITER]));
     tracing::info!(
         mode = mode(),
         frame,
@@ -1132,15 +1405,32 @@ pub(crate) fn report(frame: u64) {
         activations_in_list = take(&EVENTS[EV_IN_LIST]),
         activations_prelude = take(&EVENTS[EV_PRELUDE]),
         discards = take(&EVENTS[EV_DISCARDS]),
+        // Activations with the aliasing barrier only: textures with
+        // unordered access only, and those whose first write is a clear
+        // of every texel.
+        activations_uav_only = take(&EVENTS[EV_UAV_ONLY]),
+        activations_init_by_clear = take(&EVENTS[EV_INIT_BY_CLEAR]),
         without_init = take(&EVENTS[EV_NO_INIT]),
         late_reads_skipped = take(&EVENTS[EV_LATE_SKIPPED]),
-        // Reads of tiles another texture wrote since: by a shader binding
-        // or a copy (real; 0 is what a clean run shows), and by title
-        // barriers only (state changes, nothing read).
-        real_read_conflicts = bind + other,
+        // Reads of tiles another texture wrote since. Hazards (0 is what
+        // a clean run shows): the layer's own reads, and reads of what the
+        // layer wrote. The title's reads of the title's writes, in its
+        // order on its pages, read what the console reads there
+        // (console_same: by a binding, conflicts_bound; by a title copy,
+        // conflicts_copied); slots the sampled marks show unsampled
+        // (conflicts_unsampled) and title barriers read nothing.
+        real_read_conflicts = layer_read + layer_writer,
+        conflicts_layer_read = layer_read,
+        conflicts_layer_writer = layer_writer,
+        console_same = bind + other,
         conflicts_bound = bind,
         conflicts_copied = other,
         conflicts_bound_writer = take(&EVENTS[EV_CONFLICT_BOUND_WRITER]),
+        conflicts_unsampled = take(&EVENTS[EV_CONFLICT_IDLE]),
+        // Writes of the layer's into a texture another took the pages of
+        // (where the console does not write it): what they clobber shows
+        // as conflicts_layer_writer when it is read.
+        layer_revivals = take(&EVENTS[EV_LAYER_REVIVALS]),
         barrier_conflicts = barrier,
         boundary_tiles = take(&EVENTS[EV_BOUNDARY_TILES]),
         single_view = take(&EVENTS[EV_SINGLE_VIEW]),
@@ -2332,8 +2622,260 @@ mod strict_tests {
     fn discard_states_follow_the_flags() {
         assert_eq!(discard_state(0x1 | 0x4), Some(0x4));
         assert_eq!(discard_state(0x2), Some(0x10));
-        assert_eq!(discard_state(0x4), Some(0x8));
+        assert_eq!(discard_state(0x4), None, "unordered access only: the aliasing barrier alone");
         assert_eq!(discard_state(0x8), None);
+        // Where the activations without a discard are counted.
+        assert_eq!(activation_without_discard(0x4, false), EV_UAV_ONLY);
+        assert_eq!(activation_without_discard(0x4, true), EV_UAV_ONLY);
+        assert_eq!(activation_without_discard(0x1 | 0x4, true), EV_INIT_BY_CLEAR);
+        assert_eq!(activation_without_discard(0x2, true), EV_INIT_BY_CLEAR);
+        assert_eq!(activation_without_discard(0x0, false), EV_NO_INIT);
+    }
+
+    /// A render target, depth or unordered access binding is a write: a
+    /// binding that takes another texture's tiles is an activation, never
+    /// a read conflict, in the list or across lists.
+    #[test]
+    fn output_bindings_are_writes_not_reads() {
+        const UAV: u32 = 0x8;
+        const DEPTH_WRITE: u32 = 0x10;
+        const DEPTH_READ: u32 = 0x20;
+        let a = AliasFootprint::new(2, &[0, 1, 2, 3]);
+        let b = AliasFootprint::new(2, &[2, 3]);
+        for wanted in [RTV, UAV, DEPTH_WRITE, RTV | UAV] {
+            let mut l = ListAliasTracker::<u64>::new(true);
+            // A in the list, then B bound for output over A's pages.
+            l.record_use(1, &1, &a, RTV, Via::Bind);
+            let touch = l.record_use(2, &2, &b, wanted, Via::Bind);
+            assert!(touch.activate, "{wanted:#x}: an activation in the list");
+            assert_eq!(touch.conflict, None, "{wanted:#x}: no read");
+            assert!(!l.has_reads());
+            // B first in its list, across lists: a prelude activation, no read.
+            let mut owners = OwnerTable::default();
+            let mut k = ListAliasTracker::<u64>::new(true);
+            k.record_use(1, &1, &a, RTV, Via::Bind);
+            k.resolve_prelude(&mut owners);
+            let mut m = ListAliasTracker::<u64>::new(true);
+            let touch = m.record_use(2, &2, &b, wanted, Via::Bind);
+            assert_eq!((touch.activate, touch.conflict), (false, None));
+            assert!(m.read_conflicts(&owners).is_empty(), "{wanted:#x}: no read at submission");
+            assert_eq!(m.resolve_prelude(&mut owners), vec![2]);
+        }
+        // A depth the draw only tests is a read of it.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(2, &2, &b, RTV, Via::Bind);
+        let touch = l.record_use(1, &1, &a, DEPTH_READ, Via::Bind);
+        assert_eq!(touch.conflict.map(|c| (c.via, c.writer)), Some((Via::Bind, 2)));
+        // A slot unsampled is never made a write, and a write never Idle.
+        assert_eq!(idle_demoted(Via::Bind, false, Some(false)), Via::Idle);
+        assert_eq!(idle_demoted(Via::Bind, false, Some(true)), Via::Bind);
+        assert_eq!(idle_demoted(Via::Bind, false, None), Via::Bind, "marks off: a read");
+        assert_eq!(idle_demoted(Via::Bind, true, Some(false)), Via::Bind);
+        assert_eq!(idle_demoted(Via::Other, false, Some(false)), Via::Other);
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &a, RTV, Via::Bind);
+        let touch = l.record_use(2, &2, &b, RTV, Via::Idle);
+        assert!(touch.activate);
+        assert_eq!(l.writes.last().map(|w| w.via), Some(Via::Bind), "an output binding is a binding's write");
+    }
+
+    /// The overlap is judged page by page: a read of pages only some of
+    /// which another texture took finds it; a read whose pages lie beside
+    /// the other's finds nothing, and pages the reader wrote itself since
+    /// are its own.
+    #[test]
+    fn partial_page_overlap_is_judged_per_page() {
+        let mut owners = OwnerTable::default();
+        // W (2560x1440-like) over pages 10..20; R inside it on 14..16, S
+        // beside it on 21..23, one texture across its end on 19..21.
+        let w = AliasFootprint::new(7, &(10..20).collect::<Vec<_>>());
+        let r = AliasFootprint::new(7, &[14, 15]);
+        let s = AliasFootprint::new(7, &[21, 22]);
+        let straddle = AliasFootprint::new(7, &[19, 20]);
+        let mut l0 = ListAliasTracker::<u64>::new(true);
+        l0.record_use(2, &2, &r, RTV, Via::Bind);
+        l0.record_use(3, &3, &s, RTV, Via::Bind);
+        l0.record_use(4, &4, &straddle, RTV, Via::Bind);
+        l0.resolve_prelude(&mut owners);
+        let mut l1 = ListAliasTracker::<u64>::new(true);
+        l1.record_use(1, &1, &w, RTV, Via::Bind);
+        l1.resolve_prelude(&mut owners);
+        let mut l2 = ListAliasTracker::<u64>::new(true);
+        l2.record_use(2, &2, &r, SRV, Via::Bind);
+        l2.record_use(3, &3, &s, SRV, Via::Bind);
+        l2.record_use(4, &4, &straddle, SRV, Via::Bind);
+        let found: Vec<(u64, u64)> = l2.read_conflicts(&owners).iter().map(|c| (c.serial, c.writer)).collect();
+        assert_eq!(found, vec![(2, 1), (4, 1)], "R inside W and the straddler's page 19; S beside W is intact");
+        // R wrote one of its two pages again since W: the other is still W's.
+        let half = AliasFootprint::new(7, &[14]);
+        let mut l3 = ListAliasTracker::<u64>::new(true);
+        l3.record_use(2, &2, &half, RTV, Via::Bind);
+        let touch = l3.record_use(2, &2, &r, SRV, Via::Bind);
+        assert_eq!(touch.conflict, None);
+        assert_eq!(l3.reads[0].ranges, vec![(15, 16)], "only page 15 waits for submission");
+        assert_eq!(l3.read_conflicts(&owners).iter().map(|c| c.writer).collect::<Vec<_>>(), vec![1]);
+        // All of R written again: nothing.
+        let mut l4 = ListAliasTracker::<u64>::new(true);
+        l4.record_use(2, &2, &r, RTV, Via::Bind);
+        l4.record_use(2, &2, &r, SRV, Via::Bind);
+        assert!(!l4.has_reads());
+    }
+
+    /// Lists of one submission are judged in its order: K (the takeover)
+    /// before L (the read) is a conflict; L before K is none, and K's
+    /// takeover is then an activation of W only.
+    #[test]
+    fn lists_of_one_submission_are_judged_in_its_order() {
+        let r = AliasFootprint::new(4, &[0, 1]);
+        let w = AliasFootprint::new(4, &[0, 1, 2]);
+        let start = || {
+            let mut owners = OwnerTable::default();
+            let mut l0 = ListAliasTracker::<u64>::new(true);
+            l0.record_use(1, &1, &r, RTV, Via::Bind);
+            l0.resolve_prelude(&mut owners);
+            owners
+        };
+        let list = |serial, fp: &AliasFootprint, state| {
+            let mut l = ListAliasTracker::<u64>::new(true);
+            l.record_use(serial, &serial, fp, state, Via::Bind);
+            l
+        };
+        // The submission [K, L]: each resolved in turn as `Host::submit` does.
+        let mut owners = start();
+        let (k, l) = (list(2, &w, RTV), list(1, &r, SRV));
+        assert!(k.read_conflicts(&owners).is_empty());
+        assert_eq!(k.resolve_prelude(&mut owners), vec![2]);
+        let found = l.read_conflicts(&owners);
+        assert_eq!(found.iter().map(|c| (c.serial, c.writer, c.at_submission)).collect::<Vec<_>>(), vec![(1, 2, true)]);
+        l.resolve_prelude(&mut owners);
+        // The submission [L, K].
+        let mut owners = start();
+        let (k, l) = (list(2, &w, RTV), list(1, &r, SRV));
+        assert!(l.read_conflicts(&owners).is_empty(), "R is still R's when L runs");
+        assert!(l.resolve_prelude(&mut owners).is_empty());
+        assert_eq!(k.resolve_prelude(&mut owners), vec![2]);
+        // One list, read then takeover: the read is R's, the takeover an activation in the list.
+        let mut owners = start();
+        let mut one = ListAliasTracker::<u64>::new(true);
+        assert_eq!(one.record_use(1, &1, &r, SRV, Via::Bind).conflict, None);
+        assert!(one.record_use(2, &2, &w, RTV, Via::Bind).activate);
+        assert!(one.read_conflicts(&owners).is_empty());
+        one.resolve_prelude(&mut owners);
+    }
+
+    /// Who made the read and who made the write decide what a conflict is:
+    /// the layer's on either side is a hazard; the title's on both reads
+    /// what the console reads there; barriers and unsampled slots read
+    /// nothing. The owner table keeps the layer's writes as such.
+    #[test]
+    fn conflicts_are_told_apart_by_who_made_them() {
+        let c = |via, writer_via| ReadConflict { serial: 1, via, writer: 2, writer_via, at_submission: true };
+        assert_eq!(conflict_kind(&c(Via::Bind, Via::Bind)), ConflictKind::TitleBound);
+        assert_eq!(conflict_kind(&c(Via::Other, Via::Barrier)), ConflictKind::TitleCopied);
+        assert_eq!(conflict_kind(&c(Via::Layer, Via::Bind)), ConflictKind::LayerRead);
+        assert_eq!(conflict_kind(&c(Via::Bind, Via::Layer)), ConflictKind::LayerWriter);
+        assert_eq!(conflict_kind(&c(Via::Idle, Via::Layer)), ConflictKind::Unsampled);
+        assert_eq!(conflict_kind(&c(Via::Barrier, Via::Layer)), ConflictKind::Barrier);
+        assert!(ConflictKind::LayerRead.hazard() && ConflictKind::LayerWriter.hazard());
+        assert!(!ConflictKind::TitleBound.hazard() && !ConflictKind::Unsampled.hazard());
+        // Every Via survives the owner table's bits.
+        let mut owners = OwnerTable::default();
+        let a = AliasFootprint::new(6, &[7]);
+        for via in [Via::Barrier, Via::Bind, Via::Other, Via::Layer, Via::Idle] {
+            owners.set_owner_via(&a, SERIAL_MASK, via);
+            assert_eq!(owners.other_writer(6, &[(7, 8)], 1), Some((SERIAL_MASK, via)));
+        }
+        // A write of the layer's into a texture that holds its pages is as
+        // the title's; into one whose pages another took, the layer's.
+        let t = AliasFootprint::new(11, &[0, 1]);
+        let r = AliasFootprint::new(11, &[1]);
+        let mut owners = OwnerTable::default();
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(5, &5, &t, RTV, Via::Bind);
+        l.resolve_prelude(&mut owners);
+        let mut up = ListAliasTracker::<u64>::new(true);
+        up.record_use(5, &5, &t, 0x8, Via::Layer);
+        up.resolve_prelude(&mut owners);
+        assert_eq!(owners.other_writer(11, &[(1, 2)], 6), Some((5, Via::Other)), "the upscaler's output, live");
+        let mut take = ListAliasTracker::<u64>::new(true);
+        take.record_use(6, &6, &r, RTV, Via::Bind);
+        take.resolve_prelude(&mut owners);
+        let mut up = ListAliasTracker::<u64>::new(true);
+        up.record_use(5, &5, &t, 0x8, Via::Layer);
+        assert_eq!(up.resolve_prelude(&mut owners), vec![5], "revived: activated");
+        assert_eq!(owners.other_writer(11, &[(1, 2)], 6), Some((5, Via::Layer)));
+        let mut read = ListAliasTracker::<u64>::new(true);
+        read.record_use(6, &6, &r, SRV, Via::Bind);
+        let found = read.read_conflicts(&owners);
+        assert_eq!(found.iter().map(conflict_kind).collect::<Vec<_>>(), vec![ConflictKind::LayerWriter]);
+        // The most real read of the same pages is kept: the layer's first.
+        let mut before = ListAliasTracker::<u64>::new(true);
+        let mut owners = OwnerTable::default();
+        let b = AliasFootprint::new(6, &[7, 8]);
+        before.record_use(2, &2, &b, RTV, Via::Bind);
+        before.resolve_prelude(&mut owners);
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &a, SRV, Via::Idle);
+        assert_eq!(l.read_conflicts(&owners)[0].via, Via::Idle);
+        l.record_use(1, &1, &a, SRV, Via::Bind);
+        assert_eq!(l.read_conflicts(&owners)[0].via, Via::Bind);
+        l.record_use(1, &1, &a, SRV, Via::Layer);
+        assert_eq!(l.read_conflicts(&owners)[0].via, Via::Layer);
+    }
+
+    /// A first write that sets every texel is the initialisation: its
+    /// activation, in the prelude or in the list, needs no discard. A read
+    /// first, or a write of part, keeps it.
+    #[test]
+    fn a_whole_clear_first_needs_no_discard() {
+        let a = AliasFootprint::new(8, &[0, 1]);
+        let b = AliasFootprint::new(8, &[1, 2]);
+        let taken = || {
+            let mut owners = OwnerTable::default();
+            let mut l = ListAliasTracker::<u64>::new(true);
+            l.record_use(2, &2, &b, RTV, Via::Bind);
+            l.resolve_prelude(&mut owners);
+            owners
+        };
+        let mut owners = taken();
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use_init(1, &1, &a, RTV, Via::Other, true);
+        l.record_use(1, &1, &a, RTV, Via::Bind);
+        assert_eq!(l.resolve_prelude_init(&mut owners), vec![(1, true)]);
+        let mut owners = taken();
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &a, RTV, Via::Bind);
+        assert_eq!(l.resolve_prelude_init(&mut owners), vec![(1, false)], "a draw first: discarded");
+        let mut owners = taken();
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &a, SRV, Via::Bind);
+        l.record_use_init(1, &1, &a, RTV, Via::Other, true);
+        assert_eq!(l.resolve_prelude_init(&mut owners), vec![(1, false)], "a read first: discarded");
+        // A read state is never an initialisation.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        assert!(!l.record_use_init(1, &1, &a, SRV, Via::Other, true).init);
+        // In the list: B's whole clear over A's page activates B without a discard.
+        let mut l = ListAliasTracker::<u64>::new(true);
+        l.record_use(1, &1, &a, RTV, Via::Bind);
+        let touch = l.record_use_init(2, &2, &b, RTV, Via::Other, true);
+        assert!(touch.activate && touch.init);
+        let touch = l.record_use(1, &1, &a, RTV, Via::Bind);
+        assert!(touch.activate && !touch.init);
+        // What a clear without rectangles covers whole.
+        let d = |levels, layers| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            MipLevels: levels,
+            DepthOrArraySize: layers,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(whole_desc(&d(1, 1)));
+        assert!(!whole_desc(&d(2, 1)), "a view is one level of several");
+        assert!(!whole_desc(&d(1, 6)), "a view may be one layer");
+        assert!(stencil_format(45) && stencil_format(19) && stencil_format(44));
+        assert!(!stencil_format(40) && !stencil_format(55), "D32 and D16 have no stencil");
     }
 
     /// Two reserved textures on the same heap tiles, on the real adapter:
@@ -2596,7 +3138,7 @@ float4 ps() : SV_Target { return colour; }
             // it: every pixel green.
             run(&|cmd| {
                 cmd.ResourceBarrier(&[trans(&b, RT, COPY_SRC)]);
-                record_activation(cmd, &b, rt_flags, COPY_SRC, false);
+                record_activation(cmd, &b, rt_flags, COPY_SRC, false, false);
                 cmd.ResourceBarrier(&[trans(&b, COPY_SRC, RT)]);
                 draw(cmd, rtv_b, [0.0, 1.0, 0.0, 1.0]);
                 cmd.ResourceBarrier(&[trans(&b, RT, COPY_SRC)]);
@@ -2607,7 +3149,7 @@ float4 ps() : SV_Target { return colour; }
             // A activated again in the state RENDER_TARGET, drawn blue.
             run(&|cmd| {
                 cmd.ResourceBarrier(&[trans(&a, COPY_SRC, RT)]);
-                record_activation(cmd, &a, rt_flags, RT, false);
+                record_activation(cmd, &a, rt_flags, RT, false, false);
                 draw(cmd, rtv_a, [0.0, 0.0, 1.0, 1.0]);
                 cmd.ResourceBarrier(&[trans(&a, RT, COPY_SRC)]);
                 copy_out(cmd, &a, 0);
@@ -2618,8 +3160,8 @@ float4 ps() : SV_Target { return colour; }
             // waited for): A and B then live at once.
             map(&b, 4);
             run(&|cmd| {
-                record_activation(cmd, &b, rt_flags, COPY_SRC, false);
-                record_activation(cmd, &a, rt_flags, COPY_SRC, false);
+                record_activation(cmd, &b, rt_flags, COPY_SRC, false, false);
+                record_activation(cmd, &a, rt_flags, COPY_SRC, false, false);
                 cmd.ResourceBarrier(&[trans(&a, COPY_SRC, RT), trans(&b, COPY_SRC, RT)]);
                 draw(cmd, rtv_a, [1.0, 1.0, 0.0, 1.0]);
                 draw(cmd, rtv_b, [0.0, 1.0, 1.0, 1.0]);

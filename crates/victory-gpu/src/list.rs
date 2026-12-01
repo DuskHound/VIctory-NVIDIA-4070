@@ -245,7 +245,10 @@ pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
-        if work(host) {
+        // The layer's own work in the title's list (the upscaler, frame
+        // generation's inputs): its uses of aliased textures are the
+        // layer's, `crate::alias_rt::Via::Layer`.
+        if crate::alias_rt::via(crate::alias_rt::Via::Layer, || work(host)) {
             state.replay(host);
         }
     });
@@ -2376,9 +2379,14 @@ extern "system" fn clear_rtv(
         });
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
+        // A clear of every texel is the initialisation an aliased render
+        // target needs after its tiles were another's: no discard.
+        let whole = rects.is_none() && crate::alias_rt::whole_one_level(texture);
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
-            if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
+            if let Some((_, before)) =
+                crate::alias_rt::whole_init(whole, || list.transition(record.resource, RENDER_TARGET))
+            {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
                 crate::barstat::rb(&list.list, &[crate::host::transition(
                     texture,
@@ -2435,7 +2443,12 @@ extern "system" fn clear_dsv(
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
         list.twin_use(record.resource, false, true);
-        ensure_state(list, record.resource, DEPTH_WRITE);
+        // Both planes of every texel cleared: the initialisation an aliased
+        // depth texture needs after its tiles were another's, no discard.
+        let whole = rects.is_none()
+            && crate::alias_rt::whole_one_level(texture)
+            && (flags == 3 || (flags == 1 && !crate::alias_rt::has_stencil(texture)));
+        crate::alias_rt::whole_init(whole, || ensure_state(list, record.resource, DEPTH_WRITE));
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
