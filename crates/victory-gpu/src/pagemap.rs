@@ -301,6 +301,26 @@ pub(crate) fn host_texture(addr: u64, len: u64, alive: bool) {
     }
 }
 
+/// Of title memory `[addr, addr + len)`: the bytes that lie in pages the
+/// CPU or the card was ever noted to write, and of those the bytes in pages
+/// the card was noted to write. `None` when the map is off.
+pub(crate) fn written_bytes(addr: u64, len: u64) -> Option<(u64, u64)> {
+    let table = table()?;
+    let (lo, hi) = clamp(addr, len)?;
+    let (mut any, mut card) = (0, 0);
+    for (i, a, b) in pieces(lo, hi) {
+        let page = &table.pages[i];
+        let gpu = page.count[GPU_WRITE].load(Relaxed) != 0;
+        if gpu || page.count[CPU_WRITE].load(Relaxed) != 0 {
+            any += b - a;
+        }
+        if gpu {
+            card += b - a;
+        }
+    }
+    Some((any, card))
+}
+
 /// Once a frame: every 600 frames the summary goes to the log. The first
 /// call only notes where the count of frames starts.
 pub(crate) fn report(frame: u64) {

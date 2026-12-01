@@ -71,6 +71,11 @@ pub(crate) enum Kind {
     TiledTexture,
     /// The heaps aliased targets get their tiles from (`crate::alias_rt`).
     AliasHeap,
+    /// The tiles with memory of title buffers' copies held page by page
+    /// (`crate::pagebuf`), in the card's memory.
+    PagedTiles,
+    /// What no such tile holds of the heaps on the card they come from.
+    PagedSpare,
     /// Acceleration structures of hardware ray tracing.
     AccelStructure,
     /// Scratch, instance and sanitised-copy pieces that a list holds.
@@ -95,7 +100,7 @@ pub(crate) enum Kind {
     Shared,
 }
 
-const KINDS: usize = 28;
+const KINDS: usize = 30;
 
 const NAMES: [(Kind, &str); KINDS] = [
     (Kind::BufferCopy, "buffer-copy"),
@@ -115,6 +120,8 @@ const NAMES: [(Kind, &str); KINDS] = [
     (Kind::TwinTexture, "twin-texture"),
     (Kind::TiledTexture, "tiled-heaps"),
     (Kind::AliasHeap, "alias-heaps"),
+    (Kind::PagedTiles, "paged-tiles"),
+    (Kind::PagedSpare, "paged-heap-spare"),
     (Kind::AccelStructure, "accel"),
     (Kind::RtScratch, "rt-scratch"),
     (Kind::RtLeaseSpare, "rt-lease-spare"),
