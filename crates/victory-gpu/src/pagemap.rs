@@ -322,6 +322,61 @@ pub(crate) fn report(frame: u64) {
     }
 }
 
+/// Whether a page is cold for `crate::ramtrim` (`VICTORY_RAM_TRIM=soft`):
+/// declared as title memory of some kind, and nothing the map notes (title
+/// write found by write watching, card read, card write landed, title read)
+/// in the last `idle` frames as of `frame`; a page with nothing noted at all
+/// only once the map has followed it `idle` frames (`followed`). The title's
+/// own CPU reads are not seen by the map, so this is a guess that
+/// `crate::ramtrim` checks afterwards by what comes back into memory.
+pub(crate) fn idle_page(page: &PageSample, frame: u32, idle: u32, followed: u32) -> bool {
+    if page.declared == 0 || idle == 0 {
+        return false;
+    }
+    if !page.touched() {
+        return followed >= idle;
+    }
+    (0..4).all(|k| page.count[k] == 0 || frame.wrapping_sub(page.last[k]) >= idle)
+}
+
+/// For `crate::ramtrim`: from page `from` (an index, 0 at the first covered
+/// address) on, the runs of title memory whose 64 KiB pages are idle
+/// ([`idle_page`]) as of frame `frame`, as (address, bytes), at most `most`
+/// pages in all; and the page to go on from next time (0: the end was
+/// reached). Only the 4 MiB stretches something was noted in are looked at.
+/// Nothing when the map is off.
+pub(crate) fn idle_runs(from: usize, frame: u64, idle: u32, most: usize) -> (Vec<(u64, u64)>, usize) {
+    let Some(table) = table() else { return (Vec::new(), 0) };
+    let start = table.start.load(Relaxed);
+    if table.reported.load(Relaxed) == u64::MAX {
+        return (Vec::new(), 0);
+    }
+    let followed = u32::try_from(frame.saturating_sub(start)).unwrap_or(u32::MAX);
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut taken = 0usize;
+    let mut stretch = from >> STRETCH_SHIFT;
+    while stretch < table.used.len() {
+        if table.used[stretch].load(Relaxed) != 0 {
+            for index in (stretch << STRETCH_SHIFT).max(from)..(stretch + 1) << STRETCH_SHIFT {
+                if !idle_page(&table.sample(index, false), frame as u32, idle, followed) {
+                    continue;
+                }
+                let at = (index as u64) << SHIFT;
+                match runs.last_mut() {
+                    Some((a, len)) if *a + *len == at => *len += 1 << SHIFT,
+                    _ => runs.push((at, 1 << SHIFT)),
+                }
+                taken += 1;
+                if taken >= most {
+                    return (runs, index + 1);
+                }
+            }
+        }
+        stretch += 1;
+    }
+    (runs, 0)
+}
+
 /// A page's figures at one moment.
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct PageSample {
@@ -616,6 +671,24 @@ mod tests {
 
     fn page(declared: u16, count: [u32; 4], window: [u32; 4], last: [u32; 4]) -> PageSample {
         PageSample { declared, last, count, window, ..Default::default() }
+    }
+
+    #[test]
+    fn idle_pages_for_the_ram_trim() {
+        let p = |declared: u16, count: [u32; 4], last: [u32; 4]| PageSample { declared, count, last, ..Default::default() };
+        // Undeclared memory is never taken, nor anything with no idle span asked.
+        assert!(!super::idle_page(&p(0, [0; 4], [0; 4]), 5000, 600, 5000));
+        assert!(!super::idle_page(&p(TEXTURE, [0; 4], [0; 4]), 5000, 0, 5000));
+        // Declared and never noted: idle once followed long enough.
+        assert!(super::idle_page(&p(TEXTURE, [0; 4], [0; 4]), 5000, 600, 600));
+        assert!(!super::idle_page(&p(TEXTURE, [0; 4], [0; 4]), 5000, 600, 599));
+        // Noted: every kind's last frame must be `idle` back.
+        assert!(super::idle_page(&p(BUFFER, [3, 1, 0, 0], [4000, 4400, 0, 0]), 5000, 600, 5000));
+        assert!(!super::idle_page(&p(BUFFER, [3, 1, 0, 0], [4000, 4401, 0, 0]), 5000, 600, 5000));
+        // A kind never noted does not count by its zero frame.
+        assert!(super::idle_page(&p(BUFFER, [0, 1, 0, 0], [0, 100, 0, 0]), 5000, 600, 5000));
+        // The frame counter's low half wraps.
+        assert!(!super::idle_page(&p(BUFFER, [1, 0, 0, 0], [u32::MAX - 5, 0, 0, 0]), 10, 600, 5000));
     }
 
     #[test]

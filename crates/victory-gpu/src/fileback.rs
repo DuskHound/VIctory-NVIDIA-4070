@@ -46,6 +46,12 @@ impl MappedStorage {
         Ok(Self { at, _file: file })
     }
 
+    /// The view's first byte, for working-set questions only
+    /// (`crate::ramtrim`): nothing is read or written through it.
+    pub(crate) fn address(&self) -> usize {
+        self.at.Value as usize
+    }
+
     /// The caller must restrict concurrent writes to disjoint ranges and
     /// keep this storage alive while using the returned pointer.
     pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {

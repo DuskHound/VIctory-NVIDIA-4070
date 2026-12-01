@@ -1599,6 +1599,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 /// from 15 GB to 2 GB at once and the game ran at half speed for minutes
 /// while it read its memory back from disk. Other programs are paged out
 /// instead. Too large a number for the PC, and Windows refuses it (logged).
+/// Not with `VICTORY_RAM_TRIM` (`whole` or `soft`): a hard minimum would
+/// stop its hand-backs at that size (issue 4687).
 fn keep_ram() {
     let Some(gb) = std::env::var("VICTORY_KEEP_RAM_GB")
         .ok()
@@ -1607,6 +1609,10 @@ fn keep_ram() {
     else {
         return;
     };
+    if std::env::var("VICTORY_RAM_TRIM").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "whole" | "soft")) {
+        println!("Memory: VICTORY_KEEP_RAM_GB={gb} left off, VICTORY_RAM_TRIM hands memory back instead.");
+        return;
+    }
     unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
         fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
