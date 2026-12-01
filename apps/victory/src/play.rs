@@ -74,6 +74,17 @@ const SETTINGS: &[(&str, &str)] = &[
     // run, not the neutral stand-in (discussion #4669, PR #4602); cam-city60: stand-in shown
     // 77,554 times a minute at the old default, 0 at 2, same fps
     ("VICTORY_KEEP_SHOWN", "2"),
+    // Windows (views of title memory outside buffers) are held page by page: only 64 KiB pages
+    // that hold something take memory, and the CPU writes them in place. Downtown fly-through,
+    // RTX 5070, 2026-12-01: commit 29.4-29.6 GB against 33.3 GB, same fps and card time.
+    ("VICTORY_PAGE_BUFFERS", "3"),
+    // The card-side hashes of copies share one buffer instead of 64 KiB each (196 MB -> 4 MB).
+    ("VICTORY_PACK_SMALL", "1"),
+    // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
+    // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
+    // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
+    ("VICTORY_SUBMIT_SPLIT", "2"),
+    ("VICTORY_OFF_LINE", "1"),
     ("VICTORY_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
