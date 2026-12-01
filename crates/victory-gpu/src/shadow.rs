@@ -7204,6 +7204,12 @@ impl Shadow {
         // SAFETY: `off + n` lies inside the copy's allocation (`data`, `len`
         // bytes); `copy_lock` keeps a landing out while the bytes go in.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(off), n) };
+        self.stamp_gpu_owned_locked(address, n);
+    }
+
+    /// Notes the pages of `[address, address + n)` as copied after the
+    /// latest asking; `copy_lock` held.
+    fn stamp_gpu_owned_locked(&self, address: usize, n: usize) {
         let base = self.start as usize / PAGE;
         let now = crate::watch::latest_asking();
         let first = address / PAGE;
@@ -7214,6 +7220,61 @@ impl Shadow {
             }
         }
         self.changed(address, address + n);
+    }
+
+    /// `VICTORY_LAZY_BACK` (`crate::gpu_owned::lazy_back`): the bytes of
+    /// `address`'s 64 KiB block came back from the card. They are merged as
+    /// a landing merges them ([`crate::safecopy::merge`]): each byte the
+    /// card holds that differs from the copy's CPU side (what was sent up)
+    /// goes into title memory and the CPU side; every other byte of title
+    /// memory stays, a title write since the send among them. The title's
+    /// pages must be writable. False (nothing done) if the merge cannot be
+    /// made here: the caller then copies the bytes as they are.
+    pub(crate) fn merge_from_gpu_owned(&self, address: usize, bytes: &[u8]) -> bool {
+        if self.card.is_none() || self.place.is_some() || !crate::safecopy::on() {
+            return false;
+        }
+        let Some(off) = self.offset_in(address as u64) else {
+            return false;
+        };
+        let off = off as usize;
+        let n = bytes.len().min((self.len as usize).saturating_sub(off));
+        if n == 0 {
+            return false;
+        }
+        // The merge's stretches lie in one page of 4 KiB each (not the
+        // guards' `PAGE`).
+        const SMALL: usize = 4096;
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut at = 0;
+        while at < n {
+            let step = (SMALL - (address + at) % SMALL).min(n - at);
+            // SAFETY: `bytes` and the copy's CPU side (`data + off`, inside
+            // its `len` bytes) are ours, `copy_lock` keeps a landing out of
+            // the latter; the stretch lies in one page of title memory, its
+            // protection given back by the caller.
+            unsafe { crate::safecopy::merge((address + at) as *mut u8, bytes.as_ptr().add(at), self.data.add(off + at), step, true) };
+            at += step;
+        }
+        true
+    }
+
+    /// After [`Shadow::merge_from_gpu_owned`] and the write-watch's note:
+    /// the pages of the block are noted as copied, as
+    /// [`Shadow::sync_from_gpu_owned`] notes them.
+    pub(crate) fn stamp_from_gpu_owned(&self, address: usize, len: usize) {
+        if self.card.is_none() || self.place.is_some() {
+            return;
+        }
+        let Some(off) = self.offset_in(address as u64) else {
+            return;
+        };
+        let n = len.min((self.len as usize).saturating_sub(off as usize));
+        if n == 0 {
+            return;
+        }
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stamp_gpu_owned_locked(address, n);
     }
 
     /// Shaders of `list` may write `[address, address + len)` of the copy
