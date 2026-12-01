@@ -258,6 +258,9 @@ mod upload;
 mod facewatch;
 #[cfg(windows)]
 mod watch;
+mod askcost;
+#[cfg(windows)]
+mod askline;
 #[cfg(windows)]
 mod texback;
 #[cfg(windows)]

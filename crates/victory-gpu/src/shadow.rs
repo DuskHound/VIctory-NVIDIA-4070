@@ -6261,7 +6261,7 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     struct RecordEpochOnDrop(usize, usize);
     impl Drop for RecordEpochOnDrop {
         fn drop(&mut self) {
-            if crate::host::watch_pipe::on() {
+            if crate::watch::epochs_on() {
                 crate::watch::record_write_epoch(self.0, self.1);
             }
         }

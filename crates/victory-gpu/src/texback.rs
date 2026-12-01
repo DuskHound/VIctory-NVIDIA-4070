@@ -670,6 +670,11 @@ pub(crate) fn land(back: &Back) {
         }
         true
     });
+    // (Written through the title's addresses: the write watch sees it at the
+    // next asking; an asking made ahead in the line asks it again.)
+    if crate::watch::epochs_on() {
+        crate::watch::record_write_epoch(at, size);
+    }
     if !landed {
         return;
     }

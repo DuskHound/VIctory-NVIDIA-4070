@@ -588,6 +588,13 @@ pub(crate) fn no_drain_here() {
     behind::no_drain_here();
 }
 
+/// The submissions waiting in the line that may be asked for ahead
+/// ([`crate::askline`]), numbered `after` or later, `most` at most.
+#[cfg(windows)]
+pub(crate) fn waiting_ranges(after: u64, most: usize) -> Vec<(u64, Vec<(usize, usize)>)> {
+    behind::waiting_ranges(after, most)
+}
+
 /// Submissions the title made that the host has not begun ([`behind`]).
 #[cfg(windows)]
 pub(crate) fn queued() -> u64 {

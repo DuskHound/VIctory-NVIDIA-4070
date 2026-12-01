@@ -307,6 +307,13 @@ static WRITE_LOG: Mutex<WriteLog> = Mutex::new(WriteLog {
     entries: std::collections::VecDeque::new(),
 });
 
+/// Whether our writes into title memory are logged with write epochs
+/// ([`record_write_epoch`]): for `VICTORY_SUBMIT_PIPE`, and for the askings
+/// made ahead in the line (`VICTORY_ASK_LINE`, [`crate::askline`]).
+pub(crate) fn epochs_on() -> bool {
+    crate::host::watch_pipe::on() || crate::askline::on()
+}
+
 /// Advances and returns the global `SeqCst` write epoch without recording a
 /// specific range (causing [`writes_since_epoch`] for earlier epochs to fail
 /// closed to `None`).
@@ -988,8 +995,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     if keep_refusals() && refusals(|r| r.contains(&(first, last))) {
+        crate::askline::kernel((last - first) as u64, None, 0);
         return None;
     }
+    let metering = std::time::Instant::now();
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -1033,6 +1042,11 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(10, u64::from(failed));
             tally(11, started.elapsed().as_nanos() as u64);
         }
+        crate::askline::kernel(
+            (last - first) as u64,
+            (!failed).then_some(count as u64),
+            metering.elapsed().as_nanos() as u64,
+        );
         if failed {
             if keep_refusals() {
                 near_bits(first * PAGE, last * PAGE, |word, bit| {
@@ -1185,7 +1199,7 @@ fn res_invalidate(at: usize, len: usize) {
 
 /// What `VirtualQuery` and a non-destructive `GetWriteWatch(0, ...)` say of
 /// `page`: the span, and whether it may be cached.
-fn res_probe_page(page: usize) -> (usize, ResSpan, bool) {
+fn res_probe_page(page: usize, want: usize) -> (usize, ResSpan, bool) {
     use windows_sys::Win32::System::Memory::{
         GetWriteWatch, MEMORY_BASIC_INFORMATION, MEM_FREE, MEM_PRIVATE, VirtualQuery,
     };
@@ -1226,6 +1240,19 @@ fn res_probe_page(page: usize) -> (usize, ResSpan, bool) {
     };
     let alloc_base = info.AllocationBase as usize;
     if watchable {
+        if res_bounded() {
+            // Only as far as the piece asked about reaches: the regions of a
+            // reservation of gigabytes are many where blocks are guarded.
+            let end = allocation_end_upto(alloc_base, page * PAGE, want.saturating_mul(PAGE)) / PAGE;
+            if alloc_base.is_multiple_of(PAGE) && page < end {
+                return (page, ResSpan { end, watchable: true, res_id: alloc_base / PAGE }, true);
+            }
+            return (
+                reg_base / PAGE,
+                ResSpan { end: (reg_end / PAGE).max(page + 1), watchable: true, res_id: alloc_base / PAGE },
+                false,
+            );
+        }
         let alloc_end = allocation_end(alloc_base, page * PAGE);
         if alloc_base.is_multiple_of(PAGE) && alloc_end > alloc_base {
             let start = alloc_base / PAGE;
@@ -1265,7 +1292,13 @@ fn res_clip_pieces(pieces: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
                 Some((_, span)) => span,
                 None => {
                     let res_gen = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
-                    let probed = res_probe_page(cur);
+                    let probing = std::time::Instant::now();
+                    PROBE_QUERIES.with(|q| q.set(0));
+                    let probed = res_probe_page(cur, last);
+                    crate::askline::probe(
+                        2 + PROBE_QUERIES.with(std::cell::Cell::get),
+                        probing.elapsed().as_nanos() as u64,
+                    );
                     if probed.2 {
                         let mut cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
                         // Re-checked under the lock: an invalidation between the
@@ -1626,7 +1659,18 @@ pub(crate) fn ask_once_direct(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
-    ask_once_end();
+    let _metered = crate::askline::Metered::new(1);
+    let began = std::time::Instant::now();
+    ask_once_body(ranges);
+    use crate::askline::{ONCE_CALLS, ONCE_NS, STATS};
+    STATS[ONCE_CALLS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    STATS[ONCE_NS].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The pieces (64 KiB pages, sorted) of a submission's `ranges` the kernel
+/// is asked about: write-watched (or not known otherwise), not known by
+/// their bits, not memory of ours.
+fn once_pieces(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     crate::heap_hooks::tell_watch();
     let owned_ranges = owned_snapshot();
     let mut pieces: Vec<(usize, usize)> = ranges
@@ -1635,35 +1679,94 @@ pub(crate) fn ask_once_direct(ranges: &[(usize, usize)]) {
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .filter(|&(first, last)| !owned_in(&owned_ranges, first, last))
         .collect();
-    if pieces.is_empty() {
-        return;
-    }
     pieces.sort_unstable();
     pieces.dedup();
-    let held;
-    let (ahead, written) = if ask_by_res() {
-        let mut tagged = res_clip_pieces(&pieces);
+    pieces
+}
+
+/// The askings of `pieces` (sorted): the page ranges asked (merged), the
+/// pages found written, and the hold on the ranges, to be dropped once the
+/// pages are in the journal. `None` if nothing of them is write-watched.
+fn ask_pieces(
+    pieces: &[(usize, usize)],
+) -> Option<(Vec<(usize, usize)>, Vec<(usize, u16)>, Result<Askings, Asking>)> {
+    let gap = crate::askcost::gap(once_gap());
+    crate::askline::add(crate::askline::PIECES, pieces.len() as u64);
+    if ask_by_res() {
+        let mut tagged = res_clip_pieces(pieces);
         if tagged.is_empty() {
-            return;
+            return None;
         }
         tagged.sort_unstable();
         tagged.dedup();
-        let runs = res_runs(&tagged, once_gap());
-        held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+        let runs = res_runs(&tagged, gap);
+        crate::askline::add(crate::askline::RUNS, runs.len() as u64);
+        let holding = std::time::Instant::now();
+        let held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+        crate::askline::add(crate::askline::HOLD_NS, holding.elapsed().as_nanos() as u64);
         let (asked, written) = ask_by_res_runs(&tagged, &runs, ask_run_all);
-        (merged(asked), written)
+        Some((merged(asked), written, held))
     } else {
-        let runs = ahead_runs(&pieces, once_gap());
-        held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+        let runs = ahead_runs(pieces, gap);
+        crate::askline::add(crate::askline::RUNS, runs.len() as u64);
+        let holding = std::time::Instant::now();
+        let held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+        crate::askline::add(crate::askline::HOLD_NS, holding.elapsed().as_nanos() as u64);
         let (mut asked, mut written) = (Vec::new(), Vec::new());
         for &(i, k, ..) in &runs {
             ask_run_all(&pieces[i..k], &mut asked, &mut written);
         }
-        (merged(asked), written)
+        Some((merged(asked), written, held))
+    }
+}
+
+fn ask_once_body(ranges: &[(usize, usize)]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ask_once_end();
+    let mut pieces = once_pieces(ranges);
+    if pieces.is_empty() {
+        return;
+    }
+    // What an asking made ahead in the line holds ([`crate::askline`]): not
+    // asked again, but for what our writes since touch.
+    let mut held_ahead: Vec<(usize, usize)> = Vec::new();
+    if crate::askline::on() {
+        if crate::askline::fresh_now() {
+            crate::askline::STATS[crate::askline::FRESH_ASKS].fetch_add(1, Relaxed);
+        } else if let Some((covered, rewritten)) = crate::askline::covered_now(writes_since_epoch) {
+            let (ask, held) = crate::askline::split_covered(&pieces, &covered, &rewritten);
+            let reasked = crate::askline::inside_count(&ask, &covered);
+            crate::askline::STATS[crate::askline::HELD].fetch_add(held.len() as u64, Relaxed);
+            crate::askline::STATS[crate::askline::REASKED].fetch_add(reasked as u64, Relaxed);
+            if !held.is_empty() {
+                crate::askline::STATS[crate::askline::USED].fetch_add(1, Relaxed);
+            }
+            pieces = ask;
+            held_ahead = held;
+        }
+    }
+    let (ahead, written, held) = match (pieces.is_empty(), held_ahead.is_empty()) {
+        (true, true) => return,
+        (true, false) => (Vec::new(), Vec::new(), None),
+        (false, _) => match ask_pieces(&pieces) {
+            Some((ahead, written, held)) => (ahead, written, Some(held)),
+            None if held_ahead.is_empty() => return,
+            None => (Vec::new(), Vec::new(), None),
+        },
+    };
+    let ahead = if held_ahead.is_empty() {
+        ahead
+    } else {
+        let mut all = ahead;
+        all.extend(held_ahead);
+        merged(all)
     };
     note_hot(&written);
     map_title_writes(&written);
     let mut j = journal_mut();
+    // (A number of its own, drawn now: what an asking made ahead found is in
+    // the journal under an older one, and what the title wrote after it is
+    // found by the next asking, under a newer one.)
     let now = next_asking();
     j.ahead_asked = now;
     for (page, parts) in written {
@@ -1674,6 +1777,35 @@ pub(crate) fn ask_once_direct(ranges: &[(usize, usize)]) {
     j.ahead = ahead;
     bump_ahead_gen();
     drop(held);
+}
+
+/// An asking made ahead for submissions waiting in the line
+/// ([`crate::askline`]): asks about `ranges` as [`ask_once`] would, notes
+/// what it found written in the journal, and leaves the asking that stands
+/// (the submission being prepared's) as it is. The page ranges it asked
+/// (merged), and the write epoch read before it asked: our writes logged
+/// after it are asked again by the submission.
+pub(crate) fn pre_ask(ranges: &[(usize, usize)]) -> Option<(Vec<(usize, usize)>, u64)> {
+    let _metered = crate::askline::Metered::new(2);
+    // (Before the kernel is asked: a write logged after this is asked again;
+    // one logged before it was done before the asking, which found it.)
+    let epoch = current_write_epoch();
+    let pieces = once_pieces(ranges);
+    if pieces.is_empty() {
+        return None;
+    }
+    let (asked, written, held) = ask_pieces(&pieces)?;
+    note_hot(&written);
+    map_title_writes(&written);
+    {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for (page, parts) in written {
+            j.note(page, parts, now);
+        }
+    }
+    drop(held);
+    (!asked.is_empty()).then_some((asked, epoch))
 }
 
 /// Incrementally asks `uncovered` and re-asks `reask` (carving overlapping
@@ -1986,7 +2118,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    if crate::host::watch_pipe::on() {
+    if epochs_on() {
         record_write_epoch(at, len);
     }
     if !is_kept() {
@@ -3230,7 +3362,7 @@ fn placeholders_freed(at: usize, len: usize) {
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     res_invalidate(at, len);
-    if crate::host::watch_pipe::on() && len != 0 {
+    if epochs_on() && len != 0 {
         record_write_epoch(at, len);
     }
     refusals_given(at, len);
@@ -3769,7 +3901,7 @@ pub(crate) fn landed_direct(spans: &[(usize, usize)]) {
     if spans.is_empty() {
         return;
     }
-    if crate::host::watch_pipe::on() {
+    if epochs_on() {
         record_write_epoch_spans(spans);
     }
     let frame = crate::frame::current();
@@ -3806,7 +3938,7 @@ pub(crate) fn landed_direct(spans: &[(usize, usize)]) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
-    if crate::host::watch_pipe::on() {
+    if epochs_on() {
         record_write_epoch_spans(spans);
     }
     let mut before = Vec::with_capacity(spans.len());
@@ -4401,7 +4533,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
-    if crate::host::watch_pipe::on() {
+    if epochs_on() {
         record_write_epoch(at, len);
     }
     // The length is the title's (`fread`'s size times count, saturated).
@@ -4432,7 +4564,7 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
     if len == 0 {
         return;
     }
-    if crate::host::watch_pipe::on() {
+    if epochs_on() {
         record_write_epoch(at, len);
     }
     if !light() {
@@ -4501,7 +4633,7 @@ impl Drop for KernelWrite {
             g.kernel.swap_remove(i);
         }
         drop(g);
-        if crate::host::watch_pipe::on() {
+        if epochs_on() {
             record_write_epoch(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
         }
     }
@@ -4558,7 +4690,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
-    if crate::host::watch_pipe::on() {
+    if epochs_on() {
         record_write_epoch(at, len);
     }
     let mode = page_writes();
@@ -4950,7 +5082,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // The bytes at the address change: the card's are not the title's now.
     crate::gpu_owned::ensure_cpu_accessible(at, len);
     res_invalidate(at, len);
-    if crate::host::watch_pipe::on() && len != 0 {
+    if epochs_on() && len != 0 {
         record_write_epoch(at, len);
     }
     crate::texback::remapped(at, len);
@@ -4978,7 +5110,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     // and its protection is not ours to change again.
     crate::gpu_owned::drop_range(at, len);
     res_invalidate(at, len);
-    if crate::host::watch_pipe::on() && len != 0 {
+    if epochs_on() && len != 0 {
         record_write_epoch(at, len);
     }
     crate::texback::remapped(at, len);
@@ -5014,7 +5146,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         crate::gpu_owned::drop_range(at, freed);
     }
     res_invalidate(at, len);
-    if crate::host::watch_pipe::on() {
+    if epochs_on() {
         if len != 0 {
             record_write_epoch(at, len);
         } else {
@@ -5083,8 +5215,31 @@ pub fn title_memory_freed(at: usize, len: usize) {
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
 fn allocation_end(at: usize, inside: usize) -> usize {
+    allocation_end_upto(at, inside, usize::MAX)
+}
+
+thread_local! {
+    /// Region queries of [`allocation_end_upto`] on this thread, for the
+    /// asking's counter line.
+    static PROBE_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a reservation probe walks the allocation's regions only as far as
+/// the piece it is made for (`VICTORY_RES_BOUNDED=1`; off by default: to the
+/// allocation's end, as before). The span cached is then the part walked,
+/// which is all of the same allocation: the runs are cut where the
+/// allocation changes, as before (by its base, `ResSpan::res_id`).
+pub(crate) fn res_bounded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RES_BOUNDED").is_some_and(|v| v == "1"))
+}
+
+/// [`allocation_end`], the walk stopped once it reaches `upto` (bytes): the
+/// end of the last region walked, all of them of the allocation at `at`.
+fn allocation_end_upto(at: usize, inside: usize, upto: usize) -> usize {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let ask = |address: usize| {
+        PROBE_QUERIES.with(|q| q.set(q.get() + 1));
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -5096,6 +5251,9 @@ fn allocation_end(at: usize, inside: usize) -> usize {
     let mut next = ask(inside.max(at));
     while let Some(to) = next {
         end = to;
+        if end >= upto {
+            break;
+        }
         next = ask(to);
     }
     end

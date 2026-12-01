@@ -10676,7 +10676,9 @@ impl Host {
                 if watch_pipe::epoch_on() {
                     watch_pipe::bump_settle_gen();
                 }
+                crate::askline::fresh(true);
                 crate::watch::ask_once(ranges);
+                crate::askline::fresh(false);
                 stale = stale_under_flights(runs);
                 if stale.is_empty() {
                     return;
@@ -10686,7 +10688,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         blame_stale(&stale);
         self.settle(submitted, WHY_STALE);
+        crate::askline::fresh(true);
         crate::watch::ask_once(ranges);
+        crate::askline::fresh(false);
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -10988,7 +10992,13 @@ impl Host {
                             ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    None => crate::watch::ask_once(&batch.ranges),
+                    None => {
+                        // (Rule 5 of `crate::askline`: what flights landed
+                        // is asked here, whole.)
+                        crate::askline::fresh(waited_for_flights || settled_for_sweep);
+                        crate::watch::ask_once(&batch.ranges);
+                        crate::askline::fresh(false);
+                    }
                 }
             }
             split.part(0);
@@ -14034,6 +14044,68 @@ impl HostList {
     }
 }
 
+/// For an asking made ahead in the line ([`crate::askline`]): the spans the
+/// submission's own asking would ask about for `list` (per copy, from its
+/// first refreshed byte to its last, of the copies asked about ahead, as
+/// [`Batch::copy_spans`] makes them), added to `out`. `false` if the list's
+/// steps are held by another thread now.
+pub(crate) fn refresh_spans(list: &HostList, out: &mut Vec<(usize, usize)>) -> bool {
+    let Ok(deferred) = list.deferred.try_lock() else {
+        return false;
+    };
+    let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+    for step in &deferred.copies {
+        let Step::Refresh(shadow, address, len) = step else {
+            continue;
+        };
+        if !shadow.asked_ahead() {
+            continue;
+        }
+        let (from, to) = (*address, *address + *len);
+        let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((from, to));
+        *span = (span.0.min(from), span.1.max(to));
+    }
+    out.extend(spans.into_values());
+    true
+}
+
+/// Whether a refresh is looked at as it is put among a submission's pending
+/// ones, and left out if the journal says it copies nothing
+/// (`VICTORY_REFRESH_ADD_SIFT=1`; off by default: it waits for the flush,
+/// which looks at it there, among thousands).
+///
+/// Why it is the same answer as at the flush: with the light refreshes on
+/// and the submission's one asking standing ([`crate::watch::is_kept`]),
+/// what says a page was written after a copy took it is the journal, and
+/// between this step and the flush only notes come into it. Of those, the
+/// ones a refresh must see are our own steps' writes into title memory, and
+/// before each of those the pending refreshes that read that memory are
+/// done ([`Batch::title_wrote`]): a refresh put among them before the write
+/// would have been done, and found nothing, before the write as well; one
+/// put after it is looked at here after the write's note. Any other note
+/// is of a write made after the submission's asking (the title's, for a
+/// later submission, or one an asking of another thread found), which the
+/// flush may or may not see today, by when it runs: the next submission's
+/// refresh copies it in either case. A copy that shaders write (pending
+/// writes) or that is not light is never left out (`nothing_new_with`
+/// answers no).
+pub(crate) fn add_sift_on() -> bool {
+    add_sift()
+}
+
+fn add_sift() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_REFRESH_ADD_SIFT").is_some_and(|v| v == "1")
+            && crate::watch::light()
+            && !crate::shadow::new_batch();
+        if on {
+            tracing::info!("refreshes known to copy nothing left out as they are put among the pending (VICTORY_REFRESH_ADD_SIFT=1)");
+        }
+        on
+    })
+}
+
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -14216,6 +14288,7 @@ impl Split {
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
+    crate::askline::line(frames);
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     // (Says nothing unless `VICTORY_BACKING_STATS=1`.)
     #[cfg(feature = "diagnostics")]
@@ -14948,6 +15021,22 @@ impl Batch {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
+        }
+        // `VICTORY_REFRESH_ADD_SIFT=1`: a refresh the journal already says
+        // copies nothing is not even put among the pending ones.
+        if add_sift() && !self.index.contains_key(&key) && crate::watch::is_kept() {
+            let started = std::time::Instant::now();
+            self.ensure_ahead_snap();
+            let clean = shadow.nothing_new_with(&self.ahead_snap, address, len);
+            use crate::askline::{ADD_CHECKED, ADD_NS, ADD_SKIPPED, STATS};
+            STATS[ADD_CHECKED].fetch_add(1, Ordering::Relaxed);
+            STATS[ADD_NS].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if clean {
+                STATS[ADD_SKIPPED].fetch_add(1, Ordering::Relaxed);
+                FLUSHES[1].fetch_add(1, Ordering::Relaxed);
+                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
         }
         match self.index.get(&key) {
             Some(&at) => {
