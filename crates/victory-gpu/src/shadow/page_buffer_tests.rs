@@ -73,6 +73,7 @@ fn a_copy_held_page_by_page_is_title_memory_on_the_card() {
         system: true,
         paged: Some(paged.clone()),
         seen: None,
+        onepass: Default::default(),
     });
     let shadow = Arc::new(shadow);
     super::carded(&shadow);
