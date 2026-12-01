@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::slots::DynamicSlots;
+use super::noneutral;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
@@ -530,8 +531,16 @@ pub(crate) fn neutral_all_kinds() -> bool {
 
 /// The gray (0x80 in every channel) stand-in texture of `kind`, made once.
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
-    static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
-    TEXTURES[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
+    NEUTRALS[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
+}
+
+static NEUTRALS: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
+
+/// Whether `raw` is one of the gray stand-ins made so far ([`neutral_of`]).
+fn is_neutral(raw: usize) -> bool {
+    NEUTRALS
+        .iter()
+        .any(|n| n.get().and_then(Option::as_ref).is_some_and(|t| windows::core::Interface::as_raw(t) as usize == raw))
 }
 
 /// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
@@ -4495,22 +4504,122 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
-            if shown == 0 || !kept {
+            let kept = old.as_ref().is_some_and(|old| kept_meanwhile(old, &view));
+            let before = before_of(shown, old.as_ref(), &view, kept);
+            if shown == 0 || !kept || replaces_kept(before) {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
-                self.quick_is(index, 0);
-                self.made.set(index, 0);
-                let kept = neutral_for(&view, self.at(index));
-                self.put(index);
-                self.clear_twin(index);
-                LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
-                self.keep(index, kept);
+                if let Some(neutral) = self.stand_in_title(noneutral::Site::ShowAfter, index, shown, &view, before) {
+                    LATE[3].fetch_add(u64::from(neutral), Relaxed);
+                }
+            } else {
+                noneutral::count(noneutral::Site::ShowAfter, noneutral::Way::Kept, None, false);
             }
             stale
         };
         self.unmake_stale(index, stale);
         true
+    }
+
+    /// What title slot `index`, written with `view` while it shows what
+    /// `before` says, shows until the view is made, where the neutral
+    /// texture was shown ([`noneutral`], `VICTORY_NO_NEUTRAL`; off: the
+    /// neutral texture, as before). Under the slot's lock. `None`: left as
+    /// it is ((c), kept, still made from what it showed); else written and
+    /// made from nothing, `true` if with the neutral texture.
+    fn stand_in_title(
+        &self,
+        site: noneutral::Site,
+        index: u32,
+        shown: u64,
+        view: &View,
+        before: noneutral::Before,
+    ) -> Option<bool> {
+        use noneutral::Way;
+        let mode = noneutral::mode();
+        let mut tiny = None;
+        let way = if mode == 0 {
+            Way::Neutral
+        } else {
+            noneutral::decide(mode, noneutral::Facts { ready: false, upload: false, before }, || {
+                tiny = noneutral::tiny_view(view, self.at(index)).ok();
+                tiny.is_some()
+            })
+        };
+        noneutral::count(site, way, Some(index), false);
+        if way == Way::Neutral {
+            noneutral::showed(self.showed(index, shown, before));
+        }
+        if way == Way::Kept {
+            return None;
+        }
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        let kept = match tiny {
+            Some(tiny) => Some(tiny),
+            None => neutral_for(view, self.at(index)),
+        };
+        let neutral = way == Way::Neutral && kept.is_some();
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, kept);
+        Some(neutral)
+    }
+
+    /// What title slot `index` shows now (made from the record `shown`), for
+    /// one given the neutral texture ([`noneutral::Showed`]). Under the
+    /// slot's lock.
+    fn showed(&self, index: u32, shown: u64, before: noneutral::Before) -> noneutral::Showed {
+        use noneutral::Showed;
+        if shown != 0 {
+            return match before {
+                noneutral::Before::Nothing => Showed::OtherDimension,
+                _ => Showed::OtherTexture,
+            };
+        }
+        let Some(raw) = self.raw_in(index) else {
+            return Showed::Nothing;
+        };
+        if is_neutral(raw) { Showed::Neutral } else { Showed::Unmade }
+    }
+
+    /// A draw's table slot `index` (a dynamic one) whose view of a texture
+    /// [`HostHeap::make_at`] could not make, after the draw's texture work
+    /// (`read`: the draw declares the entry). With `VICTORY_NO_NEUTRAL`:
+    /// made now ((a): that work recorded the upload in the draw's list,
+    /// ahead of it), else the tiny copy ((b)); else, and while off, it
+    /// stays on the neutral texture, counted.
+    pub(crate) fn table_slot_unmade(&self, index: u32, view: &View, read: bool) {
+        use noneutral::{Site, Way};
+        if !noneutral::on() {
+            noneutral::count(Site::Table, Way::Neutral, None, read);
+            return;
+        }
+        let kept = if read {
+            let began = std::time::Instant::now();
+            let kept = make_twinned(view, self.at(index), self.twin(index));
+            noneutral::COUNTS.upload_ns.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            kept
+        } else {
+            None
+        };
+        if let Some(kept) = kept {
+            self.put(index);
+            self.twin_made(index, twinned(view));
+            self.write_stride(index, view_stride_word(view));
+            self.keep(index, kept);
+            noneutral::count(Site::Table, Way::Upload, None, read);
+            return;
+        }
+        match noneutral::tiny_view(view, self.at(index)) {
+            Ok(tiny) => {
+                self.put(index);
+                self.twin_made(index, false);
+                self.keep(index, Some(tiny));
+                noneutral::count(Site::Table, Way::Tiny, None, read);
+            }
+            Err(_) => noneutral::count(Site::Table, Way::Neutral, None, read),
+        }
     }
 
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
@@ -4686,6 +4795,7 @@ impl HostHeap {
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        noneutral::tick();
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4982,6 +5092,8 @@ impl HostHeap {
                 None
             }
         };
+        // (Its texture let go: the title reads it no more.)
+        noneutral::LET_GO.fetch_add(u64::from(kept.is_some()), Ordering::Relaxed);
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
@@ -5007,6 +5119,8 @@ impl HostHeap {
                 None
             }
         };
+        // (Its texture let go: the title reads it no more.)
+        noneutral::LET_GO.fetch_add(u64::from(kept.is_some()), Ordering::Relaxed);
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
@@ -5641,17 +5755,24 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
-    pub(crate) fn make_at(&self, index: u32, view: &View) {
+    /// Whether it was made (a view of a texture that was not shows the
+    /// neutral texture: [`HostHeap::table_slot_unmade`]).
+    pub(crate) fn make_at(&self, index: u32, view: &View) -> bool {
         let kept = make_twinned(view, self.at(index), self.twin(index));
+        let made = kept.is_some();
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
         } else {
+            if is_texture_view(view) {
+                noneutral::count(noneutral::Site::Table, noneutral::Way::Ready, None, false);
+            }
             None
         };
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.keep(index, kept.flatten().or(stand_in));
+        made
     }
 
     /// Makes slot `index` (a dynamic one) the placed buffer view `view` over a
@@ -6324,6 +6445,16 @@ impl HostHeap {
                         rewritten3(kin, &view, waiting.is_some());
                     }
                     if kept {
+                        // (`VICTORY_NO_NEUTRAL=2`: the tiny copy of the
+                        // right texture rather than another.)
+                        if !self.sampler && is_texture_view(&view) {
+                            let before = noneutral::Before::Other { kept: true };
+                            if replaces_kept(before) {
+                                let _ = self.stand_in_title(noneutral::Site::Later, index, shown, &view, before);
+                            } else {
+                                noneutral::count(noneutral::Site::Later, noneutral::Way::Kept, None, false);
+                            }
+                        }
                         if !self.sampler && meanwhile(keep_shown(), kin_shown, is_texture_view(&view)).hurry {
                             self.hurry(false);
                         }
@@ -6352,16 +6483,14 @@ impl HostHeap {
                     return Some((view, already_tabled));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
-                if shown == 0 || !kept {
+                let kept = old.as_ref().is_some_and(|old| kept_meanwhile(old, &view));
+                let before = before_of(shown, old.as_ref(), &view, kept);
+                if shown == 0 || !kept || replaces_kept(before) {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
-                    self.quick_is(index, 0);
-                    self.made.set(index, 0);
-                    let kept = neutral_for(&view, self.at(index));
-                    self.put(index);
-                    self.clear_twin(index);
-                    self.keep(index, kept);
+                    let _ = self.stand_in_title(noneutral::Site::NewLater, index, shown, &view, before);
+                } else {
+                    noneutral::count(noneutral::Site::NewLater, noneutral::Way::Kept, None, false);
                 }
                 let late = Some(crate::frame::current());
                 let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
@@ -6387,6 +6516,33 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            // A texture's view not made (yet): what it shows meanwhile
+            // ([`noneutral`]; off: the neutral texture, as below).
+            if kept.is_none() && !self.sampler && is_texture_view(&view) {
+                let site = if later { noneutral::Site::Later } else { noneutral::Site::AtOnce };
+                let before = if noneutral::on() {
+                    // (Not made: asked again at the next look.)
+                    self.made.set(index, 0);
+                    let old = view_at(shown as u32, (shown >> 32) as u32);
+                    before_of(shown, old.as_ref(), &view, false)
+                } else {
+                    noneutral::Before::Nothing
+                };
+                let _ = self.stand_in_title(site, index, shown, &view, before);
+                // (Off, as before: one made at once counts as made from its
+                // record, the neutral texture and all.)
+                let made = if later || noneutral::on() { 0 } else { key };
+                self.made.set(index, made);
+                self.twin_made(index, false);
+                self.note_tlas_slot(index, None);
+                self.quick_is(index, made);
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some((view, already_tabled));
+            }
+            if kept.is_some() && !self.sampler && is_texture_view(&view) {
+                noneutral::count(noneutral::Site::AtOnce, noneutral::Way::Ready, None, false);
+            }
             let stand_in = if kept.is_none() && !self.sampler {
                 neutral_for(&view, self.at(index))
             } else {
@@ -7906,6 +8062,27 @@ fn keep_checked() -> bool {
 /// memories differed or were unreadable (shown neutral).
 static CHECKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// What a slot that shows the record `shown` (its view `old`) showed, for a
+/// slot written with `new` ([`noneutral::decide`]); `kept`: whether
+/// [`kept_meanwhile`] keeps it.
+fn before_of(shown: u64, old: Option<&View>, new: &View, kept: bool) -> noneutral::Before {
+    use noneutral::Before;
+    if shown == 0 {
+        return Before::Nothing;
+    }
+    match old.map(|old| kin(old, new)) {
+        Some(Kin::Same) => Before::Same,
+        Some(Kin::None) | None => Before::Nothing,
+        Some(_) => Before::Other { kept },
+    }
+}
+
+/// `VICTORY_NO_NEUTRAL=2`: a slot that would keep another texture shows the
+/// tiny copy of its own instead ([`noneutral`]).
+fn replaces_kept(before: noneutral::Before) -> bool {
+    noneutral::mode() == 2 && matches!(before, noneutral::Before::Other { .. })
+}
+
 /// Whether `old` stays in a slot rewritten with `new` until `new`'s upload
 /// runs ([`keep_shown`], [`keep_checked`]).
 fn kept_meanwhile(old: &View, new: &View) -> bool {
@@ -8985,6 +9162,32 @@ mod tests {
         for (kin, kept) in [(Kin::Same, [true; 3]), (Kin::Moved, [false, true, true]), (Kin::Sized, [false, true, true]), (Kin::Other, [false, false, true]), (Kin::None, [false; 3])] {
             assert_eq!([0, 1, 2].map(|keep| kin.kept(keep)), kept, "{kin:?}");
         }
+    }
+
+    /// `VICTORY_NO_NEUTRAL`: what a slot showed, as its decision takes it.
+    /// Only a texture of the view's dimension can stand for it; nothing made
+    /// from a record, another dimension and a buffer are nothing.
+    #[test]
+    fn what_a_slot_showed_for_the_no_neutral_decision() {
+        use noneutral::Before;
+        let texture = [3, 0, 0, 0, 512, 0, 256, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let view = |resource: [u32; 14], dimension: u32, address: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[10], desc[11]) = (98, dimension, address, 0xb);
+            View::Placed(false, resource, desc)
+        };
+        let new = view(texture, 4, 0x2000_0000);
+        let mut square = texture;
+        square[6] = 512;
+        let mut buffer = texture;
+        buffer[0] = 1;
+        assert_eq!(before_of(0, Some(&view(texture, 4, 0x1000_0000)), &new, true), Before::Nothing);
+        assert_eq!(before_of(7, None, &new, false), Before::Nothing);
+        assert_eq!(before_of(7, Some(&view(texture, 4, 0x2000_0000)), &new, true), Before::Same);
+        assert_eq!(before_of(7, Some(&view(texture, 4, 0x1000_0000)), &new, true), Before::Other { kept: true });
+        assert_eq!(before_of(7, Some(&view(square, 4, 0x1000_0000)), &new, false), Before::Other { kept: false });
+        assert_eq!(before_of(7, Some(&view(texture, 9, 0x1000_0000)), &new, false), Before::Nothing);
+        assert_eq!(before_of(7, Some(&view(buffer, 1, 0x1000_0000)), &new, false), Before::Nothing);
     }
 
     /// `VICTORY_KEEP_SHOWN=3`: kept as at 2, and every new texture but
