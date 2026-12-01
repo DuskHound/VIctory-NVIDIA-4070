@@ -47,7 +47,12 @@ const MOVE_MOST: u64 = 256 << 20;
 /// move the same copies back and forth.
 const BAND: u64 = 384 << 20;
 /// A copy moved is not moved back for this long.
-const PROTECT_MS: u64 = 10_000;
+const PROTECT_MS: u64 = 30_000;
+/// Bytes parked this recently count as on their way off the card: the card's
+/// use (DXGI's figure) falls only when a block empties, so without this every
+/// look parked the same excess again (run p2-park2: 60,106 copies, 5.2 GB,
+/// in 600 frames).
+const PENDING_MS: u64 = 15_000;
 /// Copies smaller than this are not moved for room: a move costs an upload.
 const LEAST: u64 = 64 << 10;
 /// Textures looked at under one hold of the table's lock.
@@ -88,6 +93,8 @@ struct State {
     next_ms: u64,
     /// Textures moved lately (either way), and when (ms).
     moved: HashMap<usize, u64>,
+    /// (ms, bytes) of the last looks' parking.
+    pending: VecDeque<(u64, u64)>,
 }
 
 static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Default::default);
@@ -112,11 +119,12 @@ pub(crate) fn start() {
 }
 
 /// What a look does with the card at `used`: bytes to park (over the
-/// `target`) and bytes it may promote (under the target less [`BAND`]),
-/// each at most [`MOVE_MOST`].
-fn plan(used: u64, target: u64) -> (u64, u64) {
-    let park = used.saturating_sub(target).min(MOVE_MOST);
-    let promote = target.saturating_sub(BAND).saturating_sub(used).min(MOVE_MOST);
+/// `target`, less `pending` parked lately and not off the card yet) and
+/// bytes it may promote (under the target less [`BAND`], nothing while
+/// parked bytes are pending), each at most [`MOVE_MOST`].
+fn plan(used: u64, target: u64, pending: u64) -> (u64, u64) {
+    let park = used.saturating_sub(target).saturating_sub(pending).min(MOVE_MOST);
+    let promote = if pending > 0 { 0 } else { target.saturating_sub(BAND).saturating_sub(used).min(MOVE_MOST) };
     (park, promote)
 }
 
@@ -155,12 +163,14 @@ fn tick() {
         st.ring.pop_front();
     }
     st.moved.retain(|_, &mut ms| now_ms < ms + PROTECT_MS);
+    st.pending.retain(|&(ms, _)| now_ms < ms + PENDING_MS);
     if now_ms < st.next_ms {
         return;
     }
     st.next_ms = now_ms + EVERY_MS;
     let Some([_, used, ..]) = host.video_memory() else { return };
-    let (park_need, promote_room) = plan(used, crate::pool::park_card_target());
+    let pending = st.pending.iter().map(|&(_, b)| b).sum();
+    let (park_need, promote_room) = plan(used, crate::pool::park_card_target(), pending);
     if park_need == 0 && promote_room == 0 {
         return;
     }
@@ -184,9 +194,12 @@ fn tick() {
         }
     };
     let mut moved = Vec::new();
+    let mut parked_bytes = 0;
     if park_need > 0 {
         let chosen = choose_park(found.iter().filter(|c| !c.parked).map(|c| (*c, use_of(c))).collect(), park_need);
-        moved.extend(move_copies(&chosen, true));
+        let done = move_copies(&chosen, true);
+        parked_bytes = chosen.iter().filter(|c| done.contains(&c.at)).map(|c| c.bytes).sum();
+        moved.extend(done);
     } else {
         // Used lately: a slot shown or marked since the recent cutoff, or a
         // list asked for the copy in the last second.
@@ -199,6 +212,9 @@ fn tick() {
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     for at in moved {
         st.moved.insert(at, now_ms);
+    }
+    if parked_bytes > 0 {
+        st.pending.push_back((now_ms, parked_bytes));
     }
 }
 
@@ -251,6 +267,8 @@ fn targets() -> HashSet<u64> {
 fn may_move(at: usize, r: &Resource, targets: &HashSet<u64>) -> Option<(usize, u64, bool)> {
     if !fills(&r.desc)
         || r.host.small.load(Relaxed) != 0
+        // A move not shown yet: its slots still show the old copy.
+        || r.host.moved.load(Relaxed)
         || crate::texture::host_wrote(at)
         || targets.contains(&(r.data() as u64))
     {
@@ -337,6 +355,8 @@ fn move_copies(chosen: &[Candidate], park: bool) -> Vec<usize> {
             continue;
         }
         r.host.park.store(park, Relaxed);
+        // Its slots show the old copy until the new one's upload has run.
+        r.host.moved.store(true, Relaxed);
         // As `grow_small`: under the lock the next use must not find the
         // old staging state; the next copy has the same levels.
         crate::texture::unstage(c.at as This);
@@ -375,13 +395,23 @@ mod tests {
     #[test]
     fn a_look_parks_over_the_target_and_promotes_under_it_less_the_band() {
         let target = 9600 * MIB;
-        assert_eq!(plan(9700 * MIB, target), (100 * MIB, 0));
-        assert_eq!(plan(12_000 * MIB, target), (MOVE_MOST, 0));
+        assert_eq!(plan(9700 * MIB, target, 0), (100 * MIB, 0));
+        assert_eq!(plan(12_000 * MIB, target, 0), (MOVE_MOST, 0));
         // Between the target less the band and the target: nothing moves.
-        assert_eq!(plan(target, target), (0, 0));
-        assert_eq!(plan(target - BAND, target), (0, 0));
-        assert_eq!(plan(target - BAND - 10 * MIB, target), (0, 10 * MIB));
-        assert_eq!(plan(1000 * MIB, target), (0, MOVE_MOST));
+        assert_eq!(plan(target, target, 0), (0, 0));
+        assert_eq!(plan(target - BAND, target, 0), (0, 0));
+        assert_eq!(plan(target - BAND - 10 * MIB, target, 0), (0, 10 * MIB));
+        assert_eq!(plan(1000 * MIB, target, 0), (0, MOVE_MOST));
+    }
+
+    #[test]
+    fn bytes_parked_lately_are_not_parked_again() {
+        let target = 9600 * MIB;
+        // The card's figure has not fallen yet: what is pending covers it.
+        assert_eq!(plan(9800 * MIB, target, 200 * MIB), (0, 0));
+        assert_eq!(plan(9800 * MIB, target, 150 * MIB), (50 * MIB, 0));
+        // Nothing comes back while parked bytes are pending.
+        assert_eq!(plan(1000 * MIB, target, MIB), (0, 0));
     }
 
     #[test]

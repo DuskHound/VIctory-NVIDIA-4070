@@ -2248,7 +2248,7 @@ impl<const N: usize> Period<N> {
 /// The line of `VICTORY_TEX_PARK=1` every [`PARK_EVERY`] frames (texture
 /// passes call it).
 pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
-    static PERIOD: Mutex<Period<13>> = Mutex::new(Period::new());
+    static PERIOD: Mutex<Period<17>> = Mutex::new(Period::new());
     let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
     let now = [
         load(&PARK[PARK_MADE]),
@@ -2264,9 +2264,13 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
         load(&crate::resource::PARK_MOVES[1]),
         load(&crate::resource::PARK_MOVES[2]),
         load(&crate::resource::PARK_MOVES[3]),
+        load(&crate::resource::PARK_CHECK[crate::resource::CHECK_MOVED_EARLY]),
+        load(&crate::resource::PARK_CHECK[crate::resource::CHECK_OTHER_EARLY]),
+        load(&crate::resource::PARK_CHECK[crate::resource::CHECK_DEFERRED]),
+        load(&crate::resource::PARK_CHECK[crate::resource::CHECK_FLIPPED]),
     ];
     let Some((from, grew)) = lock(&PERIOD).close(frame, now) else { return };
-    let [made, made_bytes, refused, hole, admitted, not_parkable, pass_full, small, blocks_made, out_n, out_bytes, back_n, back_bytes] =
+    let [made, made_bytes, refused, hole, admitted, not_parkable, pass_full, small, blocks_made, out_n, out_bytes, back_n, back_bytes, early_moved, early_other, deferred, flipped] =
         grew;
     let [parked, parked_bytes] = parked_now();
     let [park_blocks, park_free, card_blocks, card_free] = park_blocks();
@@ -2277,7 +2281,9 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
          texture blocks on the card {} ({} MB, {} MB free in them); parked now {} textures, {} MB in {} blocks of the PC's \
          memory ({} MB, {} MB free in them); this period: whole copies let be made with no card room {} (not parkable, went \
          the old way {}), parked {} ({} MB), placed in a card hole with card blocks shut {}, card blocks refused {}, parked \
-         blocks made {}, slots left for the next pass by its byte cap {}; moves (VICTORY_TEX_PARK=2): card copies parked {} ({} MB), parked copies \n         brought back to the card {} ({} MB); made small {} (the aim: 0), waiting to grow now {} \
+         blocks made {}, slots left for the next pass by its byte cap {}; moves (VICTORY_TEX_PARK=2): card copies parked {} ({} MB), parked copies brought \
+         back to the card {} ({} MB); check: slots made at once from a copy not filled yet, of moved copies {} (the aim: 0), \
+         of others {}, slots of moved copies left on the old copy until the upload ran {}, made again then {}; made small {} (the aim: 0), waiting to grow now {} \
          (the aim: 0)",
         mb(used),
         mb(budget),
@@ -2302,6 +2308,10 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
         mb(out_bytes),
         back_n,
         mb(back_bytes),
+        early_moved,
+        early_other,
+        deferred,
+        flipped,
         small,
         crate::resource::small_waiting(),
     );

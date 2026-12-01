@@ -37,6 +37,60 @@ pub(crate) mod quality;
 #[cfg(windows)]
 pub(crate) use park::MOVES as PARK_MOVES;
 
+/// `VICTORY_TEX_PARK_CHECK=1` (off by default; counted always, said with
+/// the park's line): what proves that no slot shows a host copy before its
+/// bytes are in. Since the start, by the indices below.
+#[cfg(windows)]
+pub(crate) static PARK_CHECK: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Slots made at once (not after an upload) from a host copy no upload has
+/// filled yet, of a texture whose copy was moved: the fault this guards
+/// against (the aim: 0).
+#[cfg(windows)]
+pub(crate) const CHECK_MOVED_EARLY: usize = 0;
+/// The same of any other texture (a first copy: as before the park, stage 1
+/// too; the lists already on the card may read it for a frame).
+#[cfg(windows)]
+pub(crate) const CHECK_OTHER_EARLY: usize = 1;
+/// Slots of moved copies left showing the old copy until the new one's
+/// upload has run.
+#[cfg(windows)]
+pub(crate) const CHECK_DEFERRED: usize = 2;
+/// Of those, made again from the new copy once that upload had run.
+#[cfg(windows)]
+pub(crate) const CHECK_FLIPPED: usize = 3;
+
+/// Whether title texture `this`'s host copy was moved whole and its new
+/// copy is not known shown yet ([`Hosted::moved`]).
+#[cfg(windows)]
+pub(crate) fn park_moved(this: This) -> bool {
+    !this.is_null() && resource(this).host.moved.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A slot was made again from the moved copy of title texture `this` after
+/// its upload had run: later slots of it may be made at once.
+#[cfg(windows)]
+pub(crate) fn park_moved_shown(this: This) {
+    if !this.is_null() {
+        resource(this).host.moved.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`PARK_CHECK`]: a slot of title texture `this` is made at once from its
+/// host copy; counted when no upload has filled that copy yet.
+#[cfg(windows)]
+pub(crate) fn park_check_at_once(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return;
+    }
+    let Some(copy) = made_copy(this) else { return };
+    if copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    let i = if park_moved(this) { CHECK_MOVED_EARLY } else { CHECK_OTHER_EARLY };
+    PARK_CHECK[i].fetch_add(1, Relaxed);
+}
+
 /// Whether texture residency is on (`VICTORY_TEX_RESIDENCY=1` with
 /// `VICTORY_SAMPLED_MARKS=1`).
 #[cfg(windows)]
@@ -1663,6 +1717,11 @@ struct Hosted {
     /// least for the run (0: whole), decided at its first copy
     /// ([`quality::cut`]). Not small: such a copy never waits to grow.
     cut: std::sync::atomic::AtomicU32,
+    /// Its host copy was moved whole ([`park`]) and the new one's upload has
+    /// not been seen run by a slot yet: its slots show the old copy until
+    /// then (`descriptor::host`'s `texture_slot_flip_moved`), never the new
+    /// one before its bytes are in.
+    moved: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -6548,6 +6607,7 @@ fn hand_out_resource(
             asked: std::sync::atomic::AtomicU64::new(0),
             park: std::sync::atomic::AtomicBool::new(false),
             cut: std::sync::atomic::AtomicU32::new(0),
+            moved: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

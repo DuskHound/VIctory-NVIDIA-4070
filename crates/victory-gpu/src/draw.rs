@@ -1191,6 +1191,13 @@ const SMALL_PER_PASS: u32 = 512;
 /// [`SMALL_PER_PASS`] did.
 const PARK_PER_PASS: u64 = 512 << 20;
 
+/// `VICTORY_TEX_PARK_CHECK=1` (off): slots made at once are looked at for a
+/// copy no upload has filled yet (`crate::resource::PARK_CHECK`).
+fn park_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEX_PARK_CHECK"))
+}
+
 /// Since the start: slots that waited a pass for [`PARK_PER_PASS`].
 pub(crate) static PARK_PASS_FULL: AtomicU64 = AtomicU64::new(0);
 
@@ -4968,10 +4975,28 @@ impl State {
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
             let sync_bake = sync.is_some();
-            let shows_other = !baking
+            // `VICTORY_TEX_PARK=2`: a texture whose host copy was moved whole
+            // likewise: the slot holds the old copy and shows it until the
+            // new one's upload has run (made from this very record, so made
+            // again by force then: `texture_slot_flip_moved`). Made at once,
+            // it showed the new copy's piece before its bytes were in: what
+            // the piece held before, another texture's (run p2-park2).
+            let moved = !baking
                 && !sync_bake
-                && crate::resource::held_only()
-                && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
+                && crate::pool::park_on()
+                && match &held {
+                    Some(View::Shader(object, _)) => crate::resource::park_moved(*object as This),
+                    Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        crate::resource::texture_at(address, resource).is_some_and(crate::resource::park_moved)
+                    }),
+                    _ => false,
+                };
+            let shows_other = moved
+                || !baking
+                    && !sync_bake
+                    && crate::resource::held_only()
+                    && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
@@ -5018,6 +5043,11 @@ impl State {
                     continue;
                 }
             };
+            // `VICTORY_TEX_PARK_CHECK=1`: a slot made at once from a copy no
+            // upload has filled yet is counted (the park's line).
+            if !shows_other && !late && park_check() {
+                crate::resource::park_check_at_once(resource);
+            }
             // A view over a texture the host copied into takes its levels
             // from it first (`crate::texture::seed_later`).
             crate::texture::seed_pending(list, resource);
@@ -5136,7 +5166,10 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+            if moved && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                crate::resource::PARK_CHECK[crate::resource::CHECK_DEFERRED].fetch_add(1, Ordering::Relaxed);
+                shown(2, || host.texture_slot_flip_moved(list, index, handle, key));
+            } else if shows_other && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
                 shown(2, || host.texture_slot_flip(list, index, handle, key));
             }
             if late && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
