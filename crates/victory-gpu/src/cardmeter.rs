@@ -172,8 +172,12 @@ pub(crate) fn totals() -> ([u64; 6], u64) {
     )
 }
 
-/// Pairs of timestamps in the ring.
-const PAIRS: u32 = 32768;
+/// Pairs of timestamps in the ring: eight times as many when every
+/// pipeline is timed ([`pipelines`]: a few thousand bindings a frame, each
+/// read a second later, did not fit and were left untimed).
+fn pairs() -> u32 {
+    if pipelines() { 262_144 } else { 32_768 }
+}
 /// A pair is read this long after it was recorded.
 const AFTER: std::time::Duration = std::time::Duration::from_millis(1000);
 
@@ -209,9 +213,14 @@ struct Meter {
     names: std::collections::HashMap<u32, String>,
     /// Since the last table: by name, the lists and their microseconds.
     by_name: std::collections::HashMap<String, (u64, u64)>,
-    /// The same by pipeline ([`begin_named`]): the times it was bound and
-    /// the microseconds until the next one was.
-    by_pipeline: std::collections::HashMap<String, (u64, u64)>,
+    /// The same by pipeline ([`begin_named`]): the times it was bound, the
+    /// microseconds until the next one was, and the title's draws and
+    /// dispatches in between ([`end_pipeline`]).
+    by_pipeline: std::collections::HashMap<String, (u64, u64, u64)>,
+    /// A pipeline pair's draws and dispatches, by place, until it is read.
+    cmds: std::collections::HashMap<u32, u32>,
+    /// Frames since the last pipeline table (every 600).
+    pipe_frames: u64,
     /// Frames since the last table.
     frames: u64,
     /// With [`times`]: a title list's class ([`pass_class`]) by place, until
@@ -247,7 +256,7 @@ fn make() -> Option<Meter> {
     let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(PAIRS) * 16,
+        Width: u64::from(pairs()) * 16,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -259,7 +268,7 @@ fn make() -> Option<Meter> {
     unsafe {
         device
             .CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: PAIRS * 2, NodeMask: 0 },
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: pairs() * 2, NodeMask: 0 },
                 &mut heap,
             )
             .ok()?;
@@ -289,7 +298,9 @@ fn make() -> Option<Meter> {
             frames: 0,
             classes: Default::default(),
             times: Times::default(),
-            seen: vec![(0, 0); PAIRS as usize],
+            seen: vec![(0, 0); pairs() as usize],
+            cmds: Default::default(),
+            pipe_frames: 0,
         })
     }
 }
@@ -327,11 +338,14 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
         return Span::NONE;
     };
     // The ring must not come round to pairs that were not read yet.
-    if m.pending.len() as u32 >= PAIRS - 64 {
+    if m.pending.len() as u32 >= pairs() - 64 {
+        if matches!(kind, Kind::Pipeline) {
+            DROPPED.fetch_add(1, Relaxed);
+        }
         return Span::NONE;
     }
     let pair = m.next;
-    m.next = (m.next + 1) % PAIRS;
+    m.next = (m.next + 1) % pairs();
     m.pending.push_back((pair, kind, std::time::Instant::now(), crate::queue::presented()));
     // SAFETY: an open list and our query heap.
     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
@@ -358,7 +372,8 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
 
 /// Whether the card's time is also measured pipeline by pipeline inside the
 /// title's lists (`VICTORY_CARD_METER_PIPELINES=1`; off by default: two
-/// more queries and a resolve at every change of pipeline).
+/// more queries and a resolve at every change of pipeline), reported every
+/// 600 frames with the title's program names ([`pipeline_report`]).
 pub(crate) fn pipelines() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on() && std::env::var_os("VICTORY_CARD_METER_PIPELINES").is_some_and(|v| v == "1"))
@@ -378,6 +393,134 @@ pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span 
         }
     }
     span
+}
+
+/// [`end`] for a pipeline's pair ([`begin_named`]), with the title's draws
+/// and dispatches recorded while it was bound.
+pub(crate) fn end_pipeline(list: &ID3D12GraphicsCommandList, span: Span, cmds: u32) {
+    if span.0 == u32::MAX {
+        return;
+    }
+    end(list, span);
+    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Some(m)) = meter.as_mut() {
+        m.cmds.insert(span.0, cmds);
+    }
+}
+
+/// Pipeline pairs not recorded because the ring was full, since the start.
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The title's program names by shader hash ([`name_shader`]), with
+/// [`pipelines`] only.
+static PROGRAMS: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
+
+/// The title's own name of the program in a shader container: the text
+/// before `_<8 hex digits>_Wrapped` (`CS_ShadowRenderTiledCascades`,
+/// `PS_HeatHaze`, ...), if it holds one.
+fn program_name(bytes: &[u8]) -> Option<String> {
+    const END: &[u8] = b"_Wrapped";
+    let at = bytes.windows(END.len()).position(|w| w == END)?;
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = at;
+    while start > 0 && ident(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut name = std::str::from_utf8(&bytes[start..at]).ok()?;
+    // The wrapper's 8 hex digits.
+    if let Some((head, tail)) = name.rsplit_once('_')
+        && tail.len() == 8
+        && tail.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        name = head;
+    }
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// A shader was made: its program's name is kept for the pipeline table
+/// (`VICTORY_CARD_METER_PIPELINES=1`; nothing otherwise).
+pub(crate) fn name_shader(hash: &str, bytes: &[u8]) {
+    if !pipelines() {
+        return;
+    }
+    if let Some(name) = program_name(bytes) {
+        PROGRAMS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(hash.to_owned(), name);
+    }
+}
+
+/// A pipeline's name (`[compute <hash>]`, `[vertex <hash>, pixel <hash>]`,
+/// `[mesh <hash>, pixel <hash>]`) as its programs' names: the compute or
+/// pixel program's first (the lead), then the others'.
+fn named_pipeline(pipeline: &str, programs: &std::collections::HashMap<String, String>) -> (String, String) {
+    let mut lead = None;
+    let mut rest = Vec::new();
+    for part in pipeline.trim_matches(|c| c == '[' || c == ']').split(", ") {
+        let Some((stage, hash)) = part.split_once(' ') else { continue };
+        let hash = hash.trim_end_matches("-mask");
+        let name = programs.get(hash).cloned().unwrap_or_else(|| "?".to_owned());
+        if stage == "compute" || stage == "pixel" {
+            lead = Some(name);
+        } else {
+            rest.push(name);
+        }
+    }
+    let lead = lead.or_else(|| rest.first().cloned()).unwrap_or_else(|| "?".to_owned());
+    let all = std::iter::once(lead.clone()).chain(rest.into_iter().filter(|r| *r != lead)).collect::<Vec<_>>().join(" + ");
+    (lead, all)
+}
+
+/// The table of `VICTORY_CARD_METER_PIPELINES=1` over `frames` frames: the
+/// card's time by pipeline (from where it is bound to where the next one is,
+/// so barriers and waits between them count to the one before), the 60
+/// largest with their draws and dispatches and the title's program names,
+/// then the same summed by the lead program's name (a pass of many
+/// pipelines of one program, such as material variants), the 40 largest.
+fn pipeline_report(table: std::collections::HashMap<String, (u64, u64, u64)>, frames: f64) {
+    let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    let mut rows: Vec<(String, (u64, u64, u64))> = table.into_iter().collect();
+    rows.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
+    let all: u64 = rows.iter().map(|&(_, (_, us, _))| us).sum();
+    let cmds: u64 = rows.iter().map(|&(_, (_, _, c))| c).sum();
+    tracing::info!(
+        "card pipelines over {frames:.0} frames (VICTORY_CARD_METER_PIPELINES): {:.1} ms a frame in {:.0} bindings of {} pipelines, \
+         {:.0} draws and dispatches a frame; pairs left untimed (ring full) since the start: {}",
+        all as f64 / 1e3 / frames,
+        rows.iter().map(|&(_, (n, ..))| n).sum::<u64>() as f64 / frames,
+        rows.len(),
+        cmds as f64 / frames,
+        DROPPED.load(Relaxed)
+    );
+    let mut by_program: std::collections::HashMap<String, (u64, u64, u64, usize)> = Default::default();
+    for (rank, (pipeline, (n, us, c))) in rows.iter().enumerate() {
+        let (lead, names) = named_pipeline(pipeline, &programs);
+        let e = by_program.entry(lead).or_default();
+        e.0 += n;
+        e.1 += us;
+        e.2 += c;
+        e.3 += 1;
+        if rank < 60 {
+            tracing::info!(
+                "  card pipeline {:6.2} ms a frame, {:7.1} bindings {:7.1} draws/dispatches a frame: {names} {pipeline}",
+                *us as f64 / 1e3 / frames,
+                *n as f64 / frames,
+                *c as f64 / frames
+            );
+        }
+    }
+    let mut by_program: Vec<_> = by_program.into_iter().collect();
+    by_program.sort_by_key(|(_, (_, us, ..))| std::cmp::Reverse(*us));
+    for (name, (n, us, c, pipelines)) in by_program.into_iter().take(40) {
+        tracing::info!(
+            "  card program {:6.2} ms a frame, {:7.1} bindings {:7.1} draws/dispatches a frame, {pipelines} pipelines: {name}",
+            us as f64 / 1e3 / frames,
+            n as f64 / frames,
+            c as f64 / frames
+        );
+    }
 }
 
 /// [`end`] for one of the title's lists, with what it mostly is: the
@@ -493,6 +636,10 @@ pub(crate) fn collect() {
             (p.read_volatile(), p.add(1).read_volatile())
         };
         if std::mem::replace(&mut m.seen[pair as usize], (begin, end)) == (begin, end) {
+            if matches!(kind, Kind::Pipeline) {
+                m.cmds.remove(&pair);
+                m.names.remove(&pair);
+            }
             continue;
         }
         let us = micros(begin, end, m.frequency);
@@ -528,10 +675,12 @@ pub(crate) fn collect() {
                 }
             }
             Kind::Pipeline => {
+                let cmds = m.cmds.remove(&pair).unwrap_or(0);
                 if let Some(name) = m.names.remove(&pair) {
-                    let e = m.by_pipeline.entry(name).or_insert((0, 0));
+                    let e = m.by_pipeline.entry(name).or_insert((0, 0, 0));
                     e.0 += 1;
                     e.1 += us;
+                    e.2 += u64::from(cmds);
                 }
             }
         }
@@ -565,27 +714,15 @@ pub(crate) fn collect() {
         for (name, (n, us)) in table.into_iter().take(24) {
             tracing::info!("  card {:6.2} ms a frame in {:5.1} lists: {name}", us as f64 / 1e3 / frames, n as f64 / frames);
         }
-        if !m.by_pipeline.is_empty() {
-            let mut table: Vec<(String, (u64, u64))> = m.by_pipeline.drain().collect();
-            table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
-            let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
-            tracing::info!(
-                "card time by pipeline (from where it is bound to where the next is), per frame over {} frames: {:.1} ms in {:.0} bindings of {} pipelines; the largest follow",
-                m.frames,
-                all as f64 / 1e3 / frames,
-                table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
-                table.len()
-            );
-            for (name, (n, us)) in table.into_iter().take(48) {
-                tracing::info!(
-                    "  pipeline {:6.2} ms a frame in {:6.1} bindings ({:7.1} us each): {name}",
-                    us as f64 / 1e3 / frames,
-                    n as f64 / frames,
-                    us as f64 / n.max(1) as f64
-                );
-            }
-        }
         m.frames = 0;
+    }
+    if pipelines() {
+        m.pipe_frames += 1;
+        if m.pipe_frames >= 600 {
+            let frames = m.pipe_frames as f64;
+            pipeline_report(std::mem::take(&mut m.by_pipeline), frames);
+            m.pipe_frames = 0;
+        }
     }
     drop(meter);
     if let Some(frames) = hot {
@@ -596,6 +733,27 @@ pub(crate) fn collect() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_named_as_the_title_wrapped_it() {
+        let mut bytes = b" junk CS_ShadowRenderTiledCascades_1a2b3c4d_Wrapped more".to_vec();
+        assert_eq!(program_name(&bytes).as_deref(), Some("CS_ShadowRenderTiledCascades"));
+        bytes = b"x PS_HeatHaze_Wrapped".to_vec();
+        assert_eq!(program_name(&bytes).as_deref(), Some("PS_HeatHaze"));
+        assert_eq!(program_name(b"no name here"), None);
+        let programs: std::collections::HashMap<String, String> = [
+            ("aa".to_string(), "MS_VS_TransformD".to_string()),
+            ("bb".to_string(), "PS_DeferredTextured".to_string()),
+            ("cc".to_string(), "CS_SkyView".to_string()),
+        ]
+        .into();
+        assert_eq!(
+            named_pipeline("[mesh aa, pixel bb-mask]", &programs),
+            ("PS_DeferredTextured".to_string(), "PS_DeferredTextured + MS_VS_TransformD".to_string())
+        );
+        assert_eq!(named_pipeline("[compute cc]", &programs), ("CS_SkyView".to_string(), "CS_SkyView".to_string()));
+        assert_eq!(named_pipeline("[vertex dd]", &programs).0, "?");
+    }
 
     #[test]
     fn a_list_is_named_by_the_pipelines_it_binds() {

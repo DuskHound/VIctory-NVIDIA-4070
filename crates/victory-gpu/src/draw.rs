@@ -3028,6 +3028,9 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        // The card meter's count of the pipeline's draws and dispatches
+        // (`VICTORY_CARD_METER_PIPELINES=1`).
+        list.metered_command();
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
         for stage in &p.stages {

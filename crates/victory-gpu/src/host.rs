@@ -2606,6 +2606,9 @@ pub(crate) struct HostList {
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
+    /// With `crate::cardmeter::pipelines`: the title's draws and dispatches
+    /// recorded since the pipeline of `pipeline_meter` was bound.
+    pipeline_cmds: AtomicU32,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -8552,6 +8555,7 @@ impl Host {
                 _alive: Counted::new(),
                 meter: AtomicU32::new(meter),
                 pipeline_meter: AtomicU32::new(u32::MAX),
+                pipeline_cmds: AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -12191,7 +12195,11 @@ impl HostList {
         if !coming_at_submit() {
             self.take_coming();
         }
-        crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
+        crate::cardmeter::end_pipeline(
+            &self.list,
+            crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)),
+            self.pipeline_cmds.swap(0, Ordering::Relaxed),
+        );
         crate::cardmeter::end_named(
             &self.list,
             crate::cardmeter::Span::from_raw(self.meter.swap(u32::MAX, Ordering::Relaxed)),
@@ -13471,10 +13479,27 @@ impl HostList {
                 pipelines.insert(name.to_owned());
             }
         }
+    }
+
+    /// With `crate::cardmeter::pipelines`: the pipeline `name` is bound here
+    /// (again or for the first time in the list), so the one before it ends
+    /// here on the card's clock with the draws and dispatches it had.
+    fn meter_pipeline(&self, name: &str) {
         if crate::cardmeter::pipelines() {
-            // The pipeline before it ends here on the card's clock.
-            crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
+            crate::cardmeter::end_pipeline(
+                &self.list,
+                crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)),
+                self.pipeline_cmds.swap(0, Ordering::Relaxed),
+            );
             self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
+        }
+    }
+
+    /// With `crate::cardmeter::pipelines`: one of the title's draws or
+    /// dispatches is recorded with the pipeline bound last.
+    pub(crate) fn metered_command(&self) {
+        if crate::cardmeter::pipelines() {
+            self.pipeline_cmds.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -13482,6 +13507,9 @@ impl HostList {
     /// the list is reset, and its name noted, the first time only (a kept
     /// object's address names no other).
     pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+        // Every binding, the list's first of this pipeline or not: a pass
+        // that goes back to a pipeline it bound before is timed as that one.
+        self.meter_pipeline(name);
         {
             let mut deferred = self.deferred();
             if !deferred.bound.insert(pso.as_raw() as usize) {
