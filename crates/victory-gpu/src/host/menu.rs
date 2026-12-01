@@ -272,6 +272,7 @@ const PRESET_ROWS: &[&str] = &[
     "VICTORY_AMBIENT_SPECULAR",
     "VICTORY_AMBIENT_AIR",
     "VICTORY_PAINTED_EVERY",
+    "VICTORY_TEXTURE_QUALITY",
 ];
 
 /// From the most frames to the best picture. ULTRA PERFORMANCE also keeps memory low and
@@ -279,17 +280,17 @@ const PRESET_ROWS: &[&str] = &[
 #[rustfmt::skip]
 const PRESETS: &[(&str, &[(&str, &str)])] = &[
     ("ultra", &[("VICTORY_MENU_CONSOLE", "series-s"), (S_RES, "540"), (X_RES, "1080to1440"), (DLSS, "performance"), (RT, "off"),
-        ("VICTORY_AMBIENT", ""), ("VICTORY_AMBIENT_SPECULAR", ""), ("VICTORY_AMBIENT_AIR", ""), ("VICTORY_PAINTED_EVERY", "")]),
+        ("VICTORY_AMBIENT", ""), ("VICTORY_AMBIENT_SPECULAR", ""), ("VICTORY_AMBIENT_AIR", ""), ("VICTORY_PAINTED_EVERY", ""), ("VICTORY_TEXTURE_QUALITY", "low")]),
     ("low", &[("VICTORY_MENU_CONSOLE", "series-s"), (S_RES, "540"), (X_RES, "1080to1440"), (DLSS, "performance"), (RT, "off"),
-        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "")]),
+        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", ""), ("VICTORY_TEXTURE_QUALITY", "half")]),
     ("medium", &[("VICTORY_MENU_CONSOLE", "series-s"), (S_RES, "720"), (X_RES, "1080to1440"), (DLSS, "quality"), (RT, "off"),
-        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "")]),
+        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", ""), ("VICTORY_TEXTURE_QUALITY", "half")]),
     ("high", &[("VICTORY_MENU_CONSOLE", "series-x"), (X_RES, "1080to1440"), (S_RES, "720"), (DLSS, "quality"), (RT, "off"),
-        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "")]),
+        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", ""), ("VICTORY_TEXTURE_QUALITY", "medium")]),
     ("veryhigh", &[("VICTORY_MENU_CONSOLE", "series-x"), (X_RES, "1440"), (S_RES, "720"), (DLSS, "dlaa"), (RT, "software"),
-        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "")]),
+        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", ""), ("VICTORY_TEXTURE_QUALITY", "")]),
     ("max", &[("VICTORY_MENU_CONSOLE", "series-x"), (X_RES, "4k"), (S_RES, "720"), (DLSS, "dlaa"), (RT, "hardware"),
-        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "4")]),
+        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "4"), ("VICTORY_TEXTURE_QUALITY", "")]),
 ];
 
 /// The first value of each is what the launcher starts with.
@@ -365,7 +366,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
     // Large textures without their top level(s) on the card (crate::resource::quality).
-    Item { var: "VICTORY_TEXTURE_QUALITY", label: "TEXTURE QUALITY", values: &[("", "FULL"), ("high", "HIGH (LESS VIDEO MEMORY)"), ("medium", "MEDIUM (LESS VIDEO MEMORY)"), ("half", "HALF (LEAST VIDEO MEMORY)")], live: false },
+    Item { var: "VICTORY_TEXTURE_QUALITY", label: "TEXTURE QUALITY", values: &[("", "FULL"), ("high", "HIGH (LESS VIDEO MEMORY)"), ("medium", "MEDIUM (LESS VIDEO MEMORY)"), ("half", "HALF (LESS STILL)"), ("low", "LOW (QUARTER SIZE, LEAST)")], live: false },
     Item { var: "VICTORY_PAINTED_EVERY", label: "REPAINTED TEXTURES", values: &[("", "OFF"), ("1", "EVERY FRAME"), ("4", "EVERY 4 FRAMES")], live: false },
     Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
@@ -612,7 +613,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
         "VICTORY_TEXTURE_QUALITY" => [
             "LESS VIDEO MEMORY, BLURRIER UP CLOSE. HIGH: TEXTURES OF",
             "2048+ AT HALF SIZE. MEDIUM: 1024+ (4096+ AT A QUARTER).",
-            "HALF: ALL OF 256+. FULL: AS THE GAME. RESTART NEEDED.",
+            "HALF: ALL OF 256+. LOW: 64+, 512+ AT A QUARTER. RESTART.",
         ],
         "VICTORY_PAINTED_EVERY" => [
             "TEXTURES THE GAME PAINTS AGAIN WITHOUT SAYING SO ARE",

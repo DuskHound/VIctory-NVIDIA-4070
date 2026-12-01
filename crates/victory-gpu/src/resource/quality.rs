@@ -53,6 +53,8 @@ pub(crate) enum Quality {
     High,
     Medium,
     Half,
+    /// Every texture of 64 or more at half size, of 512 or more at a quarter.
+    Low,
 }
 
 impl Quality {
@@ -63,6 +65,7 @@ impl Quality {
             Some("high") => Quality::High,
             Some("medium") => Quality::Medium,
             Some("half") => Quality::Half,
+            Some("low") => Quality::Low,
             _ => Quality::Full,
         }
     }
@@ -73,6 +76,7 @@ impl Quality {
             Quality::High => "high",
             Quality::Medium => "medium",
             Quality::Half => "half",
+            Quality::Low => "low",
         }
     }
 
@@ -86,6 +90,8 @@ impl Quality {
             Quality::Medium if side >= 4096 => 2,
             Quality::Medium => u32::from(side >= 1024),
             Quality::Half => u32::from(side >= 256),
+            Quality::Low if side >= 512 => 2,
+            Quality::Low => u32::from(side >= 64),
         }
     }
 }

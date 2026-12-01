@@ -951,7 +951,13 @@ pub(crate) fn park_on() -> bool {
 pub(crate) fn park_card_target() -> u64 {
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
-        std::env::var("VICTORY_TEX_PARK_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(9600).max(1024)
+        // Not given: 9600, or nine tenths of the player's video memory limit
+        // (`VICTORY_VRAM_BUDGET_MB`) where that is lower: with an 8 GB limit
+        // the texture blocks kept growing to 9600 (run c1-budget8: card
+        // 8.7 to 8.9 GB of an 8192 MB budget).
+        let limit = std::env::var("VICTORY_VRAM_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0);
+        let default = limit.map_or(9600, |mb| (mb * 9 / 10).min(9600));
+        std::env::var("VICTORY_TEX_PARK_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).max(1024)
             << 20
     })
 }

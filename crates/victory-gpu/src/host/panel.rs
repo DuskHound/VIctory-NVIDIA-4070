@@ -404,6 +404,16 @@ fn rows(n: &Numbers, parts: Parts) -> Vec<StatRow> {
             metric("CPU PC", format!("{:.0}%", pc.cpu_pc), theme::TEXT),
             metric("FREE RAM", format!("{:.1}/{:.0} GB", gb(pc.free), gb(pc.total)), free),
             small("RAM + PAGE FILE LEFT", format!("{:.1} GB", gb(pc.commit_left))),
+            // Shaders the processor is still making: while there are any, stutter and
+            // missing objects are the compiling, not the settings.
+            {
+                let making = crate::pipeline::making();
+                if making > 0 {
+                    metric("SHADERS", format!("{making} COMPILING"), theme::AMBER)
+                } else {
+                    metric("SHADERS", "READY".to_owned(), theme::MUTED)
+                }
+            },
         ]);
     }
     if parts.specs && !n.specs.is_empty() {
@@ -1484,7 +1494,7 @@ mod tests {
         assert_eq!(labels(Parts { picture: true, ..NONE }), ["SCENE", "OUTPUT", "DLSS", "FRAME GEN 6X", "RAY TRACING"]);
         assert_eq!(labels(Parts { gpu: true, ..NONE }), ["GPU BUSY", "WAITS FOR GPU", "DRAWS", "DROPPED"]);
         assert_eq!(labels(Parts { memory: true, ..NONE }), ["GAME RAM", "VRAM", "SHARED"]);
-        assert_eq!(labels(Parts { cpu: true, ..NONE }), ["CPU GAME", "CPU PC", "FREE RAM", "RAM + PAGE FILE LEFT"]);
+        assert_eq!(labels(Parts { cpu: true, ..NONE }), ["CPU GAME", "CPU PC", "FREE RAM", "RAM + PAGE FILE LEFT", "SHADERS"]);
         assert_eq!(labels(Parts { specs: true, ..NONE }), ["LINE 40"; 4]);
         assert_eq!(labels(Parts { cost: true, ..NONE }), ["THIS PANEL"]);
         assert_eq!(labels(Parts { fps: true, cost: true, ..NONE }), ["FPS", "FRAME", "LONGEST", "-", "THIS PANEL"]);
