@@ -185,6 +185,8 @@ pub(crate) struct Shadow {
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
+    /// A window's reads, made at its first read (`crate::winreads`, `VICTORY_WINDOW_READS=1`).
+    reads: std::sync::OnceLock<Box<crate::winreads::Reads>>,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -914,6 +916,19 @@ pub(crate) fn paged_card_most() -> u64 {
 /// `VICTORY_PAGE_BUFFERS=2`: the copies held page by page, by their title range, for
 /// [`paged_freed`] and [`paged_sweep`].
 static PAGED: Mutex<Vec<(u64, u64, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
+
+/// `VICTORY_PAGE_BUFFERS=4` (`crate::hotpages`): the windows written straight into their tiles
+/// now, with their tiles.
+pub(crate) fn direct_windows() -> Vec<(Arc<Shadow>, Arc<crate::pagebuf::Paged>)> {
+    let all: Vec<Arc<Shadow>> =
+        PAGED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, weak)| weak.upgrade()).collect();
+    all.into_iter()
+        .filter_map(|s| {
+            let paged = s.direct_paged()?.clone();
+            Some((s, paged))
+        })
+        .collect()
+}
 
 /// `shadow`, held page by page, is noted in [`PAGED`]; the copies let go are dropped from it
 /// once it has doubled since that was last done.
@@ -2014,6 +2029,12 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<
                     // `VICTORY_PAGE_BUFFERS=3`: tiles a refresh wrote straight in, mapped ahead of
                     // this send's list (with no bytes of theirs in it).
                     plan.direct = paged.take_pending();
+                    // `VICTORY_PAGE_BUFFERS=4`: hot tiles' moves and sends.
+                    if crate::pagebuf::four()
+                        && let Some(host) = host()
+                    {
+                        paged.take_hot(&host.device, &mut plan);
+                    }
                     if !plan.is_empty() {
                         planned = true;
                         pages.push((shadow.clone(), plan));
@@ -7914,16 +7935,73 @@ impl Shadow {
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
-    /// and keeps the copy alive until the list is reset.
+    /// and keeps the copy alive until the list is reset. Of a window, the range is what its
+    /// shaders read (`crate::winreads`, exact).
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.refresh_as(list, address, len, Some(crate::winreads::Kind::Exact));
+    }
+
+    /// [`Shadow::refresh`] of a range that is known only as far as the window's end (a root view
+    /// gives no length): counted by `crate::winreads` as wide (an upper bound).
+    pub(crate) fn refresh_wide(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.refresh_as(list, address, len, Some(crate::winreads::Kind::Wide));
+    }
+
+    /// [`Shadow::refresh`] of a range `crate::winreads` counted already (the heap pass).
+    pub(crate) fn refresh_counted(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.refresh_as(list, address, len, None);
+    }
+
+    fn refresh_as(self: &Arc<Self>, list: &HostList, address: u64, len: u64, read: Option<crate::winreads::Kind>) {
         let len = len.min(self.start + self.len - address);
+        if let Some(kind) = read
+            && self.window
+            && crate::winreads::on()
+        {
+            crate::winreads::read(self, address, len, kind);
+        }
         if crate::pagemap::on() {
             crate::pagemap::gpu_read(address, len, crate::frame::current());
         }
         #[cfg(feature = "diagnostics")]
         crate::facewatch::asked(self.face_side(), address, len);
         list.defer_refresh(self, address as usize, len as usize);
-        self.forward(address, len, |before, address, len| before.refresh(list, address, len));
+        self.forward(address, len, |before, address, len| before.refresh_as(list, address, len, None));
+    }
+
+    /// `crate::winreads`: of a window, its reads (made now if it has none yet).
+    pub(crate) fn window_reads(&self) -> Option<&crate::winreads::Reads> {
+        if !self.window {
+            return None;
+        }
+        Some(self.reads.get_or_init(|| Box::new(crate::winreads::Reads::new(self.len))))
+    }
+
+    /// `crate::winreads`: of a window, its reads if it was ever read.
+    pub(crate) fn window_reads_now(&self) -> Option<&crate::winreads::Reads> {
+        self.reads.get().map(|r| &**r)
+    }
+
+    /// `crate::winreads`: where shaders read this copy now.
+    pub(crate) fn read_place(&self) -> crate::winreads::Place {
+        if let Some(paged) = self.card.as_ref().and_then(|c| c.paged.as_ref()) {
+            return crate::winreads::Place::Paged(paged.places());
+        }
+        match self.side() {
+            WindowSide::Card => crate::winreads::Place::Card,
+            _ => crate::winreads::Place::Bus,
+        }
+    }
+
+    /// `VICTORY_PAGE_BUFFERS=4` (`crate::hotpages`): on the list of copies the next send looks at,
+    /// for the moves and sends of its hot tiles (`crate::pagebuf::Paged::take_hot`).
+    pub(crate) fn hot_touch(&self) {
+        if let Some(card) = &self.card
+            && !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = card.me.get()
+        {
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
     }
 
     /// With [`grow`]: `f` for each window this one took the place of that a
@@ -8031,6 +8109,7 @@ impl Shadow {
             fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
+            reads: Default::default(),
         }
     }
 
@@ -10485,7 +10564,8 @@ impl Shadow {
         };
         match paged.write_direct(&host.device, from, to, self.start as usize) {
             None => false,
-            Some(0) => true,
+            // (`VICTORY_PAGE_BUFFERS=4`: or bytes written into hot tiles, to be sent.)
+            Some(0) if !paged.hot_work() => true,
             Some(_) => {
                 // On the list of copies the next send looks at, with nothing to send.
                 if let Some(card) = &self.card

@@ -103,6 +103,14 @@
 //!   ([`Paged::end_direct`]): it gets its CPU mirror (reserved until then,
 //!   `crate::shadow` `CardCpu::Lazy`) from title memory and is sent whole
 //!   once, and is a copy with two sides from then on (as in mode 1).
+//!
+//! Mode 4 (`VICTORY_PAGE_BUFFERS=4`) is mode 3 with hot pages (`crate::hotpages` chooses them,
+//! by the bytes shaders read, `crate::winreads`): a tile of a window written straight in may
+//! also have a tile on the card (`State::hot`), which the buffer then maps instead. Its tile in
+//! the PC's memory stays the CPU's side: refreshes write title bytes there as before, and the
+//! offsets written in hot tiles are sent from there to the card by the next submission's sends
+//! ([`Paged::take_hot`], `crate::host` `card_record`). A move either way is a mapping on the
+//! queue ahead of the send's list; a tile that goes to the card is filled whole by that list.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -167,12 +175,14 @@ const CLASS_NAMES: [&str; CLASSES] = ["refused", "windows", "on-card", "big", "s
 /// tiles on the card; bytes of their tiles in the PC's memory.
 static BY_CLASS: [[AtomicU64; 4]; CLASSES] = [const { [const { AtomicU64::new(0) }; 4] }; CLASSES];
 
-/// The switch: 0 off, 1, 2 or 3 (`VICTORY_PAGE_BUFFERS`).
+/// The switch: 0 off, 1, 2, 3 or 4 (`VICTORY_PAGE_BUFFERS`; 4 is 3 with hot pages on the card,
+/// `crate::hotpages`).
 pub(crate) fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_PAGE_BUFFERS").ok().as_deref().map(str::trim) {
         Some("2") => 2,
         Some("3") => 3,
+        Some("4") => 4,
         _ if crate::asked_for!("VICTORY_PAGE_BUFFERS") => 1,
         _ => 0,
     })
@@ -203,6 +213,7 @@ pub(crate) fn on() -> bool {
             match mode {
                 2 => ": every copy from the floor to 1 GiB and every window, tiles given back and moved to the card",
                 3 => ": copies the card has no room for, and windows outside the card with one side written straight into their tiles in the PC's memory",
+                4 => ": as 3, and the pages of those windows shaders read most on tiles on the card (hot pages, sent when written)",
                 _ => ": copies the card has no room for",
             }
         );
@@ -215,9 +226,14 @@ pub(crate) fn two() -> bool {
     on() && mode() == 2
 }
 
-/// [`on`] in mode 3.
+/// [`on`] in mode 3 or 4 (4 is 3 and more).
 pub(crate) fn three() -> bool {
-    on() && mode() == 3
+    on() && mode() >= 3
+}
+
+/// [`on`] in mode 4: mode 3 and hot pages on the card (`crate::hotpages`).
+pub(crate) fn four() -> bool {
+    on() && mode() == 4
 }
 
 /// The adapter's tier of tiled resources (0: none, or the query failed).
@@ -495,6 +511,11 @@ pub(crate) fn card_tiles_free() -> u32 {
     free + if card_room() { HEAP_TILES } else { 0 }
 }
 
+/// The free tiles of the pool's heaps on the card now (`crate::hotpages`' room).
+pub(crate) fn card_tiles_spare() -> u32 {
+    POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().filter(|h| h.card).map(Heap::free_tiles).sum::<u32>()
+}
+
 /// The bytes of the pool's heaps on the card (`crate::shadow` `card_room_kept`).
 pub(crate) fn card_heaps() -> u64 {
     STATS[4].load(Ordering::Relaxed)
@@ -761,6 +782,34 @@ struct State {
     /// Mode 3: tiles given memory by [`Paged::write_direct`] whose mapping is not on the queue
     /// yet ([`Paged::take_pending`], [`Plan::direct`]).
     pending: Vec<u32>,
+    /// Mode 4, a buffer written straight into: per tile, its tile on the card ([`pack`]) while
+    /// the tile is hot (shaders read it there; the CPU still writes the tile in the PC's memory,
+    /// `at`/`cpu`, and what it writes is sent: `hot_dirty`), else [`NOWHERE`]. Empty for other
+    /// buffers.
+    hot: Vec<u32>,
+    /// Mode 4: tiles to move to the card / back to the PC's memory at the next take
+    /// ([`Paged::want_hot`], [`Paged::want_cold`], [`Paged::take_hot`]).
+    want_in: Vec<u32>,
+    want_out: Vec<u32>,
+    /// Mode 4: offsets the CPU wrote into hot tiles since the last take, to be sent.
+    hot_dirty: Vec<(usize, usize)>,
+}
+
+/// Mode 4 (`crate::hotpages`), since the start: 0 tiles hot now (on the card); 1 tiles moved to the
+/// card; 2 tiles moved back to the PC's memory; 3 bytes sent for CPU writes into hot tiles; 4 bytes
+/// sent for moves to the card (whole tiles); 5 tiles wanted on the card that found no room there;
+/// 6 copies recorded for them; 7 hot tiles let go with their buffer.
+pub(crate) static HOT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Mode 4: one copy of a send for a hot tile ([`Plan::hot_copies`]): from the tile's memory in
+/// the PC's (`src`, the buffer placed over its heap, at `src_offset`) to the buffer at `dst`,
+/// which maps the tile on the card by the time the copy runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HotCopy {
+    pub(crate) dst: u64,
+    pub(crate) src: ID3D12Resource,
+    pub(crate) src_offset: u64,
+    pub(crate) len: u64,
 }
 
 fn bit(set: &[u64], i: u32) -> bool {
@@ -789,11 +838,26 @@ pub(crate) struct Plan {
     /// Mode 3: tiles that already have memory, chosen and written by the CPU
     /// ([`Paged::write_direct`]), to be mapped (sorted).
     pub(crate) direct: Vec<u32>,
+    /// Mode 4: tiles mapped onto tiles on the card ([`pack`]) ahead of the send's list, which
+    /// carries them whole from their tiles in the PC's memory ([`Plan::hot_copies`]).
+    pub(crate) hot_in: Vec<(u32, u32)>,
+    /// Mode 4: tiles mapped back onto their tiles in the PC's memory: (tile, its tile on the card,
+    /// its tile in the PC's memory). The tile on the card goes back to the pool once the
+    /// submissions in the air have finished.
+    pub(crate) hot_out: Vec<(u32, u32, u32)>,
+    /// Mode 4: the copies the send's list makes for hot tiles (`crate::host` `card_record`).
+    pub(crate) hot_copies: Vec<HotCopy>,
 }
 
 impl Plan {
     pub(crate) fn is_empty(&self) -> bool {
-        self.fresh.is_empty() && self.unmap.is_empty() && self.moves.is_empty() && self.direct.is_empty()
+        self.fresh.is_empty()
+            && self.unmap.is_empty()
+            && self.moves.is_empty()
+            && self.direct.is_empty()
+            && self.hot_in.is_empty()
+            && self.hot_out.is_empty()
+            && self.hot_copies.is_empty()
     }
 }
 
@@ -814,6 +878,14 @@ pub(crate) struct Paged {
     direct: std::sync::atomic::AtomicBool,
     /// Mode 3: held shared by writes straight into the tiles, alone by [`Paged::end_direct`].
     gate: std::sync::RwLock<()>,
+    /// Mode 4: tiles hot now (`State::hot`), and whether a take has something to do for them.
+    hot_count: AtomicU32,
+    hot_work: std::sync::atomic::AtomicBool,
+    /// Mode 4: per tile, bytes the CPU wrote straight in since `crate::hotpages` last looked.
+    wrote: Box<[AtomicU32]>,
+    /// Mode 4: per tile, what `crate::hotpages` keeps of it: bytes read and written a frame
+    /// (averaged over its looks, `f32` bits).
+    heat: Box<[[AtomicU32; 2]]>,
 }
 
 /// Whether every byte of `bytes` is zero.
@@ -839,6 +911,9 @@ impl Paged {
         let tiles = size.div_ceil(TILE) as u32;
         let words = (tiles as usize).div_ceil(64);
         let bits = || vec![0u64; words];
+        // Mode 4 keeps its counts for windows only (they are the ones written straight in).
+        let hot = mode() == 4 && class == Class::Windows;
+        let n = if hot { tiles as usize } else { 0 };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(size, Ordering::Relaxed);
         BY_CLASS[class as usize][0].fetch_add(1, Ordering::Relaxed);
@@ -856,12 +931,20 @@ impl Paged {
                 at: vec![NOWHERE; tiles as usize],
                 cpu: Vec::new(),
                 pending: Vec::new(),
+                hot: Vec::new(),
+                want_in: Vec::new(),
+                want_out: Vec::new(),
+                hot_dirty: Vec::new(),
             }),
             given: AtomicU32::new(0),
             written: std::sync::atomic::AtomicBool::new(false),
             class: class as usize,
             direct: std::sync::atomic::AtomicBool::new(false),
             gate: std::sync::RwLock::new(()),
+            hot_count: AtomicU32::new(0),
+            hot_work: std::sync::atomic::AtomicBool::new(false),
+            wrote: (0..n).map(|_| AtomicU32::new(0)).collect(),
+            heat: (0..n).map(|_| [AtomicU32::new(0), AtomicU32::new(0)]).collect(),
         }
     }
 
@@ -1104,6 +1187,16 @@ impl Paged {
     pub(crate) fn map(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device, buffer: &ID3D12Resource, plan: &Plan) -> bool {
         if !plan.direct.is_empty() {
             self.map_direct(queue, buffer, &plan.direct);
+        }
+        // Mode 4: after the tiles above (a tile given memory and made hot in one take ends on
+        // the card), and ahead of the send's list, which fills the tiles moved to the card.
+        if !plan.hot_out.is_empty() {
+            let back: Vec<(u32, u32)> = plan.hot_out.iter().map(|&(tile, _, pc)| (tile, pc)).collect();
+            Self::map_pairs(queue, buffer, &back);
+            retire(Leaving { tiles: plan.hot_out.iter().map(|&(_, card, _)| (unpack(card).0, unpack(card).1, true)).collect(), class: self.class });
+        }
+        if !plan.hot_in.is_empty() {
+            Self::map_pairs(queue, buffer, &plan.hot_in);
         }
         if !plan.unmap.is_empty() {
             self.unmap(queue, buffer, &plan.unmap);
@@ -1372,6 +1465,34 @@ impl Paged {
             crate::host::copy_mapped(dst as *mut u8, src as *const u8, n, false);
             bytes += n as u64;
         }
+        if !self.wrote.is_empty() {
+            // Mode 4: what the CPU wrote, for the choice of hot tiles; and of hot tiles, the
+            // offsets to send (noted after the bytes are in: a take that runs before this sends
+            // the whole tile or these bytes, and one that runs after sends them now).
+            for tile in first..=last {
+                let (a, b) = self.span(tile);
+                let n = (to.min(b) - from.max(a)) as u32;
+                let _ = self.wrote[tile as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| Some(w.saturating_add(n)));
+            }
+            if self.hot_count.load(Ordering::Acquire) > 0 {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut any = false;
+                for tile in first..=last {
+                    if state.hot.get(tile as usize).is_some_and(|&h| h != NOWHERE) {
+                        let (a, b) = self.span(tile);
+                        let (pa, pb) = (from.max(a), to.min(b));
+                        match state.hot_dirty.last_mut() {
+                            Some(last) if last.1 == pa => last.1 = pb,
+                            _ => state.hot_dirty.push((pa, pb)),
+                        }
+                        any = true;
+                    }
+                }
+                if any {
+                    self.hot_work.store(true, Ordering::Release);
+                }
+            }
+        }
         if given != 0 {
             self.given.fetch_add(given, Ordering::Relaxed);
             STATS[20].fetch_add(u64::from(given), Ordering::Relaxed);
@@ -1429,28 +1550,37 @@ impl Paged {
     }
 
     /// Mode 3: maps `tiles` (sorted) onto the memory [`Paged::write_direct`] chose for them, on
-    /// `queue`: one call per heap, with the runs of tiles that follow each other in the buffer
-    /// and in the heap as one region each.
+    /// `queue` ([`Paged::map_pairs`]).
     fn map_direct(&self, queue: &ID3D12CommandQueue, buffer: &ID3D12Resource, tiles: &[u32]) {
+        let pairs: Vec<(u32, u32)> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            tiles.iter().map(|&tile| (tile, state.at[tile as usize])).collect()
+        };
+        let mapped = Self::map_pairs(queue, buffer, &pairs);
+        STATS[22].fetch_add(mapped, Ordering::Relaxed);
+    }
+
+    /// Maps each buffer tile of `pairs` (sorted by tile) onto the pool's tile given with it
+    /// ([`pack`]; [`NOWHERE`] ones are passed over), on `queue`: one call per heap, with the runs
+    /// of tiles that follow each other in the buffer and in the heap as one region each. Returns
+    /// the tiles mapped.
+    fn map_pairs(queue: &ID3D12CommandQueue, buffer: &ID3D12Resource, pairs: &[(u32, u32)]) -> u64 {
         // (heap's place, buffer's first tile, heap's first tile, tiles)
         let mut runs: Vec<(usize, u32, u32, u32)> = Vec::new();
-        {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            for &tile in tiles {
-                let at = state.at[tile as usize];
-                if at == NOWHERE {
-                    continue;
-                }
-                let (place, in_heap) = unpack(at);
-                match runs.last_mut() {
-                    Some(last) if last.0 == place && last.1 + last.3 == tile && last.2 + last.3 == in_heap => last.3 += 1,
-                    _ => runs.push((place, tile, in_heap, 1)),
-                }
+        for &(tile, at) in pairs {
+            if at == NOWHERE {
+                continue;
+            }
+            let (place, in_heap) = unpack(at);
+            match runs.last_mut() {
+                Some(last) if last.0 == place && last.1 + last.3 == tile && last.2 + last.3 == in_heap => last.3 += 1,
+                _ => runs.push((place, tile, in_heap, 1)),
             }
         }
         if runs.is_empty() {
-            return;
+            return 0;
         }
+        let mut mapped = 0u64;
         runs.sort_by_key(|r| r.0);
         let heaps: Vec<(usize, ID3D12Heap)> = {
             let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1486,9 +1616,205 @@ impl Paged {
             }
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-            STATS[22].fetch_add(counts.iter().map(|&c| u64::from(c)).sum::<u64>(), Ordering::Relaxed);
+            mapped += counts.iter().map(|&c| u64::from(c)).sum::<u64>();
             crate::host::tiles_mapped_on(queue);
         }
+        mapped
+    }
+
+    /// Mode 4: the buffer's tiles `tiles` are to be hot (on tiles on the card) from the next take.
+    pub(crate) fn want_hot(&self, tiles: &[u32]) {
+        if tiles.is_empty() {
+            return;
+        }
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).want_in.extend_from_slice(tiles);
+        self.hot_work.store(true, Ordering::Release);
+    }
+
+    /// Mode 4: the buffer's hot tiles `tiles` go back to their tiles in the PC's memory at the next take.
+    pub(crate) fn want_cold(&self, tiles: &[u32]) {
+        if tiles.is_empty() {
+            return;
+        }
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).want_out.extend_from_slice(tiles);
+        self.hot_work.store(true, Ordering::Release);
+    }
+
+    /// Mode 4: whether the next take has something to do for hot tiles ([`Paged::take_hot`]).
+    pub(crate) fn hot_work(&self) -> bool {
+        self.hot_work.load(Ordering::Acquire)
+    }
+
+    /// Mode 4: the tiles hot now.
+    #[cfg(test)]
+    pub(crate) fn hot_tiles(&self) -> u32 {
+        self.hot_count.load(Ordering::Acquire)
+    }
+
+    /// Where shaders read each tile now: 0 no memory (zeros), 1 the PC's memory, 2 the card.
+    pub(crate) fn places(&self) -> Vec<u8> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (0..self.tiles)
+            .map(|t| {
+                let i = t as usize;
+                if state.hot.get(i).is_some_and(|&h| h != NOWHERE) || (state.at[i] != NOWHERE && bit(&state.card, t)) {
+                    2
+                } else if state.at[i] != NOWHERE {
+                    1
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
+    /// Mode 4, a buffer written straight into: per tile, whether it has memory the CPU writes
+    /// and whether it is hot. `None` for other buffers.
+    pub(crate) fn hot_view(&self) -> Option<Vec<(bool, bool)>> {
+        if self.wrote.is_empty() || !self.is_direct() {
+            return None;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.hot.is_empty() {
+            return None;
+        }
+        Some((0..self.tiles as usize).map(|t| (state.cpu[t] != 0, state.hot[t] != NOWHERE)).collect())
+    }
+
+    /// Mode 4: the bytes the CPU wrote into tile `tile` since the last call (taken).
+    pub(crate) fn take_wrote(&self, tile: u32) -> u32 {
+        self.wrote.get(tile as usize).map_or(0, |w| w.swap(0, Ordering::Relaxed))
+    }
+
+    /// Mode 4: what `crate::hotpages` keeps of tile `tile` (bytes read and written a frame).
+    pub(crate) fn heat(&self, tile: u32) -> Option<&[AtomicU32; 2]> {
+        self.heat.get(tile as usize)
+    }
+
+    /// Mode 4, the tests: where the CPU writes tile `tile` (0: no memory).
+    #[cfg(test)]
+    pub(crate) fn cpu_of(&self, tile: u32) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).cpu.get(tile as usize).copied().unwrap_or(0)
+    }
+
+    /// Mode 4, at a take (`crate::shadow` `card_dirty`, in the order of the queue): the moves
+    /// asked for ([`Paged::want_hot`], [`Paged::want_cold`]) and the sends of what the CPU wrote
+    /// into hot tiles go into `plan`. A tile moved to the card gets a tile of the pool's heaps
+    /// there (as many as there is room for, `crate::hotpages::heap_room`), is mapped onto it ahead
+    /// of the send's list ([`Paged::map`]) and filled whole by that list from its tile in the PC's
+    /// memory, which stays the CPU's side: the CPU goes on writing there, and what it writes is
+    /// sent at the next take. A tile moved back is mapped onto that tile again (its bytes are
+    /// the CPU's latest); its tile on the card is retired. Nothing once the buffer left the
+    /// direct way (a shader write): its tiles then stay where they are.
+    pub(crate) fn take_hot(&self, device: &ID3D12Device, plan: &mut Plan) {
+        if !self.hot_work.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        // (Held through the take: `end_direct` waits for it, so its whole send comes after these.)
+        let _gate = self.gate.read().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut want_out = std::mem::take(&mut state.want_out);
+        let want_in = std::mem::take(&mut state.want_in);
+        let dirty = std::mem::take(&mut state.hot_dirty);
+        if !self.is_direct() || state.hot.is_empty() {
+            return;
+        }
+        let placed = |at: u32| -> Option<ID3D12Resource> {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.get(unpack(at).0).and_then(Option::as_ref).and_then(|h| h._placed.clone())
+        };
+        // Back to the PC's memory.
+        want_out.sort_unstable();
+        want_out.dedup();
+        for tile in want_out {
+            let t = tile as usize;
+            if t < state.hot.len() && state.hot[t] != NOWHERE {
+                plan.hot_out.push((tile, state.hot[t], state.at[t]));
+                state.hot[t] = NOWHERE;
+                self.hot_count.fetch_sub(1, Ordering::AcqRel);
+                HOT[0].fetch_sub(1, Ordering::Relaxed);
+                HOT[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // To the card.
+        let mut want: Vec<u32> = want_in
+            .into_iter()
+            .filter(|&t| {
+                let t = t as usize;
+                t < state.hot.len() && state.hot[t] == NOWHERE && state.cpu[t] != 0 && state.at[t] != NOWHERE
+            })
+            .collect();
+        want.sort_unstable();
+        want.dedup();
+        want.retain(|t| !plan.hot_out.iter().any(|o| o.0 == *t));
+        let mut fresh: Vec<u32> = Vec::new();
+        if !want.is_empty() {
+            let runs = take_from(device, want.len() as u32, &crate::hotpages::heap_room, false, Where::CardOnly).unwrap_or_default();
+            let mut next = want.iter();
+            for run in &runs {
+                for k in 0..run.tiles {
+                    let Some(&tile) = next.next() else {
+                        break;
+                    };
+                    let t = tile as usize;
+                    let card = pack(run.place, run.first + k);
+                    let Some(src) = placed(state.at[t]) else {
+                        // (Never: a tile the CPU writes is in a heap it sees.)
+                        give_back(&[(run.place, run.first + k, 1)]);
+                        continue;
+                    };
+                    state.hot[t] = card;
+                    count_tile(self.class, true, true);
+                    self.hot_count.fetch_add(1, Ordering::AcqRel);
+                    HOT[0].fetch_add(1, Ordering::Relaxed);
+                    HOT[1].fetch_add(1, Ordering::Relaxed);
+                    plan.hot_in.push((tile, card));
+                    let (a, b) = self.span(tile);
+                    plan.hot_copies.push(HotCopy { dst: a as u64, src, src_offset: u64::from(unpack(state.at[t]).1) * TILE, len: (b - a) as u64 });
+                    HOT[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                    fresh.push(tile);
+                }
+            }
+            HOT[5].fetch_add((want.len() - fresh.len()) as u64, Ordering::Relaxed);
+        }
+        // What the CPU wrote into hot tiles: per tile, one copy from the lowest offset written to
+        // the highest (tiles filled whole above need none).
+        let mut spans: Vec<(u32, usize, usize)> = Vec::new();
+        for (from, to) in dirty {
+            let to = to.min(self.size as usize);
+            if from >= to {
+                continue;
+            }
+            for tile in (from as u64 / TILE) as u32..=((to as u64 - 1) / TILE) as u32 {
+                if state.hot.get(tile as usize).is_none_or(|&h| h == NOWHERE) || fresh.contains(&tile) {
+                    continue;
+                }
+                let (a, b) = self.span(tile);
+                let (pa, pb) = (from.max(a), to.min(b));
+                match spans.iter_mut().rev().find(|s| s.0 == tile) {
+                    Some(s) => {
+                        s.1 = s.1.min(pa);
+                        s.2 = s.2.max(pb);
+                    }
+                    None => spans.push((tile, pa, pb)),
+                }
+            }
+        }
+        for (tile, pa, pb) in spans {
+            let t = tile as usize;
+            let Some(src) = placed(state.at[t]) else {
+                continue;
+            };
+            let a = (u64::from(tile) * TILE) as usize;
+            plan.hot_copies.push(HotCopy {
+                dst: pa as u64,
+                src,
+                src_offset: u64::from(unpack(state.at[t]).1) * TILE + (pa - a) as u64,
+                len: (pb - pa) as u64,
+            });
+            HOT[3].fetch_add((pb - pa) as u64, Ordering::Relaxed);
+        }
+        HOT[6].fetch_add(plan.hot_copies.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -1512,6 +1838,15 @@ impl Drop for Paged {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         let mut back = Vec::new();
+        // Mode 4: hot tiles' tiles on the card (their tiles in the PC's memory are in `at`).
+        for &hot in &state.hot {
+            if hot != NOWHERE {
+                count_tile(self.class, true, false);
+                back.push((unpack(hot).0, unpack(hot).1, 1));
+                HOT[0].fetch_sub(1, Ordering::Relaxed);
+                HOT[7].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         for (tile, &at) in state.at.iter().enumerate() {
             if at == NOWHERE {
                 continue;
@@ -1684,7 +2019,13 @@ pub(crate) fn make_direct_on(device: &ID3D12Device, size: u64) -> Option<(ID3D12
         STATS[9].fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    paged.state.lock().unwrap_or_else(|e| e.into_inner()).cpu = vec![0; paged.tiles as usize];
+    {
+        let mut state = paged.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.cpu = vec![0; paged.tiles as usize];
+        if !paged.wrote.is_empty() {
+            state.hot = vec![NOWHERE; paged.tiles as usize];
+        }
+    }
     paged.direct.store(true, Ordering::Release);
     Some((buffer, paged))
 }
@@ -1747,7 +2088,7 @@ pub(crate) fn line() -> String {
             s[19] >> 20
         ));
     }
-    if mode() == 3 {
+    if mode() >= 3 {
         out.push_str(&format!(
             "; mode 3: tiles given memory by refreshes written straight in {}, {} MB written straight in, {} tiles mapped for them, \
              windows that left the direct way (a shader write) {}, title memory freed under tiles that keep their memory {} MB",

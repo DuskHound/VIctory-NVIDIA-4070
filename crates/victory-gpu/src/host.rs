@@ -8956,6 +8956,14 @@ impl Host {
                             }
                         }
                     }
+                    // `VICTORY_PAGE_BUFFERS=4`: hot tiles filled from their tiles in the PC's memory
+                    // (moved whole, or what the CPU wrote since the last send). The tiles' mappings
+                    // go to the queue ahead of this list (`pages_map` below).
+                    for (shadow, plan) in &pages {
+                        for copy in &plan.hot_copies {
+                            list.CopyBufferRegion(&shadow.buffer, copy.dst, &copy.src, copy.src_offset, copy.len);
+                        }
+                    }
                     if !sent.is_empty() {
                         crate::barstat::rb(list, &sent);
                     }
@@ -17787,6 +17795,10 @@ impl Meter {
         crate::ramtrim::frame(crate::frame::current());
         crate::shadow::page_report(crate::frame::current());
         crate::shadow::paged_sweep(crate::frame::current());
+        // `VICTORY_WINDOW_READS=1` / `VICTORY_PAGE_BUFFERS=4`: the frame's window reads, then the
+        // hot pages' look (which reads them).
+        crate::winreads::frame_end(crate::frame::current());
+        crate::hotpages::sweep(crate::frame::current());
         if crate::alias_rt::on() {
             crate::alias_rt::report(crate::frame::current());
         }

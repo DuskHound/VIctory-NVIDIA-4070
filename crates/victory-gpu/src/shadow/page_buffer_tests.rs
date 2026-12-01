@@ -440,3 +440,164 @@ fn a_window_written_straight_into_its_tiles_round_trip_in_mode_three() {
     // SAFETY: the test's pages; every list has run.
     unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
 }
+
+/// The card's side of `shadow`, whole, read on the card with nothing refreshed or sent for it
+/// (no title byte goes in first): what shaders see through its tile mappings now.
+fn read_card(host: &crate::host::Host, shadow: &Arc<Shadow>, readback: &ID3D12Resource, step: &str) -> Vec<u8> {
+    let commands = host.new_list().expect("command list");
+    // SAFETY: an open list; live buffers; states put back; everything is held until the list has run.
+    unsafe {
+        commands.list.ResourceBarrier(&[crate::host::transition(&shadow.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        commands.list.CopyBufferRegion(readback, 0, &shadow.buffer, 0, BYTES as u64);
+        commands.list.ResourceBarrier(&[crate::host::transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        commands.list.Close().unwrap();
+        host.execute_sync_internal(&commands);
+        host.device.GetDeviceRemovedReason().unwrap_or_else(|e| panic!("{step}: the device is gone ({e})"));
+        assert_eq!(host.log_messages(), None, "{step}");
+        let mut mapped = std::ptr::null_mut();
+        readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: BYTES }), Some(&mut mapped)).unwrap();
+        let out = std::slice::from_raw_parts(mapped.cast::<u8>(), BYTES).to_vec();
+        readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        out
+    }
+}
+
+/// `VICTORY_PAGE_BUFFERS=4` through the real path of a submission: a window written straight
+/// into its tiles in the PC's memory (mode 3) whose tile 1 moves to a tile on the card, is written
+/// by the CPU while there (the bytes are sent by the next submission's sends), moves back to its
+/// tile in the PC's memory, is written again, and moves to the card once more. After every step
+/// the card's side is title memory, byte for byte. Where shaders read the tile is checked too: a
+/// byte put into its tile in the PC's memory behind the window's back shows on the card only while
+/// the tile is not hot. A tile with no memory is not made hot. Run with `VICTORY_PAGE_BUFFERS=4`
+/// on the card `VICTORY_ADAPTER` names (else skipped).
+#[test]
+#[ignore = "on the card VICTORY_ADAPTER names, with VICTORY_PAGE_BUFFERS=4: run it by name with --ignored --nocapture"]
+fn a_hot_page_moves_to_the_card_and_back_byte_exact_in_mode_four() {
+    use crate::pagebuf::HOT;
+    let Some(host) = crate::pagebuf::test_card() else {
+        return;
+    };
+    if !crate::pagebuf::four() || !super::cards() || !host.card_ready() || crate::pagebuf::tier(&host.device) < 2 {
+        eprintln!("not VICTORY_PAGE_BUFFERS=4 on an adapter of tiled resources tier 2, or no copies with two sides; skipped");
+        return;
+    }
+    // SAFETY: fresh zeroed pages of the test's own, freed at the end.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    // SAFETY: the test's pages; no list is in the air between the submissions.
+    let title = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, len) };
+    let (buffer, paged) = crate::pagebuf::make_direct_on(&host.device, BYTES as u64).expect("a reserved buffer written straight in");
+    let (staging, mirror) = super::CardCpu::lazy(BYTES as u64).expect("a mirror only reserved");
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, mirror, gpu, base as u64, BYTES as u64);
+    shadow.window = true;
+    shadow.card = Some(super::Card {
+        staging,
+        before: Default::default(),
+        before_lock: Default::default(),
+        dirty: Default::default(),
+        sent: Default::default(),
+        touched: Default::default(),
+        me: Default::default(),
+        nomirror: Default::default(),
+        size: BYTES as u64,
+        arena: super::Arena::No,
+        system: true,
+        paged: Some(paged.clone()),
+        seen: None,
+        onepass: Default::default(),
+    });
+    shadow.card.as_ref().unwrap().nomirror.off.store(true, Ordering::SeqCst);
+    let shadow = Arc::new(shadow);
+    super::carded(&shadow);
+    let readback = host.read_back_buffer(BYTES as u64).expect("readback");
+    let hot = |i: usize| HOT[i].load(Ordering::Relaxed);
+    let equal = |card: &[u8], step: &str| {
+        assert_eq!(first_difference(card, title(0, BYTES)), None, "{step}: the card's side is title memory");
+    };
+    // A byte put into tile 1's memory in the PC's behind the window's back (not title memory):
+    // whether the card reads it there; the byte is put back after.
+    const AT: usize = TILE + 1234;
+    let read_in_pc = |step: &str| -> bool {
+        let cpu = paged.cpu_of(1);
+        assert_ne!(cpu, 0, "{step}: tile 1 has memory the CPU writes");
+        let pc = (cpu + (AT - TILE)) as *mut u8;
+        // SAFETY: inside the tile's 64 KiB, mapped by the CPU; no list is in the air.
+        unsafe { pc.write_volatile(!title(AT, 1)[0]) };
+        let card = read_card(host, &shadow, &readback, step);
+        // SAFETY: as above.
+        unsafe { pc.write_volatile(title(AT, 1)[0]) };
+        card[AT] != title(AT, 1)[0]
+    };
+    let fill = |tile: usize, seed: u8| {
+        for (i, b) in title(tile * TILE, TILE).iter_mut().enumerate() {
+            *b = seed.wrapping_add((i % 251) as u8);
+        }
+    };
+
+    // 1. The CPU writes tiles 1 and 2: memory in the PC's, written straight in; shaders read it there.
+    fill(1, 7);
+    fill(2, 90);
+    let card = submit(host, &shadow, &readback, |_| {}, "tiles 1 and 2");
+    equal(&card, "tiles 1 and 2");
+    assert_eq!(paged.placed(), (0, 2), "in the PC's memory");
+    assert!(read_in_pc("tile 1 in the PC's memory"), "shaders read tile 1 in the PC's memory");
+
+    // 2. Tile 1 hot (and tile 4, which has no memory: not made hot): moved whole to the card.
+    let (moved, whole) = (hot(1), hot(4));
+    paged.want_hot(&[1, 4]);
+    shadow.hot_touch();
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 1 to the card");
+    equal(&card, "tile 1 to the card");
+    assert_eq!(paged.hot_tiles(), 1, "tile 1 hot, tile 4 not");
+    assert_eq!(hot(1), moved + 1);
+    assert_eq!(hot(4), whole + TILE as u64, "the tile went up whole");
+    assert!(!read_in_pc("tile 1 on the card"), "shaders read tile 1 on the card");
+    equal(&read_card(host, &shadow, &readback, "tile 1 on the card, read again"), "tile 1 on the card, read again");
+
+    // 3. The CPU writes tile 1 while it is hot (and tile 2, which is not): sent, read on the card.
+    let sent = hot(3);
+    title(TILE + 100, 5).copy_from_slice(&[1, 2, 3, 4, 5]);
+    title(2 * TILE - 3, 3).copy_from_slice(&[9, 8, 7]);
+    title(2 * TILE + 10, 2).copy_from_slice(&[6, 6]);
+    let card = submit(host, &shadow, &readback, |_| {}, "writes into hot tile 1");
+    equal(&card, "writes into hot tile 1");
+    assert!(hot(3) > sent, "the CPU's writes into the hot tile were sent");
+    assert_eq!(paged.hot_tiles(), 1);
+
+    // 4. Back to the PC's memory: shaders read the tile there again, with the CPU's latest bytes.
+    let back = hot(2);
+    paged.want_cold(&[1]);
+    shadow.hot_touch();
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 1 back to the PC's memory");
+    equal(&card, "tile 1 back to the PC's memory");
+    assert_eq!(paged.hot_tiles(), 0);
+    assert_eq!(hot(2), back + 1);
+    assert!(read_in_pc("tile 1 back in the PC's memory"), "shaders read tile 1 in the PC's memory again");
+
+    // 5. Written again in the PC's memory: straight in, nothing sent for it.
+    let sent = hot(3);
+    title(TILE + 60_000, 4).copy_from_slice(&[4, 3, 2, 1]);
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 1 written in the PC's memory");
+    equal(&card, "tile 1 written in the PC's memory");
+    assert_eq!(hot(3), sent, "nothing sent for a tile that is not hot");
+
+    // 6. Hot again, and written in the same submission as it moves; then written on the card.
+    paged.want_hot(&[1]);
+    shadow.hot_touch();
+    title(TILE + 30_000, 3).copy_from_slice(&[0xaa, 0xbb, 0xcc]);
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 1 to the card again, written");
+    equal(&card, "tile 1 to the card again, written");
+    assert_eq!(paged.hot_tiles(), 1);
+    assert!(!read_in_pc("tile 1 on the card again"), "shaders read tile 1 on the card again");
+    title(TILE, 8).copy_from_slice(&[8; 8]);
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 1 written on the card again");
+    equal(&card, "tile 1 written on the card again");
+
+    eprintln!("{}", crate::pagebuf::line());
+    eprintln!("hot {:?}", HOT.each_ref().map(|h| h.load(Ordering::Relaxed)));
+    drop(shadow);
+    // SAFETY: the test's pages; every list has run.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}

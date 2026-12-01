@@ -1799,7 +1799,12 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
     if let Some(shadow) = shadow {
         let gpu = shadow.gpu(address);
         if srv || gpu % 256 == 0 {
-            shadow.refresh(list, address, len);
+            // (A root SRV gives no length: to the window's end, `crate::winreads`' wide.)
+            if srv {
+                shadow.refresh_wide(list, address, len);
+            } else {
+                shadow.refresh(list, address, len);
+            }
             #[cfg(feature = "diagnostics")]
             crate::book::root(gpu, len);
             return Some((gpu, Some(len)));
@@ -1984,8 +1989,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
         std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
+    let measured = crate::winreads::on();
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
+        // Each view shaders may pick (whether one does is not known): `crate::winreads`' wide.
+        if measured {
+            crate::winreads::read(shadow, *from, to - from, crate::winreads::Kind::Wide);
+        }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         let span = spans.entry(key).or_insert_with(|| {
             crate::shadow::heap_used(shadow);
@@ -3331,7 +3341,7 @@ impl State {
         let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
-            s.refresh(list, a, len);
+            s.refresh_wide(list, a, len);
             if writes {
                 s.shader_writes(list, a, len, pipeline);
             }
@@ -3533,7 +3543,7 @@ impl State {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let left = s.left(address);
         if !*ON.get_or_init(|| crate::switch::on("VICTORY_ROOT_TAILS")) {
-            s.refresh(list, address, left);
+            s.refresh_wide(list, address, left);
             return;
         }
         let epoch = list.epoch();
@@ -3547,7 +3557,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::RootTailCovered, left - len);
         if len > 0 {
-            s.refresh(list, address, len);
+            s.refresh_wide(list, address, len);
             self.root_tails.insert(std::sync::Arc::as_ptr(s) as usize, (epoch, address));
         }
     }
@@ -3611,7 +3621,8 @@ impl State {
             });
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-                shadow.refresh(list, from, to - from);
+                // (`crate::winreads` counted the pass's views, one by one.)
+                shadow.refresh_counted(list, from, to - from);
             }
         }
         #[cfg(feature = "diagnostics")]

@@ -222,6 +222,10 @@ mod shadow;
 mod tiles;
 #[cfg(windows)]
 mod pagebuf;
+#[cfg(windows)]
+mod hotpages;
+#[cfg(windows)]
+mod winreads;
 pub mod signature;
 #[cfg(windows)]
 pub mod start_notice;
