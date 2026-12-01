@@ -1200,6 +1200,17 @@ fn park_check() -> bool {
 
 /// Since the start: slots that waited a pass for [`PARK_PER_PASS`].
 pub(crate) static PARK_PASS_FULL: AtomicU64 = AtomicU64::new(0);
+/// Since the start: slots held back for want of card room (`Told::Held`, or
+/// left due for the next pass). With `VICTORY_TEX_PARK=1`: none.
+pub(crate) static SLOTS_HELD: AtomicU64 = AtomicU64::new(0);
+/// Since the start, with `VICTORY_TEX_PARK=1`: slots made with no card room
+/// whose texture could not be parked or was not found as one the park
+/// weighs (a view of another kind, a placed view with no resource found,
+/// one not parkable): made all the same, the texture pool placing the copy
+/// where there is room (a card hole, else a parked block) or the card
+/// taking it as before. Held, they were the flashing distant trees of runs
+/// 153554 and 152833 (33,025 and 82,189 "card past 97 %").
+pub(crate) static PARK_THROUGH: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes (whole console layouts) of textures made small that a pass with room
 /// lets grow to their levels at most (`crate::resource::grow_small`).
@@ -4885,13 +4896,22 @@ impl State {
                             _ => None,
                         }
                     };
-                    let parked = admitted.is_some();
+                    let pass_full = !first_upload && !tiny && crate::pool::park_on() && park_bytes >= PARK_PER_PASS;
+                    // Nothing it could weigh, or not parkable: made all the
+                    // same, never held (`PARK_THROUGH`).
+                    let through = !first_upload && !tiny && crate::pool::park_on() && !pass_full && admitted.is_none();
+                    if through {
+                        PARK_THROUGH.fetch_add(1, Ordering::Relaxed);
+                        park_bytes += placed_len;
+                    }
+                    let parked = admitted.is_some() || through;
                     if let Some(texture) = admitted {
                         park_bytes += crate::resource::quality::scaled_len(texture, placed_len);
                     }
                     let small = !first_upload
                         && !tiny
                         && !parked
+                        && !crate::pool::park_on()
                         && if small_made >= SMALL_PER_PASS {
                             crate::resource::SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
                             false
@@ -4924,12 +4944,13 @@ impl State {
                         };
                     if small {
                         small_made += 1;
-                    } else if !first_upload && !tiny && !parked && crate::pool::park_on() && park_bytes >= PARK_PER_PASS {
+                    } else if pass_full {
                         // Not held back for seconds: due again at the next
                         // pass, which lets the next bytes be made.
                         break;
                     } else if !first_upload && !tiny && !parked {
                         refused += 1;
+                        SLOTS_HELD.fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
                             // Held back for the frames of about four seconds

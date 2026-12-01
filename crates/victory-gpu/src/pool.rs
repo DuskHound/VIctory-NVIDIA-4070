@@ -62,8 +62,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // with `VICTORY_TEXTURE_QUALITY` below full: the blocks its smaller
     // copies empty are given back, not kept as spares.
     let texture_trim = trim_on() || quality_trim();
-    let texture_limit = if texture_trim && card_over_target(memory) { 0 } else { texture_limit };
-    if texture_trim {
+    // So too with `VICTORY_TEX_PARK=1` over the park's own target: its
+    // texture blocks are shut to new copies then ([`CARD_OVER`]) and go as
+    // they empty.
+    let park_trim = park_on() && card_over(memory, park_card_target());
+    let texture_limit = if texture_trim && card_over_target(memory) || park_trim { 0 } else { texture_limit };
+    if texture_trim || park_trim {
         SPARES.store(texture_limit, Ordering::Relaxed);
     }
     let tick = now();
@@ -965,6 +969,48 @@ pub(crate) fn park_card_target() -> u64 {
 /// Whether a card block may be made for a texture now ([`park_on`]): set by
 /// each texture pass ([`park_card_room`]).
 static CARD_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// The card's bytes texture blocks may still take before the next texture
+/// pass weighs the card again ([`park_card_room`]): each block made takes
+/// [`BLOCK`] of it ([`card_block_allowed`]). The pass's word alone let one
+/// pass make blocks past the target, DXGI's figure lagging the blocks made.
+static CARD_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The card is over the park's target ([`park_card_target`]): no texture is
+/// placed in a card hole either, so its texture blocks empty and go
+/// ([`room`] keeps none spare then) while new copies are parked, whole.
+/// `VICTORY_TEX_PARK_HOLES=1`: holes used all the same, as before.
+static CARD_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The bytes texture blocks may take now for a pass that found `room` with
+/// the card at `memory`: what a block more leaves under `target`
+/// ([`card_may_grow`]); none without room.
+pub(crate) fn card_headroom(room: bool, memory: Option<[u64; 4]>, target: u64) -> u64 {
+    match memory {
+        _ if !room => 0,
+        None => u64::MAX,
+        Some([_, used, ..]) => target.saturating_sub(used),
+    }
+}
+
+/// Takes a block's bytes from `headroom` if it has them ([`CARD_HEADROOM`]).
+fn take_headroom(headroom: &AtomicU64) -> bool {
+    headroom
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
+            u64::MAX => Some(u64::MAX),
+            left if left >= BLOCK => Some(left - BLOCK),
+            _ => None,
+        })
+        .is_ok()
+}
+
+/// Whether the card's use is over `target` ([`CARD_OVER`]).
+pub(crate) fn card_over(memory: Option<[u64; 4]>, target: u64) -> bool {
+    memory.is_some_and(|[_, used, ..]| used > target)
+}
+
+fn park_holes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEX_PARK_HOLES"))
+}
 
 /// Whether a texture pass that found `room` (`crate::resource::room`) with
 /// the card at `memory` lets texture blocks be made on the card: room, and
@@ -975,7 +1021,10 @@ pub(crate) fn card_may_grow(room: bool, memory: Option<[u64; 4]>, target: u64) -
 
 /// The texture pass's word on card blocks ([`card_may_grow`]).
 pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
-    CARD_ROOM.store(card_may_grow(room, memory, park_card_target()), Ordering::Relaxed);
+    let target = park_card_target();
+    CARD_ROOM.store(card_may_grow(room, memory, target), Ordering::Relaxed);
+    CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
+    CARD_OVER.store(card_over(memory, target), Ordering::Relaxed);
 }
 
 /// Empty parked blocks kept per parked pool (the PC's memory).
@@ -999,7 +1048,7 @@ fn is_parked_pool(pool: &'static Mutex<Pool<ID3D12Heap>>) -> bool {
 }
 
 /// Counters of [`park_on`], since the start, by the indices below.
-pub(crate) static PARK: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(crate) static PARK: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Textures parked (made in the PC's memory), and their pieces' bytes.
 pub(crate) const PARK_MADE: usize = 0;
 pub(crate) const PARK_MADE_BYTES: usize = 1;
@@ -1012,6 +1061,9 @@ pub(crate) const PARK_CARD_REFUSED: usize = 4;
 pub(crate) const PARK_BLOCKS_MADE: usize = 5;
 /// Textures placed on the card in a hole while card blocks could not grow.
 pub(crate) const PARK_HOLE_USED: usize = 6;
+/// Textures parked though a card hole had room, the card being over the
+/// target ([`CARD_OVER`]).
+pub(crate) const PARK_HOLE_SHUT: usize = 7;
 
 /// Parked textures now: how many and their pieces' bytes.
 pub(crate) fn parked_now() -> [u64; 2] {
@@ -1155,7 +1207,13 @@ fn park_forced() -> bool {
 /// Whether a block of the card may be made for a texture now: always without
 /// [`park_on`]; with it, while the last texture pass said so.
 fn card_block_allowed() -> bool {
-    !park_on() || CARD_ROOM.load(Ordering::Relaxed)
+    !park_on() || CARD_ROOM.load(Ordering::Relaxed) && take_headroom(&CARD_HEADROOM)
+}
+
+/// Whether a texture may go in a card hole now: always without
+/// [`park_on`]; with it, while the card is not over the target ([`CARD_OVER`]).
+fn card_hole_allowed() -> bool {
+    !park_on() || park_holes() || !CARD_OVER.load(Ordering::Relaxed)
 }
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
@@ -2016,6 +2074,9 @@ pub(crate) unsafe fn texture(
     // while the card has room; what fits no hole then is parked, whole.
     let on_card = if park_forced() {
         None
+    } else if !card_hole_allowed() {
+        PARK[PARK_HOLE_SHUT].fetch_add(1, Ordering::Relaxed);
+        None
     } else {
         take_from_with_growth(card, len, align, Ripe::now, || {
             if !card_block_allowed() {
@@ -2269,7 +2330,7 @@ impl<const N: usize> Period<N> {
 /// The line of `VICTORY_TEX_PARK=1` every [`PARK_EVERY`] frames (texture
 /// passes call it).
 pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
-    static PERIOD: Mutex<Period<17>> = Mutex::new(Period::new());
+    static PERIOD: Mutex<Period<21>> = Mutex::new(Period::new());
     let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
     let now = [
         load(&PARK[PARK_MADE]),
@@ -2289,9 +2350,13 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
         load(&crate::resource::PARK_CHECK[crate::resource::CHECK_OTHER_EARLY]),
         load(&crate::resource::PARK_CHECK[crate::resource::CHECK_DEFERRED]),
         load(&crate::resource::PARK_CHECK[crate::resource::CHECK_FLIPPED]),
+        load(&crate::resource::SMALL_WHY[8]),
+        load(&crate::draw::SLOTS_HELD),
+        load(&PARK[PARK_HOLE_SHUT]),
+        load(&crate::draw::PARK_THROUGH),
     ];
     let Some((from, grew)) = lock(&PERIOD).close(frame, now) else { return };
-    let [made, made_bytes, refused, hole, admitted, not_parkable, pass_full, small, blocks_made, out_n, out_bytes, back_n, back_bytes, early_moved, early_other, deferred, flipped] =
+    let [made, made_bytes, refused, hole, admitted, not_parkable, pass_full, small, blocks_made, out_n, out_bytes, back_n, back_bytes, early_moved, early_other, deferred, flipped, card_refused, held, hole_shut, through] =
         grew;
     let [parked, parked_bytes] = parked_now();
     let [park_blocks, park_free, card_blocks, card_free] = park_blocks();
@@ -2301,9 +2366,9 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
         "texture park (VICTORY_TEX_PARK=1), frames {from} to {frame}: card {} MB used of a budget of {} MB (target {} MB); \
          texture blocks on the card {} ({} MB, {} MB free in them); parked now {} textures, {} MB in {} blocks of the PC's \
          memory ({} MB, {} MB free in them); this period: whole copies let be made with no card room {} (not parkable, went \
-         the old way {}), parked {} ({} MB), placed in a card hole with card blocks shut {}, card blocks refused {}, parked \
+         the old way {}; made with no texture the park weighs, never held {}), parked {} ({} MB), placed in a card hole with card blocks shut {}, parked with the card over the target (card holes shut) {}, card blocks refused {}, parked \
          blocks made {}, slots left for the next pass by its byte cap {}; moves (VICTORY_TEX_PARK=2): card copies parked {} ({} MB), parked copies brought \
-         back to the card {} ({} MB); check: slots made at once from a copy not filled yet, of moved copies {} (the aim: 0), \
+         back to the card {} ({} MB); slot makes refused for card room {} (the aim: 0), slots held {} (the aim: 0); check: slots made at once from a copy not filled yet, of moved copies {} (the aim: 0), \
          of others {}, slots of moved copies left on the old copy until the upload ran {}, made again then {}; made small {} (the aim: 0), waiting to grow now {} \
          (the aim: 0)",
         mb(used),
@@ -2319,12 +2384,16 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
         mb(park_free),
         admitted,
         not_parkable,
+        through,
         made,
         mb(made_bytes),
         hole,
+        hole_shut,
         refused,
         blocks_made,
         pass_full,
+        card_refused,
+        held,
         out_n,
         mb(out_bytes),
         back_n,
@@ -3442,6 +3511,36 @@ mod tests {
         // No figures from the system: the room alone.
         assert!(card_may_grow(true, None, target));
         assert!(!card_may_grow(false, None, target));
+    }
+
+    #[test]
+    fn card_blocks_made_between_passes_stop_at_the_target() {
+        let target = 9216 << 20;
+        let at = |used: u64| Some([10_240 << 20, used, 0, 0]);
+        // 3.5 blocks under the target: three blocks, then none until the
+        // next pass weighs the card again.
+        let headroom = AtomicU64::new(card_headroom(true, at(target - 7 * BLOCK / 2), target));
+        assert!(take_headroom(&headroom));
+        assert!(take_headroom(&headroom));
+        assert!(take_headroom(&headroom));
+        assert!(!take_headroom(&headroom));
+        assert_eq!(headroom.load(Ordering::Relaxed), BLOCK / 2);
+        // Over the target, or no room: none.
+        assert_eq!(card_headroom(true, at(target + 1), target), 0);
+        assert_eq!(card_headroom(false, at(1 << 30), target), 0);
+        assert!(!take_headroom(&AtomicU64::new(0)));
+        // No figures from the system: the room alone, unbounded.
+        let unbounded = AtomicU64::new(card_headroom(true, None, target));
+        assert!((0..1000).all(|_| take_headroom(&unbounded)));
+    }
+
+    #[test]
+    fn card_holes_shut_only_over_the_target() {
+        let target = 9216 << 20;
+        let at = |used: u64| Some([10_240 << 20, used, 0, 0]);
+        assert!(!card_over(at(target), target));
+        assert!(card_over(at(target + 1), target));
+        assert!(!card_over(None, target));
     }
 
     #[test]
