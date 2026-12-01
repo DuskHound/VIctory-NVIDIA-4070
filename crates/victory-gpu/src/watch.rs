@@ -1229,8 +1229,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// steps done on the card, which is made after the asking was begun, are
 /// asked there.
 pub(crate) fn first() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
+    once() && crate::asked_for!("VICTORY_ASK_FIRST")
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
