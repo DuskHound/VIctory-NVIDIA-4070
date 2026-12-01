@@ -2808,6 +2808,10 @@ struct PreludePlan {
     /// once the prelude's barriers ran (`crate::alias_rt::record_activation`).
     activations: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
     submission: u64,
+    /// The ring and the copies into it ([`card_copy`]).
+    card: Option<(ID3D12Resource, Vec<card_copy::CardCopy>)>,
+    /// Whether the copies first wait for shader writes of lists ahead.
+    card_wait: bool,
 }
 
 struct PreludeJob {
@@ -4999,6 +5003,19 @@ struct Deferred {
     /// Those moved back to `COMMON` at the close: back to the card's scratch
     /// pool at the reset ([`place::placed_back`]).
     placed_done: Vec<(ID3D12Resource, u64)>,
+    /// The list's buffer on the card for small title buffers in place, kept
+    /// from recording to recording, and the bytes of it this one took
+    /// ([`card_copy`]).
+    card_ring: Option<ID3D12Resource>,
+    card_used: u64,
+    /// The copies into it the prelude makes.
+    card_copies: Vec<card_copy::CardCopy>,
+    /// Where each range copied lies in it.
+    card_seen: std::collections::HashMap<(u64, u64), u64>,
+    /// What shaders of this recording write of title memory in place, and
+    /// whether they write any.
+    card_written: crate::indirect::batch::WriteLog,
+    card_written_any: bool,
     /// Device-local buffers of `HostList::between` left in `COPY_SOURCE` until
     /// `HostList::close` returns them to `COMMON`.
     between_uavs: Vec<(ID3D12Resource, u64)>,
@@ -5063,6 +5080,11 @@ impl Deferred {
         self.detiles.clear();
         self.placed_written.trim();
         self.placed_cbv = None;
+        self.card_used = 0;
+        self.card_copies.clear();
+        self.card_seen.clear();
+        self.card_written = Default::default();
+        self.card_written_any = false;
         self.held.clear();
         // Its placed constants' buffers: back to the card's scratch pool
         // unless a slot still shows them; any the close did not move back to
@@ -7859,6 +7881,7 @@ fn late_line(frames: f64) {
     crate::barstat::log(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
+    card_copy::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -7879,6 +7902,7 @@ mod frame_log;
 pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
+pub(crate) mod card_copy;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
@@ -11039,6 +11063,9 @@ impl Host {
         next("submit: the lists' steps");
         batch.forwards = place::forwards(&air, runs);
         let mut pending_preludes: Vec<(usize, PreludeJob)> = Vec::new();
+        // Whether a list ahead in the submission writes title memory in
+        // place from shaders ([`card_copy`]).
+        let mut card_wait = false;
         for (run_idx, list) in runs.iter().enumerate() {
             let prelude_uploads = list.has_prelude_uploads.load(Ordering::Relaxed);
             if prelude_uploads {
@@ -11052,9 +11079,10 @@ impl Host {
             }
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(plan) = list.prepare_prelude(uploads, this_submission) {
+            if let Some(plan) = list.prepare_prelude(uploads, this_submission, card_wait) {
                 pending_preludes.push((run_idx, PreludeJob { list: *list, plan }));
             }
+            card_wait |= list.card_written_any();
         }
         let recorded = record_preludes(&pending_preludes);
         let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();
@@ -12697,7 +12725,7 @@ impl HostList {
     /// `None` when no prelude list is needed; otherwise
     /// [`HostList::record_prelude`] records the returned plan into this list's
     /// prelude command list.
-    fn prepare_prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, bool)>, submission: u64) -> Option<PreludePlan> {
+    fn prepare_prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, bool)>, submission: u64, card_wait: bool) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -12708,7 +12736,8 @@ impl HostList {
             let tracker = self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner());
             crate::alias_rt::resolve_prelude(&tracker)
         };
-        if twins.is_empty() && uploads.is_empty() && states.is_empty() && detiles.is_empty() && aliased_prelude.is_empty() {
+        let card = self.card_plan();
+        if twins.is_empty() && uploads.is_empty() && states.is_empty() && detiles.is_empty() && aliased_prelude.is_empty() && card.is_none() {
             return None;
         }
         // The copies (depth texture, twin, whether into the twin); the
@@ -12826,6 +12855,7 @@ impl HostList {
             && detiles.is_empty()
             && aliasing.is_empty()
             && activations.is_empty()
+            && card.is_none()
         {
             return None;
         }
@@ -12839,6 +12869,8 @@ impl HostList {
             _aliased: aliased_prelude,
             activations,
             submission,
+            card_wait: card_wait && card.is_some(),
+            card,
         })
     }
 
@@ -12863,6 +12895,9 @@ impl HostList {
         let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList, fresh: bool| unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
+                if let Some((ring, copies)) = &plan.card {
+                    card_copy::record(list, ring, copies, plan.card_wait);
+                }
                 if !plan.aliasing.is_empty() {
                     crate::barstat::rb(list, &plan.aliasing);
                 }
@@ -13246,9 +13281,11 @@ impl HostList {
     /// Shaders of the list write `len` bytes from title `address` on, in
     /// memory no step is deferred for (title memory itself).
     pub(crate) fn note_batch_write(&self, address: u64, len: u64) {
-        if let Some(log) = &mut self.deferred().batch_writes {
+        let mut deferred = self.deferred();
+        if let Some(log) = &mut deferred.batch_writes {
             log.note(address, len);
         }
+        card_copy::wrote(&mut deferred, address, len);
     }
 
     /// Whether shaders may have written any of `len` bytes from title

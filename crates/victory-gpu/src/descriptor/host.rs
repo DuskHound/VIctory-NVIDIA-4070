@@ -5603,6 +5603,29 @@ impl HostHeap {
         self.keep(index, kept.flatten().or(stand_in));
     }
 
+    /// Makes slot `index` (a dynamic one) the placed buffer view `view` over a
+    /// copy of its bytes at `at` in `ring` ([`placed_buffer_bytes`]); false
+    /// (the slot is not made) if the host would refuse it.
+    pub(crate) fn placed_copy_at(&self, index: u32, view: &View, ring: &ID3D12Resource, at: u64) -> bool {
+        let View::Placed(false, _, desc) = view else {
+            return false;
+        };
+        let mut desc = srv_desc(desc[..10].try_into().unwrap_or(&[0; 10]));
+        // SAFETY: a buffer view's union member; a plain query of a live buffer.
+        let width = unsafe {
+            desc.Anonymous.Buffer.FirstElement = 0;
+            ring.GetDesc().Width
+        };
+        let Some(kept) = buffer_srv_on(ring, at, width, desc, self.at(index), self.twin(index)) else {
+            return false;
+        };
+        self.put(index);
+        self.twin_made(index, twinned(view));
+        self.write_stride(index, view_stride_word(view));
+        self.keep(index, kept);
+        true
+    }
+
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
@@ -6597,6 +6620,20 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+/// What a placed buffer shader view reads of title memory: its address, its
+/// length, and the alignment a copy of it needs to be viewed the same way.
+pub(crate) fn placed_buffer_bytes(view: &View) -> Option<(u64, u64, u64)> {
+    let View::Placed(false, resource, desc) = view else {
+        return None;
+    };
+    if resource[0] != 1 {
+        return None;
+    }
+    let (start, len) = buffer_range(view)?;
+    let element = element_size(&srv_desc(desc[..10].try_into().ok()?));
+    (element != 0 && len != 0).then_some((start, len, element))
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -6980,6 +7017,18 @@ fn buffer_srv(
         (shadow, offset) = (home, 0);
         own.FirstElement = 0;
     }
+    buffer_srv_on(&shadow.buffer, offset, shadow.width(), desc, at, twin)
+}
+
+/// As [`buffer_srv`], of the bytes of `resource` (`width` long) from `offset` on.
+fn buffer_srv_on(
+    resource: &ID3D12Resource,
+    offset: u64,
+    width: u64,
+    mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
     // A structured view as a raw view of the same bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
@@ -7011,7 +7060,6 @@ fn buffer_srv(
     }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    let width = shadow.width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width, false) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -7033,7 +7081,7 @@ fn buffer_srv(
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+            .CreateShaderResourceView(resource, Some(&desc), at)
     };
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
@@ -7048,8 +7096,8 @@ fn buffer_srv(
             // SAFETY: a live buffer and a slot of our heap.
             let start = unsafe {
                 host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
+                    .CreateShaderResourceView(resource, Some(&desc), twin);
+                resource.GetGPUVirtualAddress() + first * 4
             };
             if by > 0 && !(beside(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7059,7 +7107,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(Some(resource.clone()))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
