@@ -43,6 +43,21 @@ fn merge_mask(first_page: usize, last_page: usize) -> u64 {
     mask
 }
 
+/// Bytes of title memory a whole refresh copies at a time with
+/// `VICTORY_SEND_ONEPASS`, then into the send memory from the caches.
+const ONEPASS_PIECE: usize = 256 << 10;
+
+/// [`Shadow::onepass_forget_after`].
+struct OnePassForget<'a>(&'a Shadow, usize, usize);
+
+impl Drop for OnePassForget<'_> {
+    fn drop(&mut self) {
+        if let Some(card) = &self.0.card {
+            card.onepass.forget(self.1, self.2);
+        }
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -308,6 +323,9 @@ struct Card {
     /// Whether the side shaders see is a second side in the PC's memory (`VICTORY_CARD_ALL`,
     /// `VICTORY_WINDOWS_OWN`), not the card's: its bytes are [`CARD_SYSTEM_BYTES`] ([`card_count`]).
     system: bool,
+    /// What the refreshes wrote into the submission's send memory
+    /// (`VICTORY_SEND_ONEPASS`, [`onepass`]).
+    onepass: onepass::Slot,
 }
 
 /// What a [`Card`] is of the ray-tracing arenas of title memory by address.
@@ -1270,6 +1288,7 @@ fn card_late_windows() {
             size: len,
             arena: Arena::No,
             system: false,
+            onepass: Default::default(),
         });
         for (to, from) in [
             (&shadow.used, &old.used),
@@ -7200,6 +7219,7 @@ impl Shadow {
         if n == 0 {
             return;
         }
+        let _forget = self.onepass_forget_after(off, off + n);
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `off + n` lies inside the copy's allocation (`data`, `len`
         // bytes); `copy_lock` keeps a landing out while the bytes go in.
@@ -7585,6 +7605,7 @@ impl Shadow {
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0;
         let (from, to) = self.inside(address, len);
+        let _forget = self.onepass_forget_after(from, to);
         let start = self.start as usize;
         self.compared(from, to);
         if let Some(before) = &*snapshot
@@ -7992,6 +8013,8 @@ impl Shadow {
             if stale.is_empty() {
                 continue;
             }
+            // (`VICTORY_SEND_ONEPASS`: what is merged here is taken as before.)
+            let _forget = self.onepass_forget_after(a - start, e - start);
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
             // title memory is read until the title's bytes are in: with
@@ -8855,6 +8878,7 @@ impl Shadow {
         }
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let (mut echo_same, mut echo_diff) = (0u64, 0u64);
+        let mut onepass = self.onepass_emitter();
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -8878,6 +8902,9 @@ impl Shadow {
                         echo_diff += (next - at) as u64;
                         held.copy_from_slice(title);
                         let (lo, hi) = (at - start, next - start);
+                        if let Some(em) = onepass.as_mut() {
+                            em.run(lo, hi - lo);
+                        }
                         match dirty_runs.last_mut() {
                             Some((_, end)) if *end == lo => *end = hi,
                             _ => dirty_runs.push((lo, hi)),
@@ -8887,6 +8914,9 @@ impl Shadow {
                 }
             }
         });
+        if let Some(em) = onepass {
+            em.finish();
+        }
         if echo_same != 0 {
             ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
         }
@@ -8959,6 +8989,12 @@ impl Shadow {
         let upcheck = crate::host::upcheck::on();
         let (mut send_total, mut send_unchanged, mut send_bytes, mut send_runs) = (0u64, 0u64, 0u64, 0u64);
         let mut all_runs: Vec<(usize, usize)> = Vec::new();
+        // (`VICTORY_SEND_ONEPASS`: each run written goes into the send
+        // memory too, from the page as read.)
+        let mut onepass = self.onepass_emitter();
+        if whole && let Some(em) = onepass.as_mut() {
+            em.reserve(from - start, to - start);
+        }
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -8977,6 +9013,9 @@ impl Shadow {
                     held.copy_from_slice(title);
                     send_bytes += n as u64;
                     send_runs += 1;
+                    if let Some(em) = onepass.as_mut() {
+                        em.run(at - start, n);
+                    }
                 } else {
                     let runs = word_runs_and_update(at, title, held);
                     if runs.is_empty() {
@@ -8987,6 +9026,9 @@ impl Shadow {
                         for (a, len) in runs {
                             send_bytes += len as u64;
                             all_runs.push((base + a, base + a + len));
+                            if let Some(em) = onepass.as_mut() {
+                                em.run(base + a, len);
+                            }
                         }
                     }
                 }
@@ -8997,6 +9039,9 @@ impl Shadow {
                 at += n;
             }
         });
+        if let Some(em) = onepass {
+            em.finish();
+        }
         if whole {
             self.changed(from - start, to - start);
             self.card_changed(from - start, to - start);
@@ -9017,12 +9062,27 @@ impl Shadow {
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
+            // (Not recorded: taken as before.)
+            let _forget = self.onepass_forget_after(from - start, to - start);
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+        } else if let Some(mut em) = (from < to).then(|| self.onepass_emitter()).flatten() {
+            // (`VICTORY_SEND_ONEPASS`: a piece at a time, into the send
+            // memory too while it is in the caches.)
+            em.reserve(from - start, to - start);
+            let mut a = from;
+            while a < to {
+                let b = (a + ONEPASS_PIECE).min(to);
+                // SAFETY: inside the mapping, as above.
+                crate::host::copy_mapped(unsafe { self.data.add(a - start) }, a as *const u8, b - a, false);
+                em.run(a - start, b - a);
+                a = b;
+            }
+            em.finish();
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
@@ -9078,6 +9138,25 @@ impl Shadow {
         {
             TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
         }
+    }
+
+    /// [`onepass`]: what a refresh writes into this copy's CPU side goes
+    /// into the open window too.
+    fn onepass_emitter(&self) -> Option<onepass::Emitter<'_>> {
+        let card = self.card.as_ref()?;
+        onepass::begin(&card.onepass, self.data.cast_const())
+    }
+
+    /// [`onepass`]: the CPU side's `[from, to)` (offsets) was written by
+    /// other than a refresh that records it; when the guard goes, which is
+    /// after the bytes are in.
+    fn onepass_forget_after(&self, from: usize, to: usize) -> OnePassForget<'_> {
+        OnePassForget(self, from, to)
+    }
+
+    /// [`onepass`]: the records of window `number`.
+    pub(crate) fn onepass_drain(&self, number: u64) -> Vec<onepass::Record> {
+        self.card.as_ref().map_or_else(Vec::new, |c| c.onepass.drain(number))
     }
 
     /// Whether shaders were ever declared to write it.
@@ -9136,6 +9215,7 @@ impl Shadow {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
+        let _forget = self.onepass_forget_after(from, to);
         let _merging = self.merge_write_pages(
             (self.start as usize + from) / PAGE,
             (self.start as usize + to).div_ceil(PAGE),
@@ -9326,6 +9406,7 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        let _forget = self.onepass_forget_after(at, at + gpu.len());
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -9396,6 +9477,7 @@ impl Shadow {
         if at + gpu.len() > self.len as usize {
             return 0;
         }
+        let _forget = self.onepass_forget_after(at, at + gpu.len());
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
@@ -9460,6 +9542,7 @@ impl Shadow {
                 size: len.next_multiple_of(PIECE as u64),
                 arena: Arena::No,
                 system: false,
+                onepass: Default::default(),
             });
         }
         let shadow = Arc::new(shadow);
@@ -9513,6 +9596,7 @@ impl Shadow {
             return 0;
         }
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
+        let _forget = self.onepass_forget_after(from, to);
         let waiting = std::time::Instant::now();
         let _merging = self.merge_read_pages(
             (self.start as usize + from) / PAGE,
@@ -9685,6 +9769,7 @@ mod land_tests {
             size: len as u64,
             arena: super::Arena::No,
             system: false,
+            onepass: Default::default(),
         });
         Some(shadow)
     }
@@ -10437,6 +10522,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 size,
                 arena: Arena::No,
                 system: !on_card,
+                onepass: Default::default(),
             }
         });
         if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
@@ -10859,6 +10945,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         size: len,
         arena,
         system: false,
+        onepass: Default::default(),
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -11010,6 +11097,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             size: len,
             arena: Arena::No,
             system: !on_card,
+            onepass: Default::default(),
         }
     });
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }
@@ -13020,6 +13108,8 @@ mod buffer_lookup_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
+
+pub(crate) mod onepass;
 
 #[cfg(test)]
 mod overlapping_tests {
