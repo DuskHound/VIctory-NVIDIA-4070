@@ -11006,6 +11006,9 @@ impl Host {
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
+        // `VICTORY_SEND_ONEPASS`: the send memory the refreshes write what
+        // they change into, as well as into the copies' CPU sides.
+        send::onepass_open(self);
         next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);

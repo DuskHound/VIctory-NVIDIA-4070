@@ -96,7 +96,7 @@ fn alias_roundtrips(two_sided: bool) {
             staging, before: Default::default(), before_lock: Default::default(),
             dirty: Default::default(), sent: Default::default(), touched: Default::default(),
             me: Default::default(), nomirror: Default::default(), size: BYTES as u64, arena: super::Arena::No, system: !on_card,
-            paged: None, seen: None,
+            paged: None, seen: None, onepass: Default::default(),
         });
     }
     let shadow = Arc::new(shadow);
