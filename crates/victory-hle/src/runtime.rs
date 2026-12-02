@@ -19,6 +19,10 @@ pub fn set_main_image(base: usize) {
         victory_gpu::remote::set_title_image(base as u64, end);
     }
     crate::image_watch::start(base);
+    #[cfg(windows)]
+    if base != 0 {
+        crate::timestep::start(base);
+    }
 }
 
 /// The `SizeOfImage` of the image mapped at `base`.
