@@ -810,6 +810,45 @@ fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// The frame [`frame_budget_left`] counts for, and its microseconds left.
+#[cfg(windows)]
+static FRAME_WAIT: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) =
+    (std::sync::atomic::AtomicU64::new(u64::MAX), std::sync::atomic::AtomicU64::new(0));
+
+/// What is left of the frame's time for refreshes to wait for title memory
+/// to hold still, over all threads: past it a refresh reads through the
+/// kernel at once instead of waiting ([`refresh_unlocked`]).
+/// (`VICTORY_TEXTURE_WAIT_FRAME_MS`, 8 by default; `VICTORY_TEXTURE_WAIT_FRAME=1`,
+/// off by default: not yet shown to help on this box.) Each refresh waited up
+/// to its own alone; on a pressured PC hundreds a frame waited tens of ms in
+/// all. Ported approach (RTX 3050 laptop nightlog).
+#[cfg(windows)]
+fn frame_budget_left() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_WAIT_FRAME").is_some_and(|v| v == "1")) {
+        return true;
+    }
+    static BUDGET_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let budget = *BUDGET_US.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_WAIT_FRAME_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(8) * 1000
+    });
+    let frame = crate::frame::current();
+    if FRAME_WAIT.0.swap(frame, Relaxed) != frame {
+        FRAME_WAIT.1.store(budget, Relaxed);
+    }
+    FRAME_WAIT.1.load(Relaxed) > 0
+}
+
+/// A refresh waited `took` for title memory to hold still: count it against
+/// [`frame_budget_left`].
+#[cfg(windows)]
+fn frame_budget_took(took: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let left = FRAME_WAIT.1.load(Relaxed);
+    FRAME_WAIT.1.store(left.saturating_sub(took.as_micros().min(u64::MAX as u128) as u64), Relaxed);
+}
+
 thread_local! {
     /// Room to read a texture's memory into: one buffer per submitting
     /// thread. Each texture kept its own, a second copy in memory of every
@@ -2857,11 +2896,24 @@ impl Staging {
                         }
                         return size;
                     }
-                    None => waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size)),
+                    None => {
+                        if !frame_budget_left() {
+                            return self.refresh_unlocked(last, size);
+                        }
+                        let started = std::time::Instant::now();
+                        let mapped = waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size));
+                        frame_budget_took(started.elapsed());
+                        mapped
+                    },
                 },
             }
+        } else if frame_budget_left() {
+            let started = std::time::Instant::now();
+            let mapped = waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size));
+            frame_budget_took(started.elapsed());
+            mapped
         } else {
-            waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size))
+            return self.refresh_unlocked(last, size);
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
