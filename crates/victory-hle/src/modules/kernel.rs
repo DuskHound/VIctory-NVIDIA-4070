@@ -782,6 +782,32 @@ fn title_priority(asked: i32, raise: bool, cap: bool) -> i32 {
     }
 }
 
+/// `VICTORY_TITLE_BOOST=1`: what the title runs at normal or above goes
+/// one step higher (at most highest). The frame waits on the title's own
+/// threads; on a full processor our threads at the same priority took
+/// their turns. `=2`: the title's below-normal threads go to normal as
+/// well. `VICTORY_TITLE_CAP=1`: "time critical" (15) is held at "highest".
+/// Ported measurement (RTX 3050 laptop, same saturation as ours): boost
+/// 8.0, boost-2 + dstorage-priority 8.3→8.7 across runs. Default off.
+fn boosted(priority: i32) -> i32 {
+    static BOOST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static CAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let wide = *WIDE.get_or_init(|| std::env::var_os("VICTORY_TITLE_BOOST").is_some_and(|v| v == "2"));
+    let boost = wide
+        || *BOOST.get_or_init(|| std::env::var_os("VICTORY_TITLE_BOOST").is_some_and(|v| v == "1"));
+    let cap = *CAP.get_or_init(|| std::env::var_os("VICTORY_TITLE_CAP").is_some_and(|v| v == "1"));
+    if boost && (0..2).contains(&priority) {
+        priority + 1
+    } else if wide && priority < 0 {
+        0
+    } else if cap && priority > 2 {
+        2
+    } else {
+        priority
+    }
+}
+
 /// Whether idle and lowest asks are raised, and asks above normal held at
 /// normal, `elapsed` into the run: see [`title_priority`].
 fn priority_rules(
@@ -915,7 +941,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             raised.push((kept as usize, priority));
         }
     }
-    let given = title_priority(priority, raise, cap);
+    let given = boosted(title_priority(priority, raise, cap));
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if !asked.contains(&priority) {
         asked.push(priority);

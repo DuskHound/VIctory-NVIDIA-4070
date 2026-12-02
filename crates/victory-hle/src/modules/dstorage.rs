@@ -1452,6 +1452,20 @@ fn shared_workers(processors: usize) -> usize {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    // `VICTORY_DSTORAGE_PRIORITY=<-2..2>`: this worker's priority. The
+    // title's threads wait on these reads; with the title's own threads
+    // raised (`VICTORY_TITLE_BOOST`) the workers need to keep up with them.
+    // Ported measurement (RTX 3050 laptop): 1 confirmed 8.3->8.7; 2 worse.
+    // Default off (unset: as made).
+    if let Some(priority) = std::env::var("VICTORY_DSTORAGE_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map(|p| p.clamp(-2, 2))
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        // SAFETY: this worker's own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
