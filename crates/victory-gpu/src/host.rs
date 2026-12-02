@@ -3727,6 +3727,23 @@ const SPARE_MOST: u64 = 128 << 20;
 /// The few bytes of chunks kept even when the PC's memory is short
 /// ([`spare_trim_to`]).
 const SPARE_FLOOR: u64 = 16 << 20;
+
+/// `VICTORY_SPARE_FLOOR_MB=<n>` (16..1024): the floor above, for PCs where
+/// 16 MiB of spare scratch still stalls: with memory short every second's
+/// first copies wait for fresh allocations. Ported measurement (RTX 3050
+/// laptop, 192 MiB floor / 64 critical): +34% median, slow frames halved.
+/// Default off (unset: [`SPARE_FLOOR`]).
+#[cfg(windows)]
+fn spare_floor() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_SPARE_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(16, 1024) << 20)
+            .unwrap_or(SPARE_FLOOR)
+    })
+}
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
@@ -4122,7 +4139,7 @@ fn spare_trim_to(keeps: bool, critical: bool) -> u64 {
     } else if critical {
         0
     } else {
-        SPARE_FLOOR
+        spare_floor()
     }
 }
 
