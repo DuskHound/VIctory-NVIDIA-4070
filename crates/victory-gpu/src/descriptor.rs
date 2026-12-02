@@ -963,18 +963,36 @@ const SYNC_AT_A_TIME_FINE: usize = 64;
 /// finds a dozen pages or so; by eight a job that was two jobs, on two of the
 /// six threads, while the submission waited for the round (2 to 3.4 ms at a
 /// time, their run city4).
+///
+/// `VICTORY_SYNC_AT_A_TIME=<n>` (64..4096): records per job instead of 256.
+/// Ported measurement (RTX 3050 laptop, same saturation as ours): 1024
+/// instead of 256 gave 5.9->6.8 fps on descriptor-heavy scenes (fewer pool
+/// jobs in the descriptor reconciliation). Default off (unset: 256).
 #[cfg(windows)]
 fn sync_jobs() -> (usize, usize) {
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(fine) = crate::ab::pick("VICTORY_SYNC_FINE") {
-        return if fine { (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE) } else { (SYNC_PAGES, SYNC_AT_A_TIME) };
+        return if fine { (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE) } else { (SYNC_PAGES, sync_at_a_time()) };
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_FINE").is_some_and(|v| v != "0")) {
         (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE)
     } else {
-        (SYNC_PAGES, SYNC_AT_A_TIME)
+        (SYNC_PAGES, sync_at_a_time())
     }
+}
+
+/// Records [`sync_heaps`] gives a thread at a time, without `VICTORY_SYNC_FINE`.
+#[cfg(windows)]
+fn sync_at_a_time() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_SYNC_AT_A_TIME")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(64, 4096))
+            .unwrap_or(SYNC_AT_A_TIME)
+    })
 }
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
