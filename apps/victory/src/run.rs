@@ -713,6 +713,15 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // Title detail/culling overrides (VICTORY_LOD_SCALE, VICTORY_SMALL_CULL,
+    // VICTORY_VEHICLE_LOD_BIAS): fewer and cheaper draws. Byte-compared
+    // sites; left alone on other executables. Default off (all unset).
+    #[cfg(windows)]
+    if execute && victory_loader::detail::on() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, and nothing of it has run yet.
+        unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+    }
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
     // slots, so a round of the heaps' records reads those slots and no others
