@@ -342,6 +342,21 @@ pub fn world_since() -> Option<std::time::Instant> {
 
 static WORLD_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// Seconds after the world's first frame to end the process
+/// (`VICTORY_EXIT_AFTER_WORLD_S`; off unless set): for unattended
+/// benchmark runs, so a recording script can stop without anyone at the
+/// controls. Ported from Darner (`DARNER_EXIT_AFTER_WORLD_S`).
+#[cfg(windows)]
+fn exit_after_world_s() -> Option<f64> {
+    static AFTER: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| {
+        std::env::var("VICTORY_EXIT_AFTER_WORLD_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+    })
+}
+
 /// At a present: the draws run on the host so far.
 #[cfg(windows)]
 pub(crate) fn world_frame(drawn: u64) {
@@ -352,6 +367,12 @@ pub(crate) fn world_frame(drawn: u64) {
     crate::frame::frame_drew(drawn.saturating_sub(before));
     if WORLD_SINCE.get().is_none() && world_reached(before, drawn) && WORLD_SINCE.set(std::time::Instant::now()).is_ok() {
         tracing::info!(frames = frames_begun(), "the world: the first frame of 500 draws or more");
+    }
+    if let (Some(since), Some(after)) = (WORLD_SINCE.get(), exit_after_world_s()) {
+        if since.elapsed().as_secs_f64() >= after {
+            tracing::info!(after, "exiting after the world's first frames (VICTORY_EXIT_AFTER_WORLD_S)");
+            std::process::exit(0);
+        }
     }
 }
 
