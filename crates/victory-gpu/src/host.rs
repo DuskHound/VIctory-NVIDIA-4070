@@ -1343,16 +1343,18 @@ pub(crate) fn log_removal_context() {
 /// What device-removed data the runtime is asked to keep, at the device's
 /// making: `(faulting address, breadcrumbs)`. The faulting address in every
 /// build (it costs next to nothing); breadcrumbs (which list stopped, at
-/// which command) with the diagnostics switches, and with hardware ray
-/// tracing (`VICTORY_HW_RT=1`), whose device losses name nothing otherwise.
-/// `VICTORY_D3D12_DRED=0`: none.
+/// which command) with the diagnostics switches only: with hardware ray
+/// tracing they took more than half the frame on an RTX 2080 Ti (7.7 ->
+/// 18.2 fps without them), so `VICTORY_HW_RT=1` no longer turns them on;
+/// ask with `VICTORY_D3D12_DRED=1` (or `light`). `VICTORY_D3D12_DRED=0`:
+/// none.
 pub(crate) fn dred_kept() -> (bool, bool) {
     static KEPT: OnceLock<(bool, bool)> = OnceLock::new();
     *KEPT.get_or_init(|| {
         if std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "0") {
             return (false, false);
         }
-        (true, dred_on() || dred_light() || crate::hwrt::requested())
+        (true, dred_on() || dred_light())
     })
 }
 
