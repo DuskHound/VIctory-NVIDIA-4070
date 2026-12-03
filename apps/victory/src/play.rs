@@ -55,7 +55,9 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
-    ("VICTORY_JOIN_PARTS", "8"),
+    // Measured on RTX 4070 12 GB / 6C/12T Zen 2 (DuskHound/VIctory-NVIDIA-4070,
+    // Dec 2026, ms/kdraws): 16 beats 8 by ~20% (15.53 vs 19.56).
+    ("VICTORY_JOIN_PARTS", "16"),
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_WIDE_BACK", "1"),
@@ -103,8 +105,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
     ("VICTORY_TEXSPK_PASS_MS", "8"),
     ("VICTORY_PASSES_HOT", "1"),
-    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
-    ("VICTORY_HELPER_PRIORITY", "1"),
+    // The layer's threads a frame waits for: normal priority, not above.
+    // Measured on a saturated 6C/12T box (DuskHound/VIctory-NVIDIA-4070, Dec
+    // 2026, ms/kdraws): 0 beats 1 by ~15% (19.56 vs 23.19) — helpers above
+    // the game starve the title's own threads when every core is taken.
+    ("VICTORY_HELPER_PRIORITY", "0"),
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
